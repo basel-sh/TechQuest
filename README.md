@@ -3,7 +3,7 @@
 **Challenge:** Smart IoT Multi-Factor Safe Lock  
 **Team:** Three members (names and assigned team number pending)  
 **Venue:** Creativa Giza, EME Innovation Labs — OIS × ITIDA  
-**Status:** Planning; implementation and physical validation pending.
+**Status:** PlatformIO starter configured; application implementation and physical validation pending.
 
 ## Official references
 
@@ -48,9 +48,45 @@ All three must explain and modify their own subsystem during Day 2 defense.
 
 ## Preferred official BOM (verify at dispensary)
 
-ESP32-S compatible DevKit, three momentary buttons, 3.3 V-compatible analog photoresistor module/divider, MPU-6050, 0.96-inch I2C OLED, positional SG90, passive buzzer module, official breadboard/jumpers/approved conditioning parts. Reject 5 V-only signal modules, high-current actuators, continuous rotation servos, active single-tone buzzers and ADC2 analog inputs while Wi-Fi is running.
+| Qty | Component | Role |
+|---:|---|---|
+| 1 | ESP32 DevKit V1 (classic ESP32) + USB cable | Main controller and Wi-Fi |
+| 1 | MPU-6050 (3.3 V-compatible I2C breakout) | Motion/tamper detection |
+| 1 | 0.96-inch I2C OLED (SSD1306 preferred) | PIN progress and system status |
+| 1 | SG90 positional micro servo | Physical latch |
+| 1 | Analog LDR/photoresistor module (KY-018 or equivalent) | Light-based second factor |
+| 1 | Passive buzzer module (not active buzzer) | Distinct alarm tones |
+| 3 | Normally-open momentary push buttons | Ordered PIN entry |
+| 1 | Breadboard | Assembly |
+| As needed | Jumper wires | Signal and power wiring |
+| 1 | 100 kΩ resistor (provisional, if approved) | ADC open-wire pull-down |
+| 1 | Approved regulated 5 V supply | Servo power, sized for peak current |
+| If needed | Approved I2C pull-ups, decoupling, buzzer driver | Reliable and safe operation |
 
 Our previously listed private ESP32, SG90, MPU-6050, buzzer, switches and HW-A017 kit are practice/reference equipment only; never bring them into the official build unless the organizers explicitly authorize them.
+
+## Full wiring schematic
+
+![Sentinel Vault wiring schematic](docs/sentinel-wiring.svg)
+
+| Device pin | Connect to |
+|---|---|
+| MPU-6050 VCC / GND / SDA / SCL | ESP32 3V3 / GND / GPIO21 / GPIO22 |
+| MPU-6050 AD0 (if exposed) | GND for address 0x68; confirm actual address |
+| OLED VCC / GND / SDA / SCL | ESP32 3V3 / GND / GPIO21 / GPIO22 |
+| LDR VCC / GND / AO | ESP32 3V3 / GND / GPIO34 (ADC1) |
+| SG90 red / brown / orange | Approved external 5 V / common GND / GPIO18 PWM |
+| Passive buzzer VCC / GND / SIG | 3V3 only if module supports it / GND / GPIO19; approved driver if required |
+| Button A / B / C | GPIO25 / GPIO26 / GPIO27 respectively; other terminal to GND |
+| 100 kΩ pull-down | GPIO34 to GND, on ESP32 side of removable AO jumper |
+| External 5 V supply negative | ESP32 GND (common ground) |
+
+- Power the ESP32 via USB and the servo from the approved 5 V branch; do not connect the external positive rail to the USB-powered board.
+- Use INPUT_PULLUP on all three buttons. Pressed = LOW.
+- Verify actual pin order, polarity, voltage and current ratings. Check shared I2C pull-ups to 3.3 V and addresses (OLED commonly 0x3C).
+- GPIO34 is input-only, ADC1, with no internal pull resistor. Calibrate the LDR and prove the provisional resistor detects open AO wiring without false tamper alarms.
+- The diagram assumes a verified 3.3 V-compatible low-current passive buzzer module. If unavailable, confirm an approved driver circuit before powering it.
+- All hardware must be organizer-approved; wiring remains provisional until inspected and bench-tested.
 
 ## Telemetry
 
@@ -112,7 +148,7 @@ Prize pool: EGP 30,000 (15,000 / 10,000 / 5,000).
 
 ## Required submission (max 100 MB per file)
 
-- [ ] Complete original firmware ZIP (Arduino sketch and source/header files or PlatformIO project)
+- [ ] Complete original PlatformIO firmware ZIP (platformio.ini, src/, include/ and any required libraries)
 - [ ] MP4/MOV/WebM physical demo: authentication, servo, OLED, tamper and wire-cut
 - [ ] PNG/JPG/WebP screenshot of actual live MQTT/portal telemetry
 - [ ] Optional PDF/DOCX report with schematic, state diagram and component reasoning
@@ -120,4 +156,27 @@ Prize pool: EGP 30,000 (15,000 / 10,000 / 5,000).
 - [ ] Hour 4 surprise task tested
 - [ ] All members prepared for Day 2 individual defense
 
-No firmware implementation is claimed yet; see the plan for execution details.
+No vault firmware implementation is claimed yet; the serial-only starter is ready for development.
+
+## Development environment — PlatformIO + VS Code
+
+Open this repository root in VS Code with the PlatformIO IDE extension. Use PlatformIO Core and the ESP32 Arduino **framework** (not Arduino IDE). The configuration targets the classic ESP32 DevKit V1 (esp32dev); verify the official board before wiring.
+
+| Action | PlatformIO toolbar / terminal |
+|---|---|
+| Build | Checkmark / pio run |
+| Upload | Right arrow / pio run -t upload |
+| Serial monitor | Plug icon / pio device monitor |
+| List serial ports | pio device list |
+| Clean | pio run -t clean |
+
+Serial speed: 115200. Port auto-detection is enabled; COM6 was detected during setup, but may change. To explicitly select it, use pio run -t upload --upload-port COM6.
+
+Project layout:
+- platformio.ini — pinned ESP32 platform, board, build and serial configuration.
+- src/main.cpp — application entry point (serial-only starter).
+- include/ — shared headers.
+- docs/ — official rulebook and plan.
+- .clang-format — firmware formatting.
+
+Install project dependencies through platformio.ini as modules are selected. Do not upload the starter over existing firmware without intending to replace it. For first-time toolchain installation, internet access to the PlatformIO registry is required.

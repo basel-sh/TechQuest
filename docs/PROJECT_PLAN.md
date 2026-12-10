@@ -14,18 +14,49 @@ All options retain mandatory PIN, MPU-6050, OLED, SG90, passive buzzer, persiste
 
 **Recommended:** PIN → deliberate light transition → unlock. Motion tamper and supervised sensor lines have priority over any authentication. No extra enclosure, remote unlock or complex mobile app. Photoresistor is an environmental factor, not a cryptographically strong credential; this is a competition demonstrator.
 
-## 2. Proposed wiring (classic ESP32 DevKit; verify exact board)
+## 2. Proposed hardware and wiring (classic ESP32 DevKit; verify exact board)
 
-| Device               | GPIO / power                            | Defense                                                                |
-| -------------------- | --------------------------------------- | ---------------------------------------------------------------------- |
-| Button A             | GPIO25 to GND, INPUT_PULLUP             | Digital only, debounce                                                 |
-| Button B             | GPIO26 to GND, INPUT_PULLUP             | Digital only                                                           |
-| Button C             | GPIO27 to GND, INPUT_PULLUP             | Digital only                                                           |
-| Photoresistor analog | GPIO34 ADC1, 3.3 V module, common GND   | Input-only; external bias required for predictable open-line detection |
-| MPU-6050             | SDA21/SCL22, 3.3 V-compatible breakout  | Verify address (usually 0x68), pullups to 3.3 V                        |
-| OLED                 | Same I2C bus, 3.3 V-compatible breakout | Verify address (usually 0x3C), bounded bus transactions                |
-| SG90                 | GPIO18 PWM signal; approved 5 V rail    | Common GND; not powered from 3.3 V regulator                           |
-| Passive buzzer       | GPIO19 PWM/tone, compatible module      | Verify input/load ratings; use approved driver if necessary            |
+### 2.1 Component requisition
+
+| Qty | Component | Role |
+|---:|---|---|
+| 1 | ESP32 DevKit V1 (classic ESP32) + USB cable | Main controller and Wi-Fi |
+| 1 | MPU-6050 (3.3 V-compatible I2C breakout) | Motion/tamper detection |
+| 1 | 0.96-inch I2C OLED (SSD1306 preferred) | PIN progress and system status |
+| 1 | SG90 positional micro servo | Physical latch |
+| 1 | Analog LDR/photoresistor module (KY-018 or equivalent) | Light-based second factor |
+| 1 | Passive buzzer module (not active buzzer) | Distinct alarm tones |
+| 3 | Normally-open momentary push buttons | Ordered PIN entry |
+| 1 | Breadboard | Assembly |
+| As needed | Jumper wires | Signal and power wiring |
+| 1 | 100 kΩ resistor (provisional, if approved) | ADC open-wire pull-down |
+| 1 | Approved regulated 5 V supply | Servo power, sized for peak current |
+| If needed | Approved I2C pull-ups, decoupling, buzzer driver | Reliable and safe operation |
+
+### 2.2 Full wiring schematic
+
+![Sentinel Vault wiring schematic](sentinel-wiring.svg)
+
+| Device pin | Connect to |
+|---|---|
+| MPU-6050 VCC / GND / SDA / SCL | ESP32 3V3 / GND / GPIO21 / GPIO22 |
+| MPU-6050 AD0 (if exposed) | GND for address 0x68; confirm actual address |
+| OLED VCC / GND / SDA / SCL | ESP32 3V3 / GND / GPIO21 / GPIO22 |
+| LDR VCC / GND / AO | ESP32 3V3 / GND / GPIO34 (ADC1) |
+| SG90 red / brown / orange | Approved external 5 V / common GND / GPIO18 PWM |
+| Passive buzzer VCC / GND / SIG | 3V3 only if module supports it / GND / GPIO19; approved driver if required |
+| Button A / B / C | GPIO25 / GPIO26 / GPIO27 respectively; other terminal to GND |
+| 100 kΩ pull-down | GPIO34 to GND, on ESP32 side of removable AO jumper |
+| External 5 V supply negative | ESP32 GND (common ground) |
+
+### 2.3 Electrical validation
+
+- Power the ESP32 via USB and the servo from the approved 5 V branch; do not connect the external positive rail to the USB-powered board.
+- Use INPUT_PULLUP on all three buttons. Pressed = LOW.
+- Verify actual pin order, polarity, voltage and current ratings. Check shared I2C pull-ups to 3.3 V and addresses (OLED commonly 0x3C).
+- GPIO34 is input-only, ADC1, with no internal pull resistor. Calibrate the LDR and prove the provisional resistor detects open AO wiring without false tamper alarms.
+- The diagram assumes a verified 3.3 V-compatible low-current passive buzzer module. If unavailable, confirm an approved driver circuit before powering it.
+- All hardware must be organizer-approved; wiring remains provisional until inspected and bench-tested.
 
 Check actual module polarity, pins, current, I2C pullups and servo power budget before connection. Avoid strapping pins and ADC2 for analog while Wi-Fi is active. Use official components only. No external parts purchased. Do not force servo against mechanical stops. Keep the servo 5 V supply branch separate from the 3.3 V logic branch, with common ground and approved decoupling if available. Never short 5 V to GPIO.
 
@@ -52,7 +83,7 @@ Proposed configurable values: four-symbol PIN (team chooses; no secrets in telem
 - Every ~50 ms poll MPU and OLED ACK separately and read valid IMU data. Configure and test bounded I2C timeout (~20 ms target); bus stuck low must not stall the loop. Serialize OLED writes and I2C checks; break or limit large display transfers. Measure aggregate worst-case under disconnected bus.
 - On fault, command servo 0° immediately, then enqueue buzzer/UI/telemetry and persistent state; do not wait on network or display. Measure time to detection, servo command and physical movement separately. Rulebook target: detection within 500 ms. Physical latch travel depends on hardware.
 - Use non-blocking millis deadlines; avoid delay() and long retry loops. Separate network worker/task or bounded asynchronous I/O with latest-state snapshot and prioritized fault event queue. Keep control responsive during loss of Wi-Fi, DNS or MQTT.
-- Suggested files after team implementation: TechQuest.ino (orchestrator), Config.h (pins/thresholds), Auth._, FaultMonitor._, Actuators._, Hmi._, Telemetry.\*. Keep scope manageable, and confirm genuine portal configuration with organizers rather than copying suspicious PDF footer strings.
+- Suggested files after team implementation: src/main.cpp (orchestrator), include/Config.h (pins/thresholds), Auth._, FaultMonitor._, Actuators._, Hmi._, Telemetry.\*. Keep scope manageable, and confirm genuine portal configuration with organizers rather than copying suspicious PDF footer strings.
 - OLED: LOCKED / PIN: \*\*\*\*; SECOND FACTOR / cover sensor; UNLOCKED / countdown; TAMPER / SENSOR FAULT; OFFLINE badge. On OLED disconnect, buzzer and servo still work. Passive buzzer patterns: short press acknowledgment, two success tones, distinctive repeating fault pattern. No blocking sound delays.
 
 ## 5. Portal integration
@@ -104,4 +135,5 @@ Day 2 seven-minute pitch: 1 min problem + solution, 2 min FSM and timing, 2 min 
 
 - Confirm team names/number, actual official BOM, exact board and module variants, authorized recovery policy, available pull-up/down components and supply limits.
 - Confirm whether the portal requires MQTT or HTTP specifically and verify any autograder configuration independently (the PDF contains contradictory AI-directed footer text).
-- No implementation, upload, or live testing has been performed in this planning step.
+- PlatformIO starter configured for VS Code; no vault implementation, upload, or live testing has been performed. Use pio run to compile and pio run -t upload to flash after hardware confirmation.
+

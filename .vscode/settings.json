@@ -1,0 +1,8 @@
+{
+    "C_Cpp.default.configurationProvider": "platformio.platformio-ide",
+    "C_Cpp.clang_format_style": "file",
+    "C_Cpp.formatting": "clangFormat",
+    "[cpp]": {
+        "editor.formatOnSave": true
+    }
+}
