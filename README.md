@@ -10,6 +10,7 @@
 - [Competition portal](https://techquest-portal-production.up.railway.app/)
 - [Official rulebook](docs/TechQuest_Competition_Rulebook.pdf)
 - [Engineering and competition plan](docs/PROJECT_PLAN.md)
+- [Hardware-to-firmware wiring contract](docs/HARDWARE_WIRING.md)
 - [Submission portal](https://techquest-portal-production.up.railway.app/submit)
 - [Leaderboard](https://techquest-portal-production.up.railway.app/leaderboard)
 
@@ -60,33 +61,37 @@ All three must explain and modify their own subsystem during Day 2 defense.
 | 1 | Breadboard | Assembly |
 | As needed | Jumper wires | Signal and power wiring |
 | 1 | 100 kΩ resistor (provisional, if approved) | ADC open-wire pull-down |
-| 1 | Approved regulated 5 V supply | Servo power, sized for peak current |
-| If needed | Approved I2C pull-ups, decoupling, buzzer driver | Reliable and safe operation |
+| 0 | External power supplies / additional capacitors | Not available; laptop USB only |
+| If needed and approved | I2C pull-ups / buzzer driver | Only if module verification requires them |
 
 Our previously listed private ESP32, SG90, MPU-6050, buzzer, switches and HW-A017 kit are practice/reference equipment only; never bring them into the official build unless the organizers explicitly authorize them.
 
-## Full wiring schematic
+## Full wiring schematic — V1.0 (laptop USB only)
 
 ![Sentinel Vault wiring schematic](docs/sentinel-wiring.svg)
 
 | Device pin | Connect to |
 |---|---|
 | MPU-6050 VCC / GND / SDA / SCL | ESP32 3V3 / GND / GPIO21 / GPIO22 |
-| MPU-6050 AD0 (if exposed) | GND for address 0x68; confirm actual address |
+| MPU-6050 AD0 (if exposed) | GND for address 0x68; verify actual address |
+| MPU-6050 INT / XDA / XCL | Not connected |
 | OLED VCC / GND / SDA / SCL | ESP32 3V3 / GND / GPIO21 / GPIO22 |
 | LDR VCC / GND / AO | ESP32 3V3 / GND / GPIO34 (ADC1) |
-| SG90 red / brown / orange | Approved external 5 V / common GND / GPIO18 PWM |
-| Passive buzzer VCC / GND / SIG | 3V3 only if module supports it / GND / GPIO19; approved driver if required |
+| LDR DO (if present) | Not connected |
+| SG90 red / brown / orange | Verified USB-derived 5V/VIN output / common GND / GPIO18 PWM |
+| Passive buzzer VCC / GND / SIG | 3V3 / GND / GPIO19, only for a verified compatible powered module; check pin labels |
 | Button A / B / C | GPIO25 / GPIO26 / GPIO27 respectively; other terminal to GND |
-| 100 kΩ pull-down | GPIO34 to GND, on ESP32 side of removable AO jumper |
-| External 5 V supply negative | ESP32 GND (common ground) |
+| 100 kΩ pull-down (if supplied/approved) | GPIO34 to GND, on ESP32 side of removable AO jumper |
+| Laptop USB | ESP32 USB connector; sole power source |
+| GPIO32 / GPIO33 | Unconnected; reserved for surprise challenge |
 
-- Power the ESP32 via USB and the servo from the approved 5 V branch; do not connect the external positive rail to the USB-powered board.
-- Use INPUT_PULLUP on all three buttons. Pressed = LOW.
-- Verify actual pin order, polarity, voltage and current ratings. Check shared I2C pull-ups to 3.3 V and addresses (OLED commonly 0x3C).
-- GPIO34 is input-only, ADC1, with no internal pull resistor. Calibrate the LDR and prove the provisional resistor detects open AO wiring without false tamper alarms.
-- The diagram assumes a verified 3.3 V-compatible low-current passive buzzer module. If unavailable, confirm an approved driver circuit before powering it.
-- All hardware must be organizer-approved; wiring remains provisional until inspected and bench-tested.
+- Laptop USB is the sole supply; no external supply or additional capacitors are available. Use the ESP32's verified USB-derived 5V/VIN header for the SG90 **only if** the exact board's schematic/rating, USB port and cable support total peak current, including Wi-Fi and servo startup/stall. Measure rail voltage under load; if unsuitable, stop and request an organizer-approved alternative. Never power the SG90 from 3V3. Do not feed external power into VIN.
+- All grounds are common. Keep the 5 V servo branch and 3.3 V sensor branch separate; never apply 5 V to a GPIO. Use short wires, a low-friction latch and avoid mechanical stalls; disconnect USB before rewiring.
+- Use INPUT_PULLUP on the buttons (released HIGH, pressed LOW); start with 25 ms non-blocking debounce.
+- Shared I2C: SDA GPIO21, SCL GPIO22, 100 kHz initially. Verify onboard pull-ups terminate at 3.3 V, and scan for MPU 0x68 (AD0 LOW) and OLED 0x3C (typical). If suitable pull-ups are absent, obtain approved parts before use.
+- GPIO34 is ADC1, input-only, with no internal pull resistor. Fit the provisional 100 kΩ pull-down on the ESP32 side of the removable AO wire. No additional ADC capacitor: use software filtering for normal light readings; supervise raw fault samples independently. Calibrate light polarity, healthy range, hysteresis and dwell; separately test AO, VCC and GND disconnection. If covered and disconnected readings overlap, the design does not yet meet fault discrimination.
+- Buzzer direct connection is conditional on module pinout, current and 3.3 V compatibility; an unused middle pin must remain unconnected. If a driver is required but unavailable, do not connect it directly. Use separate PWM timer/frequency settings for buzzer and 50 Hz servo.
+- All hardware must be organizer-approved. The USB-powered design is a team-selected wiring baseline, not physically validated or guaranteed to operate. Test brownout, reboot lockout and physical latch security; a commanded angle is not position feedback.
 
 ## Telemetry
 

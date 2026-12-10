@@ -30,37 +30,43 @@ All options retain mandatory PIN, MPU-6050, OLED, SG90, passive buzzer, persiste
 | 1 | Breadboard | Assembly |
 | As needed | Jumper wires | Signal and power wiring |
 | 1 | 100 kΩ resistor (provisional, if approved) | ADC open-wire pull-down |
-| 1 | Approved regulated 5 V supply | Servo power, sized for peak current |
-| If needed | Approved I2C pull-ups, decoupling, buzzer driver | Reliable and safe operation |
+| 0 | External power supplies / additional capacitors | Not available; laptop USB only |
+| If needed and approved | I2C pull-ups / buzzer driver | Only if module verification requires them |
 
-### 2.2 Full wiring schematic
+### 2.2 Full wiring schematic — V1.0 (laptop USB only)
 
 ![Sentinel Vault wiring schematic](sentinel-wiring.svg)
 
 | Device pin | Connect to |
 |---|---|
 | MPU-6050 VCC / GND / SDA / SCL | ESP32 3V3 / GND / GPIO21 / GPIO22 |
-| MPU-6050 AD0 (if exposed) | GND for address 0x68; confirm actual address |
+| MPU-6050 AD0 (if exposed) | GND for address 0x68; verify actual address |
+| MPU-6050 INT / XDA / XCL | Not connected |
 | OLED VCC / GND / SDA / SCL | ESP32 3V3 / GND / GPIO21 / GPIO22 |
 | LDR VCC / GND / AO | ESP32 3V3 / GND / GPIO34 (ADC1) |
-| SG90 red / brown / orange | Approved external 5 V / common GND / GPIO18 PWM |
-| Passive buzzer VCC / GND / SIG | 3V3 only if module supports it / GND / GPIO19; approved driver if required |
+| LDR DO (if present) | Not connected |
+| SG90 red / brown / orange | Verified USB-derived 5V/VIN output / common GND / GPIO18 PWM |
+| Passive buzzer VCC / GND / SIG | 3V3 / GND / GPIO19, only for a verified compatible powered module; check pin labels |
 | Button A / B / C | GPIO25 / GPIO26 / GPIO27 respectively; other terminal to GND |
-| 100 kΩ pull-down | GPIO34 to GND, on ESP32 side of removable AO jumper |
-| External 5 V supply negative | ESP32 GND (common ground) |
+| 100 kΩ pull-down (if supplied/approved) | GPIO34 to GND, on ESP32 side of removable AO jumper |
+| Laptop USB | ESP32 USB connector; sole power source |
+| GPIO32 / GPIO33 | Unconnected; reserved for surprise challenge |
 
 ### 2.3 Electrical validation
 
-- Power the ESP32 via USB and the servo from the approved 5 V branch; do not connect the external positive rail to the USB-powered board.
-- Use INPUT_PULLUP on all three buttons. Pressed = LOW.
-- Verify actual pin order, polarity, voltage and current ratings. Check shared I2C pull-ups to 3.3 V and addresses (OLED commonly 0x3C).
-- GPIO34 is input-only, ADC1, with no internal pull resistor. Calibrate the LDR and prove the provisional resistor detects open AO wiring without false tamper alarms.
-- The diagram assumes a verified 3.3 V-compatible low-current passive buzzer module. If unavailable, confirm an approved driver circuit before powering it.
-- All hardware must be organizer-approved; wiring remains provisional until inspected and bench-tested.
+- Laptop USB is the sole supply; no external supply or additional capacitors are available. Use the ESP32's verified USB-derived 5V/VIN header for the SG90 **only if** the exact board's schematic/rating, USB port and cable support total peak current, including Wi-Fi and servo startup/stall. Measure rail voltage under load; if unsuitable, stop and request an organizer-approved alternative. Never power the SG90 from 3V3. Do not feed external power into VIN.
+- All grounds are common. Keep the 5 V servo branch and 3.3 V sensor branch separate; never apply 5 V to a GPIO. Use short wires, a low-friction latch and avoid mechanical stalls; disconnect USB before rewiring.
+- Use INPUT_PULLUP on the buttons (released HIGH, pressed LOW); start with 25 ms non-blocking debounce.
+- Shared I2C: SDA GPIO21, SCL GPIO22, 100 kHz initially. Verify onboard pull-ups terminate at 3.3 V, and scan for MPU 0x68 (AD0 LOW) and OLED 0x3C (typical). If suitable pull-ups are absent, obtain approved parts before use.
+- GPIO34 is ADC1, input-only, with no internal pull resistor. Fit the provisional 100 kΩ pull-down on the ESP32 side of the removable AO wire. No additional ADC capacitor: use software filtering for normal light readings; supervise raw fault samples independently. Calibrate light polarity, healthy range, hysteresis and dwell; separately test AO, VCC and GND disconnection. If covered and disconnected readings overlap, the design does not yet meet fault discrimination.
+- Buzzer direct connection is conditional on module pinout, current and 3.3 V compatibility; an unused middle pin must remain unconnected. If a driver is required but unavailable, do not connect it directly. Use separate PWM timer/frequency settings for buzzer and 50 Hz servo.
+- All hardware must be organizer-approved. The USB-powered design is a team-selected wiring baseline, not physically validated or guaranteed to operate. Test brownout, reboot lockout and physical latch security; a commanded angle is not position feedback.
 
-Check actual module polarity, pins, current, I2C pullups and servo power budget before connection. Avoid strapping pins and ADC2 for analog while Wi-Fi is active. Use official components only. No external parts purchased. Do not force servo against mechanical stops. Keep the servo 5 V supply branch separate from the 3.3 V logic branch, with common ground and approved decoupling if available. Never short 5 V to GPIO.
+Check actual module polarity, pins, current, I2C pullups and servo power budget before connection. Avoid strapping pins and ADC2 for analog while Wi-Fi is active. Use official components only. No external parts purchased. Do not force servo against mechanical stops. Keep the USB-derived servo 5 V branch separate from the 3.3 V logic branch, with common ground. No additional capacitors or external supply are available; power integrity must be validated before integrated testing. Never short 5 V to GPIO.
 
 For ADC supervision, requisition an approved bias resistor placed on the ESP32 side of the removable signal jumper so an open line is driven toward a fault rail. Start by testing a weak pull-down (e.g. 100 kΩ if supplied) against normal sensor output impedance. Ensure normal calibrated readings are comfortably inside 10–4085 across the actual light range; if not, adjust approved conditioning or select the Hall backup. Test signal, power and ground disconnections individually; a rail check alone cannot guarantee detection of every open wire. Do not claim coverage until measured.
+
+See [HARDWARE_WIRING.md](HARDWARE_WIRING.md) for the pin/interface contract, assembly steps and pending verification gates.
 
 ## 3. State machine and security
 
@@ -74,12 +80,12 @@ For ADC supervision, requisition an approved bias resistor placed on the ESP32 s
 | Any state          | I2C fault, rail fault, physical tamper                     | Immediately command 0°, latch alarm, sound fault pattern, enqueue telemetry                  |
 | LOCKOUT / ALARM    | Reboot, network event, arbitrary PIN                       | Remain locked; no remote unlock; only organizer-approved recovery after healthy sensors      |
 
-Proposed configurable values: four-symbol PIN (team chooses; no secrets in telemetry), 30 ms debounce, 10-second authentication timeout, 300 ms analog dwell, three failed attempts before persistent lockout. Confirm thresholds and recovery policy with organizers. Require initial healthy bright baseline before cover transition; do not accept an already-covered sensor as fresh authentication. Use separate enter and exit light thresholds calibrated from measured bright/dark samples. Store fail counter and lockout/tamper latch at transitions, not every loop; fail closed if storage fails. Verify restart cannot clear lockout. Tamper monitoring remains active in UNLOCKED. Use IMU baseline and sustained motion threshold experimentally calibrated; unplug/fault detection is independent of motion filtering.
+Proposed configurable values: four-symbol PIN (team chooses; no secrets in telemetry), 25 ms debounce, 10-second authentication timeout, 300 ms analog dwell, three failed attempts before persistent lockout. Confirm thresholds and recovery policy with organizers. Require initial healthy bright baseline before cover transition; do not accept an already-covered sensor as fresh authentication. Use separate enter and exit light thresholds calibrated from measured bright/dark samples. Store fail counter and lockout/tamper latch at transitions, not every loop; fail closed if storage fails. Verify restart cannot clear lockout. Tamper monitoring remains active in UNLOCKED. Use IMU baseline and sustained motion threshold experimentally calibrated; unplug/fault detection is independent of motion filtering.
 
 ## 4. Architecture and latency budget
 
 - Control loop owns FSM, debounce, ADC sampling, I2C supervision, servo and buzzer. Prioritize safety events over all other transitions.
-- Every ~20 ms sample ADC; rail violations below 10 or above 4085 bypass authentication hysteresis. Target 2 consecutive rail samples at most; reset stable authentication dwell on invalid samples.
+- Every ~20 ms sample ADC; provisional raw fault thresholds (below 10 or above 4085 at 12-bit resolution) bypass authentication hysteresis. Calibrate actual rail signatures and ADC attenuation; do not assume 3.3 V maps linearly to 4095. Target 2 consecutive rail samples at most; reset stable authentication dwell on invalid samples.
 - Every ~50 ms poll MPU and OLED ACK separately and read valid IMU data. Configure and test bounded I2C timeout (~20 ms target); bus stuck low must not stall the loop. Serialize OLED writes and I2C checks; break or limit large display transfers. Measure aggregate worst-case under disconnected bus.
 - On fault, command servo 0° immediately, then enqueue buzzer/UI/telemetry and persistent state; do not wait on network or display. Measure time to detection, servo command and physical movement separately. Rulebook target: detection within 500 ms. Physical latch travel depends on hardware.
 - Use non-blocking millis deadlines; avoid delay() and long retry loops. Separate network worker/task or bounded asynchronous I/O with latest-state snapshot and prioritized fault event queue. Keep control responsive during loss of Wi-Fi, DNS or MQTT.
@@ -117,7 +123,8 @@ Submit as soon as allowed, aiming 15:00–15:10. Prioritize basic physical unloc
 | Jitter at light threshold / button bounce           | No false unlock or double press                        |
 | Pull MPU SDA/SCL or power                           | Detect within 500 ms if bus health fails; lock + fault |
 | Pull OLED SDA/SCL or power                          | Same; buzzer works without OLED                        |
-| Pull ADC signal / short signal to safe 3.3 V or GND | Detect rail fault; lock; never use 5 V                 |
+| Pull ADC AO, VCC, GND individually; test safe rail shorts | Detect calibrated faults; lock; never use 5 V; record any undetected case |
+| USB-only power under servo startup and Wi-Fi load | Verify board/port ratings and stable rails; stop if overload, overheating or resets occur |
 | Shake vault while unlocked                          | Immediate locked command, persistent alarm             |
 | Wi-Fi/broker unavailable                            | Local security still works; reconnect and report       |
 | Repeated servo movement under Wi-Fi load            | No brownout/reset; stable physical latch               |
