@@ -59,3 +59,15 @@ Timing targets (engineering starting points, not measured): ADC every ~20 ms, co
 7. Measure fault detection, lock command and physical movement separately; record actual results. No hardware validation has been performed yet.
 
 If the available hardware cannot meet current, signal or fault-detection requirements, flag the limitation to the team/organizer rather than claiming a pass.
+
+
+## Bench-confirmed motion-sensor variant
+
+The user's hardware test and serial trace identify WHO_AM_I=0x70 at bus address
+0x68, consistent with MPU-6500 rather than MPU-6050. Firmware now supports both
+known variants using the same GPIO21/GPIO22 wiring, separate identity-specific
+filter setup and verified range/clock/filter readback. Address 0x70 alone is not
+accepted as a supported motion-sensor bus address. The originally proposed BOM
+remains an MPU-6050; confirm the supplied variant against the official component
+requisition. This compatibility note does not claim the remaining hardware tests
+or the USB power/current gates have passed.

@@ -1,3 +1,5 @@
+// Telemetry-only worker on core 0: bounded connection attempts cannot authorize physical access.
+// MQTT is a minimal outbound 3.1.1/QoS-0 implementation; there are no control subscriptions.
 #include "Config.h"
 #include "Services.h"
 #include <WiFi.h>
@@ -6,12 +8,14 @@
 #include <freertos/queue.h>
 
 namespace {
+// A one-item queue retains the newest state during outages; atomics expose status to the UI.
 QueueHandle_t queue = nullptr;
 std::atomic<bool> online{false};
 std::atomic<bool> wifiConnected{false};
 std::atomic<const char*> networkStatus{"NOT STARTED"};
 WiFiClient client;
 char topic[96];
+// MQTT Remaining Length uses variable-length base-128 bytes before the packet body.
 bool sendPacket(uint8_t header, const uint8_t* data, size_t length) {
     uint8_t prefix[5];
     size_t i = 0, n = length;
@@ -23,6 +27,7 @@ bool sendPacket(uint8_t header, const uint8_t* data, size_t length) {
     } while (n);
     return client.write(prefix, i) == i && client.write(data, length) == length;
 }
+// CONNECT uses a unique client ID and requires a valid successful CONNACK.
 bool connectBroker() {
     networkStatus = "BROKER TCP/DNS CONNECTING";
     client.stop();
@@ -58,6 +63,7 @@ bool connectBroker() {
     networkStatus = accepted ? "BROKER CONNECTED" : "MQTT CONNECT REJECTED/INVALID";
     return accepted;
 }
+// Publish only public status fields. A successful TCP write is not portal acknowledgement.
 bool publish(const Snapshot& s) {
     char json[320];
     const char* status = safeStateName(s.state);
@@ -76,6 +82,7 @@ bool publish(const Snapshot& s) {
     memcpy(body + 2 + t, json, size);
     return sendPacket(0x30, body, 2 + t + size);
 }
+// All DNS/TCP/reconnect waits live here, away from GPIO/I2C/authentication deadlines.
 void worker(void*) {
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
@@ -102,6 +109,11 @@ void worker(void*) {
                 lastWifi = now;
                 WiFi.reconnect();
             }
+            continue;
+        }
+        if (!cfg::team[0]) {
+            online = false;
+            networkStatus = "WIFI CONNECTED; MQTT DISABLED: MISSING TEAM";
             continue;
         }
         if (!client.connected()) {
@@ -135,14 +147,15 @@ void worker(void*) {
     }
 }
 } // namespace
+// Missing credentials/team leave local security fully usable offline.
 void telemetryBegin() {
-    if (!cfg::ssid[0] || !cfg::team[0]) {
+    if (!cfg::ssid[0]) {
         networkStatus = "DISABLED: MISSING WIFI/TEAM CONFIG";
         Serial.println("MQTT disabled: configure Wi-Fi and assigned team in Config.h.");
         return;
     }
-    if (strlen(cfg::team) != 2 || cfg::team[0] < '0' || cfg::team[0] > '9' || cfg::team[1] < '0' ||
-        cfg::team[1] > '9') {
+    if (cfg::team[0] && (strlen(cfg::team) != 2 || cfg::team[0] < '0' || cfg::team[0] > '9' ||
+                        cfg::team[1] < '0' || cfg::team[1] > '9')) {
         networkStatus = "DISABLED: TEAM MUST BE TWO DIGITS";
         Serial.println("MQTT disabled: team must be the assigned two-digit suffix.");
         return;
@@ -163,6 +176,7 @@ void telemetryBegin() {
         Serial.println("Telemetry task unavailable; local security remains active.");
     }
 }
+// FreeRTOS copies this POD snapshot, so no pointers to mutable control data are shared.
 void telemetryUpdate(const Snapshot& s) {
     if (queue)
         xQueueOverwrite(queue, &s);

@@ -9,7 +9,7 @@ using std::max;
 using std::min;
 constexpr int HIGH = 1, LOW = 0, INPUT_PULLUP = 2, ADC_11db = 3;
 inline uint32_t clockMs = 0;
-inline int adcValue = 2000;
+inline int adcValue = 1140;
 inline int pins[40];
 inline uint32_t millis() { return clockMs; }
 inline void delay(unsigned n) { clockMs += n; }

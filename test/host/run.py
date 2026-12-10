@@ -9,7 +9,7 @@ out = root / '.pio' / 'host-tests'
 out.mkdir(parents=True, exist_ok=True)
 exe = out / 'checks.exe'
 subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Itest/host', '-Iinclude', 'test/host/check.cpp', '-o', str(exe)], cwd=root, check=True)
-for case in ['unlock-relock', 'already-covered', 'lockout', 'restore-lockout', 'restore-alarm', 'delete', 'timeout', 'wire-cut', 'i2c-cut', 'oled-cut', 'storage-fail', 'debounce', 'corrupt-storage', 'boot-rail-fault', 'manual-lock', 'chords', 'cancel-factor', 'wraparound', 'diagnostics-once', 'diagnostics-alarm', 'diagnostics-missing-imu', 'diagnostics-rail', 'imu-address69', 'imu-who70', 'imu-bus70', 'imu-short-read', 'imu-reset-fail', 'imu-transient-id', 'imu-ambiguous', 'imu-startup-timing', 'imu-runtime-cut', 'preview']:
+for case in ['unlock-relock', 'already-covered', 'lockout', 'restore-lockout', 'restore-alarm', 'delete', 'timeout', 'wire-cut', 'i2c-cut', 'oled-cut', 'storage-fail', 'debounce', 'corrupt-storage', 'boot-rail-fault', 'manual-lock', 'chords', 'cancel-factor', 'wraparound', 'diagnostics-once', 'diagnostics-alarm', 'diagnostics-missing-imu', 'diagnostics-rail', 'imu-address69', 'imu-who70', 'imu-unknown-id', 'imu-config-mismatch', 'imu6500-unlock-tamper', 'imu6500-saved-alarm', 'imu6500-filter-mismatch', 'imu-bus70', 'imu-short-read', 'imu-reset-fail', 'imu-transient-id', 'imu-ambiguous', 'imu-startup-timing', 'imu-runtime-cut', 'imu-burst-read-fail', 'ldr-measured', 'ldr-midband', 'ldr-release', 'ldr-fault-dwell', 'ldr-boot-covered', 'preview']:
     subprocess.run([str(exe), case], cwd=root, check=True)
 # Contact sheet from the exact 128x64 production framebuffer, enlarged 4x.
 w, h = 3*528+16, 3*272+16

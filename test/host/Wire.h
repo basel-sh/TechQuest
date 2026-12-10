@@ -4,10 +4,14 @@
 struct WireMock {
     uint8_t addr = 0, reg = 0, value = 0, imuAddress = 0x68, whoAmI = 0x68;
     uint8_t bytesWritten = 0, temporaryBadIds = 0;
+    uint8_t registers[128] = {};
+    uint8_t badReadRegister = 0xFF;
+    int16_t gyroXRaw = 0;
     int pos = 0;
     bool first = true;
     bool imu = true, oled = true;
     bool unexpected70 = false, secondImu = false, failReset = false, shortRead = false;
+    bool failBurst = false;
     bool resetSeen = false, signalResetSeen = false, wakeSeen = false;
     bool earlyIdRead = false, earlyDataRead = false;
     uint32_t resetAt = 0, signalResetAt = 0, wakeAt = 0;
@@ -32,6 +36,8 @@ struct WireMock {
         bool isImu = imu && (addr == imuAddress || (secondImu && addr == 0x69));
         if (!isImu)
             return (addr == 0x3C && oled) || (addr == 0x70 && unexpected70) ? 0 : 2;
+        if (bytesWritten >= 2 && reg == 0x1D)
+            assert(whoAmI == 0x70);
         if (bytesWritten >= 2 && reg == 0x6B && value == 0x80) {
             if (failReset)
                 return 2;
@@ -47,11 +53,13 @@ struct WireMock {
             wakeSeen = true;
             wakeAt = millis();
         }
+        if (bytesWritten >= 2)
+            registers[reg] = value;
         return 0;
     }
     size_t requestFrom(uint8_t, size_t n, bool) {
         pos = 0;
-        if (shortRead)
+        if (shortRead || (failBurst && reg == 0x3B))
             return 0;
         return n;
     }
@@ -64,8 +72,15 @@ struct WireMock {
             }
             return whoAmI;
         }
+        if (reg != 0x3B)
+            return registers[reg] ^ (reg == badReadRegister ? 0x08 : 0);
         earlyDataRead |= !wakeSeen || millis() - wakeAt < 100;
-        return pos++ == 4 ? 0x40 : 0;
+        int index = pos++;
+        if (index == 8)
+            return uint16_t(gyroXRaw) >> 8;
+        if (index == 9)
+            return uint16_t(gyroXRaw) & 0xFF;
+        return index == 4 ? 0x20 : 0;
     }
 };
 inline WireMock Wire;

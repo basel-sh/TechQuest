@@ -1,3 +1,5 @@
+// Native SSD1306 renderer: 1024-byte page buffer, 10/45/9-pixel header/body/footer.
+// Drawing changes pixels only; this module cannot change the security state.
 #include "Config.h"
 #include "Services.h"
 #include <Wire.h>
@@ -6,6 +8,7 @@
 namespace {
 uint8_t frame[1024];
 uint8_t page = 0;
+// Five-column glyphs store seven vertical pixels per column (A-Z, then 0-9).
 const uint8_t glyphs[][5] = {{0x7e, 0x11, 0x11, 0x11, 0x7e}, {0x7f, 0x49, 0x49, 0x49, 0x36},
                              {0x3e, 0x41, 0x41, 0x41, 0x22}, {0x7f, 0x41, 0x41, 0x22, 0x1c},
                              {0x7f, 0x49, 0x49, 0x49, 0x41}, {0x7f, 0x09, 0x09, 0x09, 0x01},
@@ -25,6 +28,7 @@ const uint8_t glyphs[][5] = {{0x7e, 0x11, 0x11, 0x11, 0x7e}, {0x7f, 0x49, 0x49, 
                              {0x3c, 0x4a, 0x49, 0x49, 0x30}, {1, 0x71, 9, 5, 3},
                              {0x36, 0x49, 0x49, 0x49, 0x36}, {6, 0x49, 0x49, 0x29, 0x1e}};
 bool ink = true;
+// SSD1306 memory groups eight vertical pixels per byte; ink=false erases pixels.
 void pixel(int x, int y) {
     if (x >= 0 && x < 128 && y >= 0 && y < 64) {
         uint8_t& v = frame[x + (y / 8) * 128];
@@ -34,6 +38,7 @@ void pixel(int x, int y) {
             v &= ~(1 << (y % 8));
     }
 }
+// Integer Bresenham lines keep icon geometry small and deterministic.
 void line(int x, int y, int x2, int y2) {
     int dx = abs(x2 - x), sx = x < x2 ? 1 : -1, dy = -abs(y2 - y), sy = y < y2 ? 1 : -1,
         e = dx + dy;
@@ -58,6 +63,7 @@ void rect(int x, int y, int w, int h, bool fill = false) {
             if (fill || i == 0 || j == 0 || i == w - 1 || j == h - 1)
                 pixel(x + i, y + j);
 }
+// Render fixed-width labels and punctuation without heap allocation or font libraries.
 void label(int x, int y, const char* t, int scale = 1) {
     while (*t) {
         char c = *t++;
@@ -149,6 +155,7 @@ void footer(const char* text) {
     center(56, text);
     ink = true;
 }
+// Freeze one complete frame from a snapshot; page transfers use it until the next frame.
 void compose(const Snapshot& s, uint32_t now) {
     (void)now;
     memset(frame, 0, sizeof(frame));
@@ -250,6 +257,7 @@ void compose(const Snapshot& s, uint32_t now) {
         break;
     }
 }
+// Command/control bytes and pixel data use separate I2C transaction types.
 bool command(const uint8_t* p, size_t n) {
     Wire.beginTransmission(cfg::oled);
     Wire.write(0);
@@ -257,6 +265,7 @@ bool command(const uint8_t* p, size_t n) {
     return Wire.endTransmission() == 0;
 }
 } // namespace
+// SSD1306 128x64 initialization; other controllers require their own sequence.
 bool oledBegin() {
     const uint8_t init[] = {0xae, 0xd5, 0x80, 0xa8, 0x3f, 0xd3, 0,    0x40, 0x8d,
                             0x14, 0x20, 0,    0xa1, 0xc8, 0xda, 0x12, 0x81, 0x8f,
@@ -264,6 +273,7 @@ bool oledBegin() {
     page = 0;
     return command(init, sizeof(init));
 }
+// Send one page per call in Wire-buffer-sized chunks to keep sensor checks responsive.
 bool oledDraw(const Snapshot& s, uint32_t now) {
     if (page == 0)
         compose(s, now);

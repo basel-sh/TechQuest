@@ -1,0 +1,52 @@
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:1184
+load:0x40078000,len:13232
+load:0x40080400,len:3028
+entry 0x400805e4
+Startup checks running; keep still, uncover LDR and release buttons.
+ALARM: LATCHED ALARM
+MQTT disabled: configure Wi-Fi and assigned team in Config.h.
+Sentinel Vault: keep still and LDR uncovered on boot.
+[I2C SCAN] ACK address=0x3C
+[I2C SCAN] ACK address=0x68
+[MPU] Selected I2C address=0x68 (expected wiring=0x68)
+[MPU ID] bus-address=0x68 register=0x75 WHO_AM_I=0x70 read=OK try=1
+[MPU MODEL] MPU6500 detected; ranges +/-4g and +/-500deg/s
+[MPU READY] model=MPU6500 config=VERIFIED bus-address=0x68 WHO_AM_I=0x70
+
+========== SENTINEL VAULT STARTUP REPORT ==========
+[INFO] Target esp32dev / Arduino; I2C SDA=21 SCL=22 100kHz: OK
+[OK] MPU GPIO21/22 address=0x68 WHO_AM_I=0x70 data=plausible
+[INFO] MPU acceleration=0.99g rotation=0.0deg/s baseline=PENDING/BLOCKED
+[MPU DETAIL] probe68=0 probe69=2 last-error=0 config=VERIFIED MPU6500 READY
+[OK] OLED GPIO21/22 address=0x3C init/page-writes; image requires visual check
+[OK] LDR GPIO34 ADC=1066 min=1047 max=1104 samples=94 rail-faults=0
+[PENDING/BLOCKED] LDR bright calibration; polarity/cover response and wire cuts need bench test
+[MANUAL] Buttons A=25 B=26 C=27 INPUT_PULLUP; boot LOW mask=0x00
+[MANUAL] LOW may mean held/shorted; HIGH cannot prove a button is connected. Test A/B/C.
+[OK] Servo GPIO18 PWM 50Hz lock=1000us; current command=0 deg, movement UNVERIFIED
+[OK] Buzzer GPIO19 PWM init (separate timer); sound/wiring UNVERIFIED
+[OK] NVS open/read; saved attempts=0 saved alarm=YES; write test NOT RUN
+[STATE] 7 ALARM; safe_state=TAMPER_ALARM tamper_alert=true attempts=0 reason=LATCHED ALARM
+[DISABLED] WiFi=OFFLINE MQTT=DISABLED: MISSING WIFI/TEAM CONFIG
+[CONFIG] Set actual WiFi SSID/password and assigned team in include/Config.h.
+[MANUAL] Confirm the portal receives this exact team topic and matching live fields.
+[MANUAL] USB 5V/3V3 rails, power budget and physical latch security are not measurable here.
+[SUMMARY] SECURITY/CALIBRATION BLOCKED; manual checks remain. Security state was not cleared.
+========== END STARTUP REPORT ==========
+
+State=7(ALARM) safe_state=TAMPER_ALARM tamper_alert=true ADC=1071 attempts=0 angle=0 WiFi=OFF MQTT=DISABLED: MISSING WIFI/TEAM CONFIG reason=LATCHED ALARM
+State=7(ALARM) safe_state=TAMPER_ALARM tamper_alert=true ADC=1085 attempts=0 angle=0 WiFi=OFF MQTT=DISABLED: MISSING WIFI/TEAM CONFIG reason=LATCHED ALARM
+[  7073][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error 263
+[MPU READ FAIL] address=0x68 reg=0x3B requested=14 received=0 elapsed=1010ms
+State=7(ALARM) safe_state=TAMPER_ALARM tamper_alert=true ADC=1061 attempts=0 angle=0 WiFi=OFF MQTT=DISABLED: MISSING WIFI/TEAM CONFIG reason=LATCHED ALARM
+State=7(ALARM) safe_state=TAMPER_ALARM tamper_alert=true ADC=1086 attempts=0 angle=0 WiFi=OFF MQTT=DISABLED: MISSING WIFI/TEAM CONFIG reason=LATCHED ALARM
+State=7(ALARM) safe_state=TAMPER_ALARM tamper_alert=true ADC=1056 attempts=0 angle=0 WiFi=OFF MQTT=DISABLED: MISSING WIFI/TEAM CONFIG reason=LATCHED ALARM
+State=7(ALARM) safe_state=TAMPER_ALARM tamper_alert=true ADC=1069 attempts=0 angle=0 WiFi=OFF MQTT=DISABLED: MISSING WIFI/TEAM CONFIG reason=LATCHED ALARM
+State=7(ALARM) safe_state=TAMPER_ALARM tamper_alert=true ADC=1075 attempts=0 angle=0 WiFi=OFF MQTT=DISABLED: MISSING WIFI/TEAM CONFIG reason=LATCHED ALARM
+State=7(ALARM) safe_state=TAMPER_ALARM tamper_alert=true ADC=1057 attempts=0 angle=0 WiFi=OFF MQTT=DISABLED: MISSING WIFI/TEAM CONFIG reason=LATCHED ALARM

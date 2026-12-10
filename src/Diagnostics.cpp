@@ -1,3 +1,5 @@
+// One startup report from observed hardware checks. Manual limitations are explicit;
+// this reporter never drives actuators, changes security state, or clears NVS.
 #include "Diagnostics.h"
 #include "Config.h"
 #include "Services.h"
@@ -53,8 +55,12 @@ void startupDiagnosticsUpdate(const StartupHealth& health, const Snapshot& s, ui
     case 3:
         Serial.printf("[INFO] MPU acceleration=%.2fg rotation=%.1fdeg/s baseline=%s\n",
                       h.accelerationG, h.rotationDps, h.imuBaseline ? "READY" : "PENDING/BLOCKED");
-        Serial.printf("[MPU DETAIL] probe68=%u probe69=%u last-error=%u %s\n", h.imuProbe68,
-                      h.imuProbe69, h.i2cLastError, h.imuStatus);
+        Serial.printf("[MPU DETAIL] probe68=%u probe69=%u last-error=%u config=%s %s\n",
+                      h.imuProbe68, h.imuProbe69, h.i2cLastError,
+                      h.imuConfigVerified ? "VERIFIED" : "UNVERIFIED", h.imuStatus);
+        Serial.printf(
+            "[MPU READ] last=%lums incomplete=%lu; valid motion data required before READY\n",
+            (unsigned long)h.imuReadMs, (unsigned long)h.imuReadFailures);
         break;
     case 4:
         Serial.printf(
@@ -67,6 +73,9 @@ void startupDiagnosticsUpdate(const StartupHealth& health, const Snapshot& s, ui
                       (unsigned long)h.adcSamples, (unsigned long)h.adcFaults);
         break;
     case 6:
+        Serial.printf("[LDR CONFIG] exposed=%u covered=%u cover>=%u release<=%u alpha=%.2f\n",
+                      cfg::ldrExposedReference, cfg::ldrCoveredReference, cfg::ldrCoverThreshold,
+                      cfg::ldrReleaseThreshold, cfg::ldrFilterAlpha);
         Serial.printf(
             "[%s] LDR bright calibration; polarity/cover response and wire cuts need bench test\n",
             v.baselineReady ? "OK" : "PENDING/BLOCKED");

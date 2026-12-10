@@ -1,0 +1,50 @@
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:1184
+load:0x40078000,len:13232
+load:0x40080400,len:3028
+entry 0x400805e4
+[BENCH] LOCK ONLY; NVS untouched; waiting for sensor power settling
+[BENCH WRITE] reg=0x6B value=0x80 error=0
+[BENCH WRITE] reg=0x68 value=0x07 error=0
+[BENCH WRITE] reg=0x6B value=0x01 error=0
+[BENCH WRITE] reg=0x1B value=0x08 error=0
+[BENCH WRITE] reg=0x1C value=0x08 error=0
+[BENCH ID] success=1 id=0x70
+[BENCH PHASE] quiet/restart
+[BENCH RESULT] quiet/restart good=121 bad=0 max=2ms
+[BENCH PHASE] quiet/stop
+[BENCH RESULT] quiet/stop good=120 bad=0 max=2ms
+[BENCH PHASE] OLED/restart
+[BENCH RESULT] OLED/restart good=98 bad=0 max=2ms
+[BENCH PHASE] OLED/stop
+[BENCH RESULT] OLED/stop good=98 bad=0 max=2ms
+[BENCH PHASE] buzzer/restart
+[ 25387][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error -1
+[ 25487][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error -1
+[ 27339][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error 263
+[ 28350][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error 263
+[ 29360][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error 263
+[ 30370][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error 263
+[ 31380][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error 263
+[BENCH RESULT] buzzer/restart good=18 bad=7 max=1009ms
+[BENCH PHASE] buzzer/stop
+[ 32390][E][Wire.cpp:513] requestFrom(): i2cRead returned Error 263
+[ 33449][E][Wire.cpp:513] requestFrom(): i2cRead returned Error 263
+[ 34507][E][Wire.cpp:513] requestFrom(): i2cRead returned Error 263
+[ 36466][E][Wire.cpp:513] requestFrom(): i2cRead returned Error 263
+[ 37524][E][Wire.cpp:513] requestFrom(): i2cRead returned Error 263
+[BENCH RESULT] buzzer/stop good=22 bad=5 max=1008ms
+[BENCH PHASE] both/restart
+[ 38608][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error 263
+[ 38630][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error -1
+[ 41635][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error 263
+[ 42658][E][Wire.cpp:499] requestFrom(): i2cWriteReadNonStop returned Error 263
+[BENCH RESULT] both/restart good=48 bad=4 max=1009ms
+[BENCH PHASE] both/stop
+[BENCH RESULT] both/stop good=98 bad=0 max=2ms
+[BENCH DONE] latch remains locked; restore production firmware

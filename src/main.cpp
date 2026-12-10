@@ -1,3 +1,5 @@
+// Control-loop owner: security FSM, I2C, ADC, buttons, servo and scheduled tones.
+// The network worker receives snapshots only and cannot unlock or reset security.
 #include "Config.h"
 #include "Diagnostics.h"
 #include "Services.h"
@@ -6,6 +8,7 @@
 #include <math.h>
 
 namespace {
+// Security state and session data are owned only by this task.
 State state = State::Boot;
 StartupHealth startupHealth;
 Preferences nvs;
@@ -28,6 +31,7 @@ struct Button {
     uint32_t changed = 0;
 };
 Button buttons[3];
+// Startup steps advance on deadlines; runtime faults never reopen this reset window.
 enum class ImuPhase : uint8_t {
     PowerWait,
     Scan,
@@ -40,33 +44,53 @@ enum class ImuPhase : uint8_t {
     Identify,
     Configure,
     Settle,
+    Verify,
+    DataCheck,
     Ready,
     Failed
 };
 ImuPhase imuPhase = ImuPhase::PowerWait;
 uint32_t imuSince = 0, scanSince = 0;
 uint8_t scanAddress = 1, imuAddress = cfg::mpu, imuConfigIndex = 0, idAttempts = 0;
+// Match the team's proven sensor sketch: +/-4g, +/-500deg/s, 50Hz, 20Hz LPFs.
+// Acceleration remains in g here; the test sketch converted its values to m/s^2.
+constexpr float imuAccelLsbPerG = 8192.0f, imuGyroLsbPerDps = 65.5f;
+struct ImuSetting {
+    uint8_t reg, value, mask;
+};
+constexpr ImuSetting imuSettings[] = {
+    {0x6C, 0, 0x3F},  {0x1B, 8, 0xFB}, {0x1C, 8, 0xF8}, {0x1A, 4, 0x07},
+    {0x19, 19, 0xFF}, {0x6B, 1, 0x7F}, {0x1D, 4, 0x0F} // Final setting is MPU6500-only.
+};
+const char* imuModel() { return startupHealth.imuId == 0x70 ? "MPU6500" : "MPU6050"; }
+uint8_t imuSettingCount() { return startupHealth.imuId == 0x70 ? 7 : 6; }
+// Unsigned subtraction keeps elapsed-time checks correct across millis() wraparound.
 bool due(uint32_t now, uint32_t then, uint32_t ms) { return now - then >= ms; }
+// Convert the configured pulse width to a 16-bit duty cycle in a 20 ms servo period.
 void servo(bool open) {
     angle = open ? 90 : 0;
     uint32_t us = open ? cfg::unlockUs : cfg::lockUs;
     ledcWrite(cfg::servoChannel, (us * 65535UL) / 20000UL);
 }
+// Start a tone now; loop() silences it at the deadline without waiting here.
 void toneFor(uint16_t hz, uint32_t ms) {
     ledcWriteTone(cfg::buzzerChannel, hz);
     beepUntil = millis() + ms;
 }
+// Store only security transitions: failed-attempt byte plus the bit-8 alarm latch.
 bool persist(bool alarm) {
     if (!storageOK)
         return false;
     uint32_t value = failures | (alarm ? 0x100U : 0U);
     return nvs.putUInt("security", value) == sizeof(value);
 }
+// Start a new state deadline and make its telemetry snapshot immediately due.
 void enter(State next, uint32_t now) {
     state = next;
     since = now;
     lastReport = now - 2000;
 }
+// Lock before serial/NVS/UI work. Preserve the first alarm and never clear it on reconnect.
 void alarm(const char* why, uint32_t now) {
     servo(false);
     if (state == State::Alarm)
@@ -78,6 +102,7 @@ void alarm(const char* why, uint32_t now) {
     persist(true);
     Serial.printf("ALARM: %s\n", reason);
 }
+// Count exactly one failed authentication and persist it before offering another attempt.
 void fail(uint32_t now) {
     servo(false);
     entered = 0;
@@ -90,6 +115,7 @@ void fail(uint32_t now) {
     enter(failures >= cfg::maxAttempts ? State::Lockout : State::Denied, now);
     toneFor(350, 180);
 }
+// Presence probe only: an ACK does not identify the chip or validate sensor data.
 bool ack(uint8_t addr) {
     Wire.beginTransmission(addr);
     return Wire.endTransmission() == 0;
@@ -97,6 +123,7 @@ bool ack(uint8_t addr) {
 bool imuAcked(uint8_t address) {
     return startupHealth.i2cSeen[address / 8] & (1U << (address % 8));
 }
+// Address follows the startup scan; all Wire operations stay on the control task.
 bool regWrite(uint8_t reg, uint8_t value) {
     Wire.beginTransmission(imuAddress);
     Wire.write(reg);
@@ -104,21 +131,32 @@ bool regWrite(uint8_t reg, uint8_t value) {
     startupHealth.i2cLastError = Wire.endTransmission();
     return startupHealth.i2cLastError == 0;
 }
+// One register-pointer write plus a repeated-start read, terminated by STOP.
+// Never accept partial frames; elapsed time is logged because a HAL timeout may exceed its target.
 bool readRegs(uint8_t reg, uint8_t* buf, uint8_t len) {
     Wire.beginTransmission(imuAddress);
     Wire.write(reg);
     startupHealth.i2cLastError = Wire.endTransmission(false);
     if (startupHealth.i2cLastError != 0)
         return false;
-    if (Wire.requestFrom(imuAddress, size_t(len), true) != len) {
+    uint32_t readStarted = millis();
+    size_t received = Wire.requestFrom(imuAddress, size_t(len), true);
+    startupHealth.imuReadMs = millis() - readStarted;
+    if (received != len) {
         startupHealth.i2cLastError = 0xFF; // Incomplete read, despite address ACK.
+        ++startupHealth.imuReadFailures;
+        Serial.printf(
+            "[MPU READ FAIL] address=0x%02X reg=0x%02X requested=%u received=%u elapsed=%lums\n",
+            imuAddress, reg, len, unsigned(received), (unsigned long)startupHealth.imuReadMs);
         return false;
     }
     for (uint8_t i = 0; i < len; ++i)
         buf[i] = Wire.read();
     return true;
 }
+// MPU register pairs are signed, big-endian 16-bit measurements.
 int16_t word(const uint8_t* p) { return static_cast<int16_t>((uint16_t(p[0]) << 8) | p[1]); }
+// Distinguish startup/device faults from saved security state in the diagnostic report.
 void imuFailed(const char* detail, const char* why, uint32_t now) {
     startupHealth.imuStatus = detail;
     startupHealth.imuStartupDone = true;
@@ -218,55 +256,98 @@ void updateIMUStartup(uint32_t now) {
         startupHealth.imuId = id;
         Serial.printf("[MPU ID] bus-address=0x%02X register=0x75 WHO_AM_I=0x%02X read=%s try=%u\n",
                       imuAddress, id, read ? "OK" : "FAILED", ++idAttempts);
-        if (read && id == 0x68) {
-            imuPhaseEnter(ImuPhase::Configure, "CONFIGURE MPU6050", now);
+        if (read && (id == 0x68 || id == 0x70)) {
+            Serial.printf("[MPU MODEL] %s detected; ranges +/-4g and +/-500deg/s\n", imuModel());
+            imuPhaseEnter(ImuPhase::Configure, "CONFIGURE SUPPORTED MPU", now);
             break;
         }
         if (idAttempts < 3)
             break;
-        imuFailed(read && id == 0x70 ? "WHO_AM_I 0x70 suggests MPU6500, not MPU6050; verify module"
-                  : read             ? "Unsupported WHO_AM_I; no sensor data accepted"
-                                     : "WHO_AM_I read failed after wake/retries",
+        imuFailed(read ? "Unsupported WHO_AM_I; expected 0x68 (6050) or 0x70 (6500)"
+                       : "WHO_AM_I read failed after wake/retries",
                   read ? "MPU ID MISMATCH" : "MPU ID READ FAIL", now);
         break;
     }
     case ImuPhase::Configure: {
-        const uint8_t registers[] = {0x6C, 0x1B, 0x1C, 0x1A, 0x19};
-        const uint8_t values[] = {0, 0, 0, 3, 4}; // All axes, +/-2g, +/-250dps, LPF, 200Hz.
-        if (!regWrite(registers[imuConfigIndex], values[imuConfigIndex])) {
+        const auto& setting = imuSettings[imuConfigIndex];
+        if (!regWrite(setting.reg, setting.value)) {
             imuFailed("MPU configuration write failed", "MPU CONFIG FAIL", now);
             break;
         }
-        if (++imuConfigIndex == sizeof(registers))
-            imuPhaseEnter(ImuPhase::Settle, "DATA SETTLING 100ms", now);
+        if (++imuConfigIndex == imuSettingCount())
+            imuPhaseEnter(ImuPhase::Settle, "DATA SETTLING 200ms", now);
         break;
     }
     case ImuPhase::Settle:
-        if (due(now, imuSince, 100)) {
-            startupHealth.imu = imuReady = true;
-            startupHealth.imuStartupDone = true;
-            imuPhaseEnter(ImuPhase::Ready, "MPU6050 READY", now);
-            Serial.printf("[MPU READY] bus-address=0x%02X WHO_AM_I=0x%02X\n", imuAddress,
-                          startupHealth.imuId);
+        if (due(now, imuSince, 200)) {
+            imuConfigIndex = 0;
+            imuPhaseEnter(ImuPhase::Verify, "VERIFY REGISTER CONFIGURATION", now);
         }
         break;
+    case ImuPhase::Verify: {
+        const auto& setting = imuSettings[imuConfigIndex];
+        uint8_t actual = 0;
+        if (!readRegs(setting.reg, &actual, 1) ||
+            (actual & setting.mask) != (setting.value & setting.mask)) {
+            Serial.printf(
+                "[MPU CONFIG FAIL] register=0x%02X expected=0x%02X actual=0x%02X mask=0x%02X\n",
+                setting.reg, setting.value, actual, setting.mask);
+            imuFailed("MPU configuration readback failed", "MPU CONFIG FAIL", now);
+            break;
+        }
+        if (++imuConfigIndex == imuSettingCount()) {
+            startupHealth.imuConfigVerified = true;
+            imuPhaseEnter(ImuPhase::DataCheck, "VERIFY FIRST MOTION FRAME", now);
+        }
+        break;
+    }
+    case ImuPhase::DataCheck: {
+        uint8_t sample[14];
+        if (!readRegs(0x3B, sample, sizeof(sample))) {
+            imuFailed("Configuration OK, but 14-byte motion read failed; inspect bus/power",
+                      "MPU DATA READ FAIL", now);
+            break;
+        }
+        float x = word(sample) / imuAccelLsbPerG, y = word(sample + 2) / imuAccelLsbPerG,
+              z = word(sample + 4) / imuAccelLsbPerG;
+        float norm = sqrtf(x * x + y * y + z * z);
+        if (norm < 0.05f || norm > 7.0f) {
+            imuFailed("First motion frame has implausible acceleration", "MPU DATA FAIL", now);
+            break;
+        }
+        startupHealth.imu = imuReady = true;
+        startupHealth.imuSample = true;
+        startupHealth.accelerationG = norm;
+        startupHealth.imuStartupDone = true;
+        imuPhaseEnter(ImuPhase::Ready,
+                      startupHealth.imuId == 0x70 ? "MPU6500 READY" : "MPU6050 READY", now);
+        Serial.printf("[MPU READY] model=%s config=VERIFIED bus-address=0x%02X WHO_AM_I=0x%02X\n",
+                      imuModel(), imuAddress, startupHealth.imuId);
+        break;
+    }
     case ImuPhase::Ready:
     case ImuPhase::Failed:
         break;
     }
 }
+// Convert using verified ranges, calibrate stationary gravity, then monitor motion continuously.
 void sampleIMU(uint32_t now) {
     startupHealth.imuSample = false;
     uint8_t b[14];
     if (!imuReady || !readRegs(0x3B, b, 14)) {
         startupHealth.imuStatus = "Runtime MPU data read failed";
         alarm("MPU OFFLINE", now);
+        // Keep the alarm latched and continue other supervision; do not hammer a
+        // failed bus with burst reads or reset it behind the security state machine.
+        startupHealth.imu = imuReady = false;
         return;
     }
-    float x = word(b) / 16384.0f, y = word(b + 2) / 16384.0f, z = word(b + 4) / 16384.0f;
-    float gx = word(b + 8) / 131.0f, gy = word(b + 10) / 131.0f, gz = word(b + 12) / 131.0f;
+    float x = word(b) / imuAccelLsbPerG, y = word(b + 2) / imuAccelLsbPerG,
+          z = word(b + 4) / imuAccelLsbPerG;
+    float gx = word(b + 8) / imuGyroLsbPerDps, gy = word(b + 10) / imuGyroLsbPerDps,
+          gz = word(b + 12) / imuGyroLsbPerDps;
     float norm = sqrtf(x * x + y * y + z * z), g = sqrtf(gx * gx + gy * gy + gz * gz);
-    if (norm < 0.05f || norm > 3.5f) {
+    if (norm < 0.05f || norm > 7.0f) {
         startupHealth.imuStatus = "Runtime MPU data is implausible";
         alarm("MPU DATA FAIL", now);
         return;
@@ -297,8 +378,10 @@ void sampleIMU(uint32_t now) {
     if (motionSamples >= 2)
         alarm("MOTION TAMPER", now);
 }
-float lightChange() { return cfg::coverLowersAdc ? bright - filtered : filtered - bright; }
-bool isBright() { return lightChange() < cfg::lightHysteresis; }
+// Absolute Schmitt thresholds match the supplied 1140 exposed / 3228 covered readings.
+bool isBright() { return filtered <= cfg::ldrReleaseThreshold; }
+bool isCovered() { return filtered >= cfg::ldrCoverThreshold; }
+// Raw rail supervision bypasses the low-pass filter so smoothing cannot hide a cut wire.
 void sampleADC(uint32_t now) {
     raw = analogRead(cfg::ldr);
     if (!startupDiagnosticsDone()) {
@@ -319,8 +402,14 @@ void sampleADC(uint32_t now) {
         return;
     }
     faultSamples = 0;
-    filtered = filtered == 0 ? raw : filtered * 0.75f + raw * 0.25f;
+    filtered =
+        filtered == 0 ? raw : filtered * (1.0f - cfg::ldrFilterAlpha) + raw * cfg::ldrFilterAlpha;
     if (state == State::Boot && !baselineReady && due(now, since, 700)) {
+        if (raw > cfg::ldrReleaseThreshold) {
+            bright = 0;
+            lightSamples = 0;
+            return; // Never calibrate a covered boot as exposed.
+        }
         bright += raw;
         if (++lightSamples == 20) {
             bright /= lightSamples;
@@ -328,6 +417,7 @@ void sampleADC(uint32_t now) {
         }
     }
 }
+// Interpret A/B/C by screen; four confirmed digits are required before the light factor.
 void buttonEvent(char symbol, uint32_t now) {
     if (state == State::Unlocked) {
         servo(false);
@@ -389,6 +479,7 @@ void buttonEvent(char symbol, uint32_t now) {
     brightTiming = false;
     enter(State::Factor, now);
 }
+// Debounce press edges, ignore held repeats, and reject simultaneous button chords.
 void pollButtons(uint32_t now) {
     uint8_t pressed = 0, held = 0;
     char symbol = 0;
@@ -414,6 +505,7 @@ void pollButtons(uint32_t now) {
     if (pressed == 1 && held == 1)
         buttonEvent(symbol, now);
 }
+// Copy the current state into a value object for OLED, diagnostics and the network queue.
 Snapshot snapshot(uint32_t now) {
     Snapshot s{};
     s.state = state;
@@ -427,13 +519,16 @@ Snapshot snapshot(uint32_t now) {
     s.baselineReady = baselineReady;
     s.progress = state == State::Boot
                      ? min(100UL, (now - since) * 100UL / 1200UL)
-                     : (stable ? min(100UL, (now - stableSince) * 100UL / cfg::dwell) : 0);
-    uint32_t limit = state == State::Unlocked ? cfg::unlockMs : cfg::authTimeout;
+                     : (stable ? min(100UL, (now - stableSince) * 100UL / cfg::ldrDwellMs) : 0);
+    uint32_t limit = state == State::Unlocked ? cfg::unlockMs
+                     : state == State::Factor ? cfg::ldrTimeoutMs
+                                              : cfg::authTimeout;
     s.seconds = now - since >= limit ? 0 : (limit - (now - since) + 999) / 1000;
     snprintf(s.reason, sizeof(s.reason), "%s", reason);
     return s;
 }
 } // namespace
+// Command lock immediately, restore NVS, then start asynchronous diagnostics and sensor setup.
 void setup() {
     Serial.begin(115200);
     startupDiagnosticsBegin(millis());
@@ -475,10 +570,11 @@ void setup() {
     telemetryBegin();
     Serial.println("Sentinel Vault: keep still and LDR uncovered on boot.");
 }
+// Fault sampling runs before authentication; OLED/network work never authorizes an unlock.
 void loop() {
     uint32_t now = millis();
     updateIMUStartup(now);
-    if (due(now, lastADC, 20)) {
+    if (due(now, lastADC, cfg::ldrSampleMs)) {
         lastADC = now;
         sampleADC(now);
     }
@@ -500,7 +596,8 @@ void loop() {
         enter(State::Locked, now);
         Serial.printf("Ready. Bright ADC: %.0f\n", bright);
     }
-    if ((state == State::Pin || state == State::Factor) && due(now, since, cfg::authTimeout))
+    if ((state == State::Pin && due(now, since, cfg::authTimeout)) ||
+        (state == State::Factor && due(now, since, cfg::ldrTimeoutMs)))
         fail(now);
     if (state == State::Factor && !faultSamples) {
         if (isBright()) {
@@ -513,12 +610,12 @@ void loop() {
             stable = false;
         } else
             brightTiming = false;
-        if (freshBright && lightChange() >= cfg::lightDelta) {
+        if (freshBright && isCovered()) {
             if (!stable) {
                 stable = true;
                 stableSince = now;
             }
-            if (due(now, stableSince, cfg::dwell)) {
+            if (due(now, stableSince, cfg::ldrDwellMs)) {
                 failures = 0;
                 if (!persist(false))
                     alarm("STORAGE FAIL", now);
@@ -528,7 +625,7 @@ void loop() {
                     toneFor(2200, 150);
                 }
             }
-        } else if (lightChange() < cfg::lightDelta - cfg::lightHysteresis)
+        } else if (isBright())
             stable = false;
     }
     if (state == State::Unlocked && due(now, since, cfg::unlockMs)) {

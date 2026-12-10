@@ -1,7 +1,7 @@
 # Sentinel Vault firmware quick start
 
 Implemented and successfully compiled for commit d3b682c's USB-only wiring contract:
-classic ESP32 (`esp32dev`), Arduino via PlatformIO, MPU-6050 expected at 0x68 (0x69 also detected) and SSD1306
+classic ESP32 (`esp32dev`), Arduino via PlatformIO, MPU-6050/MPU-6500 expected at 0x68 (0x69 also detected) and SSD1306
 128 x 64 OLED at 0x3C. No extra application libraries. SH1106 is not assumed compatible.
 GPIO assignments remain unchanged from HARDWARE_WIRING.md.
 
@@ -13,9 +13,10 @@ All settings are in `include/Config.h`:
 - Wi-Fi SSID/password and assigned team suffix are blank because no values were supplied.
   Set them before building for portal telemetry; the team suffix must be two digits.
   Otherwise local authentication remains available offline.
-- LDR defaults: covering lowers ADC, delta 250, hysteresis 100, uncovered dwell 150 ms,
-  covered dwell 300 ms, raw fault bounds below 10 or above 4085. Verify actual polarity,
-  healthy range and AO/VCC/GND disconnection signatures.
+- Measured LDR configuration: exposed reference 1140, covered reference 3228; cover
+  threshold 2400, release threshold 1975, filter alpha 0.20, 20 ms sampling, 300 ms cover
+  dwell and 10-second timeout. Covering raises ADC. Raw fault bounds remain below 10 or
+  above 4085. Still verify AO/VCC/GND disconnection signatures.
 - Servo defaults: 1000/1500 microseconds at 50 Hz for commanded 0/90 degrees.
   Verify safe physical travel; there is no position feedback.
 - MPU defaults: 0.35 g deviation or 65 degrees/second across two 50 ms samples.
@@ -96,8 +97,8 @@ TCP, not proof that the portal received it.
 
 ## Validation
 
-`pio run` succeeded for esp32dev during preparation: 27,172 bytes RAM (8.3%) and
-416,313 bytes flash (31.8%) with blank network configuration. No physical tests ran.
+`pio run` succeeded for esp32dev during preparation: 27,188 bytes RAM (8.3%) and
+417,529 bytes flash (31.9%) with blank network configuration. No physical tests ran.
 
 ```powershell
 python test/host/run.py
@@ -105,7 +106,7 @@ python test/host/run.py
 
 Requires Python 3 and native g++ on PATH. The checks compile actual main/HMI sources
 with hardware stubs and assertions enabled. They do not reproduce electrical behavior
-or replace the required physical competition demo. All 32 cases passed, including
+or replace the required physical competition demo. All 43 cases passed, including
 restored lockout/alarm, correct authentication, pre-covered sensor rejection, deletion,
 timeout, ADC/I2C faults, corrupt/failed storage, debounce, chords, manual lock, factor
 cancellation, timer rollover and rendering. Nine actual framebuffer screens were
@@ -167,7 +168,8 @@ The selected MPU receives device reset (PWR_MGMT_1 = 0x80), a 100 ms reset wait,
 signal-path reset (0x68 = 0x07), a 100 ms wait, wake/PLL selection (PWR_MGMT_1 = 0x01)
 and another 100 ms wait. Only then is register 0x75 (WHO_AM_I) read, with at most
 three attempts spaced 20 ms apart. Successful identification is followed by explicit
-axis/range/filter/sample-rate configuration and 100 ms of sensor-data settling.
+axis/range/filter/sample-rate configuration, 200 ms of sensor-data settling and
+masked readback of all configured registers before accepting measurements.
 All waits use millis scheduling; ADC/OLED/security supervision continues. Motion
 sampling and authentication readiness begin only after MPU initialization succeeds.
 Runtime disconnects do not trigger a reset/retry grace window or clear a latched alarm.
@@ -178,17 +180,94 @@ Example of the two separate values printed by a genuine MPU-6050 at AD0 LOW:
 [MPU ID] bus-address=0x68 register=0x75 WHO_AM_I=0x68 read=OK try=1
 ```
 
-WHO_AM_I = 0x70 is the documented MPU-6500 identity, not the MPU-6050's bus address.
-It remains an explicit ID mismatch after reset; changing an address constant would
-not convert that device into an MPU-6050. Verify the physical module and official
-component approval before adding another sensor driver. The report also records
-probe68/probe69 Wire error codes and the last selected-MPU transaction error; 0 means
-success, normal missing-address probes typically return 2, and the custom 255 marker
-means an incomplete read (or an unperformed address probe). No ID is accepted after
-an incomplete read.
+WHO_AM_I = 0x70 is the documented MPU-6500 identity, separate from its I2C bus
+address. The driver now explicitly supports 0x68 (MPU-6050) and 0x70 (MPU-6500),
+following the user's successful hardware test. Unknown IDs still fail closed.
+MPU-6500 receives its additional ACCEL_CONFIG2 (0x1D) configuration; that register
+is not written for the MPU-6050. Both variants now match the friend's proven profile: +/-4g, +/-500 degrees/second,
+50 Hz sample rate and 20 Hz low-pass filters. Conversion factors are 8192 LSB/g and
+65.5 LSB/(degree/second). Firmware acceleration remains in g; the friend's display
+converted it to m/s^2. All configured axes, clock,
+range, sample-rate and filter settings are read back before the driver reports
+config=VERIFIED. A complete, plausible 14-byte motion frame must also pass before
+MPU READY is printed; configuration readback alone is insufficient. MPU-6500's 0x1D filter/bypass bits are verified separately.
+
+The report records probe68/probe69 Wire error codes and the last selected-MPU
+transaction error; 0 means success, normal missing-address probes typically return
+2, and custom 255 means an incomplete read (or an unperformed address probe).
+Incomplete identity/configuration reads never qualify the sensor as ready.
 
 References: [TDK MPU-6050 register map](https://invensense.tdk.com/wp-content/uploads/2015/02/MPU-6000-Register-Map.pdf)
 and [TDK MPU-6500/9250 register comparison](https://www.cdiweb.com/datasheets/invensense/tdk-invensense-mpu9250-and-mpu6500.pdf).
-New host checks enforce reset/wake timing, AD0 HIGH operation, rejection of WHO_AM_I
-0x70 and a bus-only 0x70 device, short reads, failed reset writes, bounded identity
+New host checks enforce reset/wake timing, AD0 HIGH operation, acceptance of WHO_AM_I
+0x70 with variant configuration and rejection of a bus-only 0x70 device, short reads, failed reset writes, bounded identity
 retries, ambiguous addresses and immediate persistent runtime-cut handling.
+
+
+## Why the friend's test passed while the previous vault driver failed
+
+The attached hardware test explicitly accepts both known chip identities, configures
+MPU-6500 ACCEL_CONFIG2, verifies ranges and reads motion data. The prior vault driver
+required MPU-6050 identity 0x68 and deliberately rejected 0x70. The supplied serial
+log proves ACK at 0x68 and three successful WHO_AM_I reads of 0x70 with I2C-error=0:
+that failure was the identity policy, not a communication timeout. The dual-variant
+support above fixes this compatibility issue; no Adafruit dependency is needed.
+
+The test has no NVS security latch, and automatically clears its temporary tamper
+indicator after 1.5 seconds without motion. The vault preserves its earlier alarm
+across resets by design. This compatibility update neither removes nor bypasses
+that saved security state; recovery still requires an agreed procedure. A latched
+alarm also intentionally prevents new LDR authentication calibration, explaining
+PENDING/BLOCKED in the user's report without proving an LDR wiring failure.
+
+That test exercises the motion sensor and OLED, not the LDR, three buttons, servo,
+buzzer, Wi-Fi or portal delivery. It is valuable evidence for the sensor variant,
+not a complete vault bench test. The provided firmware log still shows blank
+Wi-Fi/team configuration, so MQTT remains disabled independently of MPU readiness.
+Additional host checks cover MPU-6500 gravity/gyro scaling, full authentication and
+motion alarm, rejection of configuration/filter mismatches, unknown IDs and retention
+of an existing alarm even with a healthy MPU-6500.
+
+
+## Latest bench report: measured LDR and motion-read timeouts
+
+The team's additional measurements establish increasing ADC on cover: exposed 1140,
+covered 3228, cover >=2400 and release <=1975. Config.h now applies these absolute
+thresholds, alpha 0.20, 20 ms sample period, 300 ms dwell and 10-second factor timeout.
+Boot calibration only collects uncovered readings; a covered boot stays in calibration
+and cannot redefine covered as exposed. Invalid raw rail samples reset the dwell and
+two consecutive rail samples still latch an alarm. The reference values are documented
+measurements, not an assumption that every exposed reading must equal exactly 1140.
+
+The supplied ESP32 trace confirms successful identity/configuration transactions followed
+by missing motion data. Error 263 is ESP_ERR_TIMEOUT (0x107) in the installed ESP-IDF
+headers. It does not establish whether the cause is wiring, pull-ups, supply disturbance,
+module behavior or a controller/HAL fault. The new startup gate requires a complete,
+plausible 14-byte sample before MPU READY. Its read-failure message includes register,
+requested/received length and elapsed milliseconds. A failed startup burst read leaves
+configuration VERIFIED but the sensor/data FAIL; the two statuses are deliberately separate.
+
+Runtime burst-read failure commands lock and persists the alarm, then suspends further
+MPU burst reads until reboot. Other supervision and UI remain scheduled. This avoids
+repeated timeout storms without accepting bad data or automatically resetting security.
+The existing NVS alarm remains a separate blocker even when data reads later work.
+
+MPU settings now match the supplied working test (+/-4g, +/-500 deg/s, 50Hz, 20Hz LPF,
+200 ms settling). This is a compatibility adjustment, not proof of a hardware repair.
+The actual ESP32 HAL can exceed its configured 20 ms transaction target on a failing
+bus, as the observed multi-second errors demonstrate. The <=500 ms physical-fault
+response requirement therefore remains unverified and must not be claimed passed.
+
+For a bench comparison, disconnect USB before temporarily removing servo and buzzer
+power connections; test MPU/OLED with short secure common-ground wiring first. The
+friend's sensor-only sketch does not exercise the servo/buzzer power load. Check that
+SDA/SCL pull-ups terminate at 3.3V and measure rails under the full load before reconnecting
+and repeating the integrated test. Do not change live wiring or feed 5V into GPIO.
+No physical fault cause or successful full-system test is established by host tests.
+
+Comments now document the control FSM, security persistence, I2C startup/readback/data
+checks, ADC hysteresis/filtering, debounce, PWM timing, OLED framebuffer/page layout,
+MQTT encoding/task boundaries, and the distinction between automatic and manual checks
+across every production .cpp and shared header. New tests cover the measured LDR
+transition/dwell, midband rejection, release hysteresis, covered startup, faults during
+dwell and successful MPU config followed by failed burst data without a false READY.
