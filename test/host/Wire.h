@@ -1,32 +1,70 @@
 #pragma once
 #include "Arduino.h"
+#include <cassert>
 struct WireMock {
-    uint8_t addr = 0, reg = 0;
+    uint8_t addr = 0, reg = 0, value = 0, imuAddress = 0x68, whoAmI = 0x68;
+    uint8_t bytesWritten = 0, temporaryBadIds = 0;
     int pos = 0;
     bool first = true;
     bool imu = true, oled = true;
-    void begin(int, int, int) {}
+    bool unexpected70 = false, secondImu = false, failReset = false, shortRead = false;
+    bool resetSeen = false, signalResetSeen = false, wakeSeen = false;
+    bool earlyIdRead = false, earlyDataRead = false;
+    uint32_t resetAt = 0, signalResetAt = 0, wakeAt = 0;
+    bool begin(int, int, int) { return true; }
     void setTimeOut(int) {}
     void beginTransmission(uint8_t a) {
         addr = a;
         first = true;
+        bytesWritten = 0;
     }
     size_t write(uint8_t v) {
         if (first) {
             reg = v;
             first = false;
-        }
+        } else
+            value = v;
+        ++bytesWritten;
         return 1;
     }
     size_t write(const uint8_t*, size_t n) { return n; }
-    int endTransmission(bool = true) { return (addr == 0x68 ? imu : oled) ? 0 : 2; }
+    int endTransmission(bool = true) {
+        bool isImu = imu && (addr == imuAddress || (secondImu && addr == 0x69));
+        if (!isImu)
+            return (addr == 0x3C && oled) || (addr == 0x70 && unexpected70) ? 0 : 2;
+        if (bytesWritten >= 2 && reg == 0x6B && value == 0x80) {
+            if (failReset)
+                return 2;
+            resetAt = millis();
+            resetSeen = true;
+            wakeSeen = false;
+        } else if (bytesWritten >= 2 && reg == 0x68 && value == 7) {
+            assert(resetSeen && millis() - resetAt >= 100);
+            signalResetSeen = true;
+            signalResetAt = millis();
+        } else if (bytesWritten >= 2 && reg == 0x6B && value == 1) {
+            assert(signalResetSeen && millis() - signalResetAt >= 100);
+            wakeSeen = true;
+            wakeAt = millis();
+        }
+        return 0;
+    }
     size_t requestFrom(uint8_t, size_t n, bool) {
         pos = 0;
+        if (shortRead)
+            return 0;
         return n;
     }
     int read() {
-        if (reg == 0x75)
-            return 0x68;
+        if (reg == 0x75) {
+            earlyIdRead |= !wakeSeen || millis() - wakeAt < 100;
+            if (temporaryBadIds) {
+                --temporaryBadIds;
+                return 0;
+            }
+            return whoAmI;
+        }
+        earlyDataRead |= !wakeSeen || millis() - wakeAt < 100;
         return pos++ == 4 ? 0x40 : 0;
     }
 };

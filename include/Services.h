@@ -6,3 +6,4 @@ void telemetryBegin();
 void telemetryUpdate(const Snapshot& s);
 bool telemetryOnline();
 bool telemetryWifiConnected();
+const char* telemetryStatus();

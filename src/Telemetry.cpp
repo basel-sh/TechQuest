@@ -9,6 +9,7 @@ namespace {
 QueueHandle_t queue = nullptr;
 std::atomic<bool> online{false};
 std::atomic<bool> wifiConnected{false};
+std::atomic<const char*> networkStatus{"NOT STARTED"};
 WiFiClient client;
 char topic[96];
 bool sendPacket(uint8_t header, const uint8_t* data, size_t length) {
@@ -23,9 +24,12 @@ bool sendPacket(uint8_t header, const uint8_t* data, size_t length) {
     return client.write(prefix, i) == i && client.write(data, length) == length;
 }
 bool connectBroker() {
+    networkStatus = "BROKER TCP/DNS CONNECTING";
     client.stop();
-    if (!client.connect(cfg::broker, 1883, 1500))
+    if (!client.connect(cfg::broker, 1883, 1500)) {
+        networkStatus = "BROKER TCP/DNS FAILED";
         return false;
+    }
     char id[48];
     snprintf(id, sizeof(id), "sentinel-%s-%08lx", cfg::team, (unsigned long)ESP.getEfuseMac());
     uint8_t body[80] = {0, 4, 'M', 'Q', 'T', 'T', 4, 2, 0, 15};
@@ -33,23 +37,30 @@ bool connectBroker() {
     body[10] = len >> 8;
     body[11] = len & 255;
     memcpy(body + 12, id, len);
-    if (!sendPacket(0x10, body, 12 + len))
+    if (!sendPacket(0x10, body, 12 + len)) {
+        networkStatus = "MQTT CONNECT WRITE FAILED";
         return false;
+    }
+    networkStatus = "WAITING FOR MQTT CONNACK";
     uint32_t start = millis();
     while (client.available() < 4 && client.connected() && millis() - start < 1500)
         vTaskDelay(pdMS_TO_TICKS(10));
-    if (client.available() < 4)
+    if (client.available() < 4) {
+        networkStatus = "MQTT CONNACK TIMEOUT/DISCONNECT";
         return false;
+    }
     uint8_t reply[4];
-    if (client.read(reply, 4) != 4)
+    if (client.read(reply, 4) != 4) {
+        networkStatus = "MQTT CONNACK READ FAILED";
         return false;
-    return reply[0] == 0x20 && reply[1] == 2 && reply[2] == 0 && reply[3] == 0;
+    }
+    bool accepted = reply[0] == 0x20 && reply[1] == 2 && reply[2] == 0 && reply[3] == 0;
+    networkStatus = accepted ? "BROKER CONNECTED" : "MQTT CONNECT REJECTED/INVALID";
+    return accepted;
 }
 bool publish(const Snapshot& s) {
     char json[320];
-    const char* status = s.state == State::Alarm      ? "TAMPER_ALARM"
-                         : s.state == State::Unlocked ? "UNLOCKED"
-                                                      : "LOCKED";
+    const char* status = safeStateName(s.state);
     int size = snprintf(json, sizeof(json),
                         "{\"safe_state\":\"%s\",\"tamper_alert\":%s,\"failed_attempts\":%u,"
                         "\"ambient_sensor_value\":%u,\"servo_angle\":%u,\"topic\":\"%s\"}",
@@ -83,6 +94,9 @@ void worker(void*) {
         wifiConnected = WiFi.status() == WL_CONNECTED;
         if (WiFi.status() != WL_CONNECTED) {
             online = false;
+            networkStatus = WiFi.status() == WL_NO_SSID_AVAIL    ? "WIFI SSID NOT FOUND"
+                            : WiFi.status() == WL_CONNECT_FAILED ? "WIFI CONNECTION FAILED"
+                                                                 : "WIFI CONNECTING/DISCONNECTED";
             client.stop();
             if (now - lastWifi >= 10000) {
                 lastWifi = now;
@@ -111,6 +125,8 @@ void worker(void*) {
             lastPublish = now;
             bool ok = publish(s);
             online = ok;
+            networkStatus =
+                ok ? "PUBLISH WRITTEN (QOS0; PORTAL UNVERIFIED)" : "PUBLISH WRITE FAILED";
             if (!ok)
                 client.stop();
         }
@@ -121,20 +137,29 @@ void worker(void*) {
 } // namespace
 void telemetryBegin() {
     if (!cfg::ssid[0] || !cfg::team[0]) {
+        networkStatus = "DISABLED: MISSING WIFI/TEAM CONFIG";
         Serial.println("MQTT disabled: configure Wi-Fi and assigned team in Config.h.");
         return;
     }
     if (strlen(cfg::team) != 2 || cfg::team[0] < '0' || cfg::team[0] > '9' || cfg::team[1] < '0' ||
         cfg::team[1] > '9') {
+        networkStatus = "DISABLED: TEAM MUST BE TWO DIGITS";
         Serial.println("MQTT disabled: team must be the assigned two-digit suffix.");
         return;
     }
     snprintf(topic, sizeof(topic), "techquest2026/smartsafe/team-%s/status", cfg::team);
     queue = xQueueCreate(1, sizeof(Snapshot));
+    if (!queue) {
+        networkStatus = "FAILED: TELEMETRY QUEUE ALLOCATION";
+        Serial.println("Telemetry queue unavailable; local security remains active.");
+        return;
+    }
+    networkStatus = "WIFI CONNECTING";
     if (queue &&
         xTaskCreatePinnedToCore(worker, "telemetry", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
         vQueueDelete(queue);
         queue = nullptr;
+        networkStatus = "FAILED: TELEMETRY TASK ALLOCATION";
         Serial.println("Telemetry task unavailable; local security remains active.");
     }
 }
@@ -144,3 +169,4 @@ void telemetryUpdate(const Snapshot& s) {
 }
 bool telemetryOnline() { return online.load(); }
 bool telemetryWifiConnected() { return wifiConnected.load(); }
+const char* telemetryStatus() { return networkStatus.load(); }

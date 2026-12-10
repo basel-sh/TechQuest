@@ -1,4 +1,5 @@
 #include "Config.h"
+#include "Diagnostics.h"
 #include "Services.h"
 #include <Preferences.h>
 #include <Wire.h>
@@ -6,6 +7,7 @@
 
 namespace {
 State state = State::Boot;
+StartupHealth startupHealth;
 Preferences nvs;
 bool storageOK = false, imuReady = false, oledReady = false, baselineReady = false;
 uint8_t failures = 0, entered = 0, faultSamples = 0, motionSamples = 0, angle = 0;
@@ -26,6 +28,24 @@ struct Button {
     uint32_t changed = 0;
 };
 Button buttons[3];
+enum class ImuPhase : uint8_t {
+    PowerWait,
+    Scan,
+    Reset,
+    ResetWait,
+    SignalReset,
+    SignalWait,
+    Wake,
+    WakeWait,
+    Identify,
+    Configure,
+    Settle,
+    Ready,
+    Failed
+};
+ImuPhase imuPhase = ImuPhase::PowerWait;
+uint32_t imuSince = 0, scanSince = 0;
+uint8_t scanAddress = 1, imuAddress = cfg::mpu, imuConfigIndex = 0, idAttempts = 0;
 bool due(uint32_t now, uint32_t then, uint32_t ms) { return now - then >= ms; }
 void servo(bool open) {
     angle = open ? 90 : 0;
@@ -74,32 +94,172 @@ bool ack(uint8_t addr) {
     Wire.beginTransmission(addr);
     return Wire.endTransmission() == 0;
 }
+bool imuAcked(uint8_t address) {
+    return startupHealth.i2cSeen[address / 8] & (1U << (address % 8));
+}
 bool regWrite(uint8_t reg, uint8_t value) {
-    Wire.beginTransmission(cfg::mpu);
+    Wire.beginTransmission(imuAddress);
     Wire.write(reg);
     Wire.write(value);
-    return Wire.endTransmission() == 0;
+    startupHealth.i2cLastError = Wire.endTransmission();
+    return startupHealth.i2cLastError == 0;
 }
 bool readRegs(uint8_t reg, uint8_t* buf, uint8_t len) {
-    Wire.beginTransmission(cfg::mpu);
+    Wire.beginTransmission(imuAddress);
     Wire.write(reg);
-    if (Wire.endTransmission(false) != 0)
+    startupHealth.i2cLastError = Wire.endTransmission(false);
+    if (startupHealth.i2cLastError != 0)
         return false;
-    if (Wire.requestFrom(cfg::mpu, size_t(len), true) != len)
+    if (Wire.requestFrom(imuAddress, size_t(len), true) != len) {
+        startupHealth.i2cLastError = 0xFF; // Incomplete read, despite address ACK.
         return false;
+    }
     for (uint8_t i = 0; i < len; ++i)
         buf[i] = Wire.read();
     return true;
 }
 int16_t word(const uint8_t* p) { return static_cast<int16_t>((uint16_t(p[0]) << 8) | p[1]); }
-bool initIMU() {
-    uint8_t id = 0;
-    return readRegs(0x75, &id, 1) && id == 0x68 && regWrite(0x6B, 1) && regWrite(0x1B, 0) &&
-           regWrite(0x1C, 0) && regWrite(0x1A, 3);
+void imuFailed(const char* detail, const char* why, uint32_t now) {
+    startupHealth.imuStatus = detail;
+    startupHealth.imuStartupDone = true;
+    startupHealth.imu = imuReady = false;
+    imuPhase = ImuPhase::Failed;
+    Serial.printf("[MPU FAIL] address=0x%02X WHO_AM_I=0x%02X I2C-error=%u %s\n",
+                  startupHealth.imuAddress, startupHealth.imuId, startupHealth.i2cLastError,
+                  detail);
+    alarm(why, now);
+}
+void imuPhaseEnter(ImuPhase next, const char* detail, uint32_t now) {
+    imuPhase = next;
+    imuSince = now;
+    startupHealth.imuStatus = detail;
+}
+void updateIMUStartup(uint32_t now) {
+    // Only startup can reset/retry. Runtime disconnects remain immediate latched faults.
+    switch (imuPhase) {
+    case ImuPhase::PowerWait:
+        if (due(now, imuSince, 100))
+            imuPhaseEnter(ImuPhase::Scan, "SCANNING I2C", now);
+        break;
+    case ImuPhase::Scan:
+        if (!due(now, scanSince, 2))
+            break;
+        scanSince = now;
+        Wire.beginTransmission(scanAddress);
+        {
+            uint8_t probeError = Wire.endTransmission();
+            if (scanAddress == 0x68)
+                startupHealth.imuProbe68 = probeError;
+            if (scanAddress == 0x69)
+                startupHealth.imuProbe69 = probeError;
+            if (probeError == 0) {
+                startupHealth.i2cSeen[scanAddress / 8] |= 1U << (scanAddress % 8);
+                Serial.printf("[I2C SCAN] ACK address=0x%02X\n", scanAddress);
+            }
+        }
+        if (++scanAddress <= 126)
+            break;
+        if (imuAcked(0x68) && imuAcked(0x69)) {
+            imuFailed("Both 0x68/0x69 ACK: verify devices/AD0/bus", "MPU ADDRESS AMBIG", now);
+            break;
+        }
+        if (!imuAcked(0x68) && !imuAcked(0x69)) {
+            startupHealth.i2cLastError = startupHealth.imuProbe68;
+            imuFailed(imuAcked(0x70) ? "Unexpected 0x70 seen; not an MPU6050 bus address"
+                                     : "No MPU ACK at 0x68/0x69; inspect power/SDA/SCL/AD0",
+                      "MPU NO ADDRESS", now);
+            break;
+        }
+        imuAddress = imuAcked(0x68) ? 0x68 : 0x69;
+        startupHealth.imuAddress = imuAddress;
+        Serial.printf("[MPU] Selected I2C address=0x%02X (expected wiring=0x%02X)\n", imuAddress,
+                      cfg::mpu);
+        imuPhaseEnter(ImuPhase::Reset, "RESET REQUEST", now);
+        break;
+    case ImuPhase::Reset:
+        if (!regWrite(0x6B, 0x80)) {
+            imuFailed("Device-reset write failed", "MPU RESET FAIL", now);
+            break;
+        }
+        imuPhaseEnter(ImuPhase::ResetWait, "RESET SETTLING 100ms", now);
+        break;
+    case ImuPhase::ResetWait:
+        if (due(now, imuSince, 100))
+            imuPhaseEnter(ImuPhase::SignalReset, "SIGNAL-PATH RESET", now);
+        break;
+    case ImuPhase::SignalReset:
+        if (!regWrite(0x68, 0x07)) {
+            imuFailed("Signal reset write failed", "MPU RESET FAIL", now);
+            break;
+        }
+        imuPhaseEnter(ImuPhase::SignalWait, "SIGNAL RESET SETTLING 100ms", now);
+        break;
+    case ImuPhase::SignalWait:
+        if (due(now, imuSince, 100))
+            imuPhaseEnter(ImuPhase::Wake, "WAKE REQUEST", now);
+        break;
+    case ImuPhase::Wake:
+        if (!regWrite(0x6B, 0x01)) {
+            imuFailed("Wake/clock write failed", "MPU WAKE FAIL", now);
+            break;
+        }
+        imuPhaseEnter(ImuPhase::WakeWait, "WAKE SETTLING 100ms", now);
+        break;
+    case ImuPhase::WakeWait:
+        if (due(now, imuSince, 100))
+            imuPhaseEnter(ImuPhase::Identify, "READ WHO_AM_I", now);
+        break;
+    case ImuPhase::Identify: {
+        if (!due(now, imuSince, 20))
+            break;
+        imuSince = now;
+        uint8_t id = 0;
+        bool read = readRegs(0x75, &id, 1);
+        startupHealth.imuId = id;
+        Serial.printf("[MPU ID] bus-address=0x%02X register=0x75 WHO_AM_I=0x%02X read=%s try=%u\n",
+                      imuAddress, id, read ? "OK" : "FAILED", ++idAttempts);
+        if (read && id == 0x68) {
+            imuPhaseEnter(ImuPhase::Configure, "CONFIGURE MPU6050", now);
+            break;
+        }
+        if (idAttempts < 3)
+            break;
+        imuFailed(read && id == 0x70 ? "WHO_AM_I 0x70 suggests MPU6500, not MPU6050; verify module"
+                  : read             ? "Unsupported WHO_AM_I; no sensor data accepted"
+                                     : "WHO_AM_I read failed after wake/retries",
+                  read ? "MPU ID MISMATCH" : "MPU ID READ FAIL", now);
+        break;
+    }
+    case ImuPhase::Configure: {
+        const uint8_t registers[] = {0x6C, 0x1B, 0x1C, 0x1A, 0x19};
+        const uint8_t values[] = {0, 0, 0, 3, 4}; // All axes, +/-2g, +/-250dps, LPF, 200Hz.
+        if (!regWrite(registers[imuConfigIndex], values[imuConfigIndex])) {
+            imuFailed("MPU configuration write failed", "MPU CONFIG FAIL", now);
+            break;
+        }
+        if (++imuConfigIndex == sizeof(registers))
+            imuPhaseEnter(ImuPhase::Settle, "DATA SETTLING 100ms", now);
+        break;
+    }
+    case ImuPhase::Settle:
+        if (due(now, imuSince, 100)) {
+            startupHealth.imu = imuReady = true;
+            startupHealth.imuStartupDone = true;
+            imuPhaseEnter(ImuPhase::Ready, "MPU6050 READY", now);
+            Serial.printf("[MPU READY] bus-address=0x%02X WHO_AM_I=0x%02X\n", imuAddress,
+                          startupHealth.imuId);
+        }
+        break;
+    case ImuPhase::Ready:
+    case ImuPhase::Failed:
+        break;
+    }
 }
 void sampleIMU(uint32_t now) {
+    startupHealth.imuSample = false;
     uint8_t b[14];
     if (!imuReady || !readRegs(0x3B, b, 14)) {
+        startupHealth.imuStatus = "Runtime MPU data read failed";
         alarm("MPU OFFLINE", now);
         return;
     }
@@ -107,9 +267,13 @@ void sampleIMU(uint32_t now) {
     float gx = word(b + 8) / 131.0f, gy = word(b + 10) / 131.0f, gz = word(b + 12) / 131.0f;
     float norm = sqrtf(x * x + y * y + z * z), g = sqrtf(gx * gx + gy * gy + gz * gz);
     if (norm < 0.05f || norm > 3.5f) {
+        startupHealth.imuStatus = "Runtime MPU data is implausible";
         alarm("MPU DATA FAIL", now);
         return;
     }
+    startupHealth.imuSample = true;
+    startupHealth.accelerationG = norm;
+    startupHealth.rotationDps = g;
     if (baselineSamples < 10) {
         if (g > 15 || norm < 0.8f || norm > 1.2f) {
             baselineSamples = 0;
@@ -126,6 +290,7 @@ void sampleIMU(uint32_t now) {
         }
         return;
     }
+    startupHealth.imuBaseline = baselineSamples >= 10;
     float d =
         sqrtf((x - baseX) * (x - baseX) + (y - baseY) * (y - baseY) + (z - baseZ) * (z - baseZ));
     motionSamples = (d > cfg::accelDeltaG || g > cfg::gyroLimitDps) ? motionSamples + 1 : 0;
@@ -136,8 +301,15 @@ float lightChange() { return cfg::coverLowersAdc ? bright - filtered : filtered 
 bool isBright() { return lightChange() < cfg::lightHysteresis; }
 void sampleADC(uint32_t now) {
     raw = analogRead(cfg::ldr);
+    if (!startupDiagnosticsDone()) {
+        ++startupHealth.adcSamples;
+        startupHealth.adcMin = min(startupHealth.adcMin, raw);
+        startupHealth.adcMax = max(startupHealth.adcMax, raw);
+    }
     bool bad = raw < cfg::faultLow || raw > cfg::faultHigh;
     if (bad) {
+        if (!startupDiagnosticsDone())
+            ++startupHealth.adcFaults;
         stable = false;
         brightTiming = false;
         if (faultSamples < 2)
@@ -264,23 +436,31 @@ Snapshot snapshot(uint32_t now) {
 } // namespace
 void setup() {
     Serial.begin(115200);
-    ledcSetup(cfg::servoChannel, 50, 16);
+    startupDiagnosticsBegin(millis());
+    startupHealth.servoPwm = ledcSetup(cfg::servoChannel, 50, 16) != 0;
     ledcAttachPin(cfg::servo, cfg::servoChannel);
     servo(false);
-    ledcSetup(cfg::buzzerChannel, 2000, 10);
+    startupHealth.buzzerPwm = ledcSetup(cfg::buzzerChannel, 2000, 10) != 0;
     ledcAttachPin(cfg::buzzer, cfg::buzzerChannel);
     for (uint8_t i = 0; i < 3; ++i) {
         pinMode(cfg::buttons[i], INPUT_PULLUP);
         buttons[i].rawHigh = buttons[i].high = digitalRead(cfg::buttons[i]) == HIGH;
+        if (!buttons[i].high)
+            startupHealth.buttonsLow |= 1U << i;
     }
     analogReadResolution(12);
     analogSetPinAttenuation(cfg::ldr, ADC_11db);
-    Wire.begin(cfg::sda, cfg::scl, 100000);
+    startupHealth.i2c = Wire.begin(cfg::sda, cfg::scl, 100000);
     Wire.setTimeOut(20);
     since = millis();
+    imuSince = since;
     storageOK = nvs.begin("sentinel", false);
     uint32_t saved = storageOK && nvs.isKey("security") ? nvs.getUInt("security", UINT32_MAX) : 0;
     failures = min(uint32_t(cfg::maxAttempts), saved & 0xFFU);
+    startupHealth.storage = storageOK;
+    startupHealth.savedDataValid = !(saved & ~0x1FFU) && (saved & 0xFFU) <= cfg::maxAttempts;
+    startupHealth.savedAttempts = saved & 0xFFU;
+    startupHealth.savedAlarm = saved & 0x100U;
     if (!storageOK)
         alarm("STORAGE FAIL", millis());
     else if ((saved & ~0x1FFU) || (saved & 0xFFU) > cfg::maxAttempts)
@@ -289,10 +469,7 @@ void setup() {
         alarm("LATCHED ALARM", millis());
     else if (failures >= cfg::maxAttempts)
         enter(State::Lockout, millis());
-    imuReady = initIMU();
     oledReady = oledBegin();
-    if (!imuReady)
-        alarm("MPU OFFLINE", millis());
     if (!oledReady)
         alarm("OLED OFFLINE", millis());
     telemetryBegin();
@@ -300,13 +477,15 @@ void setup() {
 }
 void loop() {
     uint32_t now = millis();
+    updateIMUStartup(now);
     if (due(now, lastADC, 20)) {
         lastADC = now;
         sampleADC(now);
     }
     if (due(now, lastI2C, 50)) {
         lastI2C = now;
-        sampleIMU(now);
+        if (imuReady)
+            sampleIMU(now);
         if (!ack(cfg::oled)) {
             oledReady = false;
             alarm("OLED OFFLINE", now);
@@ -370,9 +549,13 @@ void loop() {
     if (due(now, lastReport, 2000)) {
         lastReport = now;
         telemetryUpdate(s);
-        Serial.printf("State=%u ADC=%u attempts=%u angle=%u WiFi=%s MQTT=%s\n", unsigned(state),
-                      raw, failures, angle, s.wifiConnected ? "ON" : "OFF",
-                      s.online ? "TX" : "OFF");
+        if (startupDiagnosticsDone())
+            Serial.printf("State=%u(%s) safe_state=%s tamper_alert=%s ADC=%u attempts=%u angle=%u "
+                          "WiFi=%s MQTT=%s reason=%s\n",
+                          unsigned(state), stateName(state), safeStateName(state),
+                          state == State::Alarm ? "true" : "false", raw, failures, angle,
+                          s.wifiConnected ? "ON" : "OFF", telemetryStatus(),
+                          state == State::Alarm ? reason : "none");
     }
     if (oledReady && due(now, lastUI, 15)) {
         lastUI = now;
@@ -381,5 +564,7 @@ void loop() {
             alarm("OLED OFFLINE", millis());
         }
     }
+    startupHealth.oled = oledReady;
+    startupDiagnosticsUpdate(startupHealth, snapshot(millis()), millis());
     delay(1); // Yield to the scheduler, never wait for a UI or authentication deadline.
 }

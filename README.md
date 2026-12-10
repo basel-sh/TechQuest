@@ -182,6 +182,7 @@ Project layout:
 - src/main.cpp — security state machine, sensor supervision and actuators.
 - src/Hmi.cpp — native OLED screens.
 - src/Telemetry.cpp — isolated Wi-Fi/MQTT worker.
+- src/Diagnostics.cpp — one-time startup health report with explicit manual checks.
 - test/host/ — production-code logic checks and OLED preview generator.
 - include/ — shared headers.
 - docs/ — official rulebook and plan.
