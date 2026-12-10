@@ -43,6 +43,6 @@ constexpr uint8_t maxAttempts = 3;
 // Blank credentials/team intentionally disable telemetry; never publish PIN/password.
 constexpr char ssid[] = SENTINEL_WIFI_SSID;
 constexpr char password[] = SENTINEL_WIFI_PASSWORD;
-constexpr char team[] = ""; // Assigned team suffix, e.g. 07; blank disables MQTT.
+constexpr char team[] = "16"; // Assigned competition team; used in the MQTT status topic.
 constexpr char broker[] = "broker.hivemq.com";
 } // namespace cfg

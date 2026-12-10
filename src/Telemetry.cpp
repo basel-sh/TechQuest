@@ -155,7 +155,7 @@ void telemetryBegin() {
         return;
     }
     if (cfg::team[0] && (strlen(cfg::team) != 2 || cfg::team[0] < '0' || cfg::team[0] > '9' ||
-                        cfg::team[1] < '0' || cfg::team[1] > '9')) {
+                         cfg::team[1] < '0' || cfg::team[1] > '9')) {
         networkStatus = "DISABLED: TEAM MUST BE TWO DIGITS";
         Serial.println("MQTT disabled: team must be the assigned two-digit suffix.");
         return;

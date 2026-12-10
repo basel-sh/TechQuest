@@ -4,11 +4,11 @@
 
 namespace {
 uint32_t started, lastSample, lastDisplay, good, bad, longest;
-uint8_t phase = 8;
-const char* names[] = {"quiet/restart", "quiet/stop", "OLED/restart", "OLED/stop",
-                       "buzzer/restart", "buzzer/stop", "both/restart", "both/stop",
-                       "quiet/recovery", "PWM-detached/restart", "PWM-attached/restart",
-                       "quiet/after-buzzer"};
+uint8_t phase = 0;
+const char* names[] = {
+    "quiet/restart",  "quiet/stop",           "OLED/restart",         "OLED/stop",
+    "buzzer/restart", "buzzer/stop",          "both/restart",         "both/stop",
+    "quiet/recovery", "PWM-detached/restart", "PWM-attached/restart", "quiet/after-buzzer"};
 bool writeReg(uint8_t reg, uint8_t value) {
     Wire.beginTransmission(cfg::mpu);
     Wire.write(reg);
@@ -40,7 +40,7 @@ void displayTraffic() {
         Wire.endTransmission();
     }
 }
-}
+} // namespace
 void setup() {
     Serial.begin(115200);
     ledcSetup(cfg::servoChannel, 50, 16);

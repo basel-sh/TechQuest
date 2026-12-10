@@ -1,5 +1,32 @@
 # Sentinel Vault firmware quick start
 
+## Live bench investigation — 10 December 2026
+
+The connected ESP32-D0WD-V3 on COM6 successfully received the main firmware with
+flash hashes verified. A saved NVS alarm remains present; no recovery/reset was performed.
+MPU-6500 identity 0x70 and register configuration were verified, but runtime reads failed.
+
+A temporary `i2c_bench` PlatformIO environment compares bus reads while retaining the
+locked servo command and leaving NVS untouched. It is diagnostic firmware, not the safe
+application; restore `pio run -e esp32dev -t upload` after testing.
+
+Observed six-second phases: quiet/repeated-start 121 good/0 bad, quiet/STOP 120/0,
+OLED/repeated-start 98/0, OLED/STOP 98/0, buzzer/repeated-start 18/7,
+buzzer/STOP 22/5, both/repeated-start 48/4, both/STOP 98/0. Successful reads took at
+most 2 ms in the quiet/OLED phases; failed buzzer phases reached 1009 ms. This identifies
+buzzer activation as a reproducible trigger in this run, but does not distinguish electrical
+interference from a peripheral/driver interaction. A follow-up comparison with PWM
+detached from GPIO19 is implemented but not yet run: COM6 disconnected before upload.
+No claim of a completed repair or <=500 ms worst-case response is justified.
+
+Wi-Fi credentials are stored in ignored `include/LocalConfig.h`. The network worker can
+associate without a team number; MQTT remains disabled until the assigned team is set.
+These Wi-Fi changes compiled but connection on the board is not yet verified.
+The user subsequently confirmed team 16 and will perform further flashing manually.
+The main firmware publishes to `techquest2026/smartsafe/team-16/status`; hardware
+values are measured, not copied from the example packet. Use the `esp32dev` environment
+for the main firmware, not `i2c_bench`. Buzzer-related MPU failures remain unresolved.
+
 Implemented and successfully compiled for commit d3b682c's USB-only wiring contract:
 classic ESP32 (`esp32dev`), Arduino via PlatformIO, MPU-6050/MPU-6500 expected at 0x68 (0x69 also detected) and SSD1306
 128 x 64 OLED at 0x3C. No extra application libraries. SH1106 is not assumed compatible.
