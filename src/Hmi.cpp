@@ -1,14 +1,16 @@
-// Native SSD1306 renderer: 1024-byte page buffer, 10/45/9-pixel header/body/footer.
-// Drawing changes pixels only; this module cannot change the security state.
+// Draw the safe screens on a 128 x 64 black-and-white SSD1306 OLED.
+// This file only draws the current status. The main program controls the lock.
 #include "Config.h"
 #include "Services.h"
 #include <Wire.h>
 #include <ctype.h>
 
 namespace {
+// Store the image in RAM before sending it to the display.
 uint8_t frame[1024];
+// Track which group of eight pixel rows will be sent next.
 uint8_t page = 0;
-// Five-column glyphs store seven vertical pixels per column (A-Z, then 0-9).
+// Pixel patterns for the letters A-Z and digits 0-9.
 const uint8_t glyphs[][5] = {{0x7e, 0x11, 0x11, 0x11, 0x7e}, {0x7f, 0x49, 0x49, 0x49, 0x36},
                              {0x3e, 0x41, 0x41, 0x41, 0x22}, {0x7f, 0x41, 0x41, 0x22, 0x1c},
                              {0x7f, 0x49, 0x49, 0x49, 0x41}, {0x7f, 0x09, 0x09, 0x09, 0x01},
@@ -27,8 +29,9 @@ const uint8_t glyphs[][5] = {{0x7e, 0x11, 0x11, 0x11, 0x7e}, {0x7f, 0x49, 0x49, 
                              {0x18, 0x14, 0x12, 0x7f, 0x10}, {0x27, 0x45, 0x45, 0x45, 0x39},
                              {0x3c, 0x4a, 0x49, 0x49, 0x30}, {1, 0x71, 9, 5, 3},
                              {0x36, 0x49, 0x49, 0x49, 0x36}, {6, 0x49, 0x49, 0x29, 0x1e}};
+// true draws white pixels; false erases pixels to black.
 bool ink = true;
-// SSD1306 memory groups eight vertical pixels per byte; ink=false erases pixels.
+// Set one screen pixel. Each buffer byte stores eight vertical pixels.
 void pixel(int x, int y) {
     if (x >= 0 && x < 128 && y >= 0 && y < 64) {
         uint8_t& v = frame[x + (y / 8) * 128];
@@ -38,7 +41,7 @@ void pixel(int x, int y) {
             v &= ~(1 << (y % 8));
     }
 }
-// Integer Bresenham lines keep icon geometry small and deterministic.
+// Draw a straight line between two points using whole-number coordinates.
 void line(int x, int y, int x2, int y2) {
     int dx = abs(x2 - x), sx = x < x2 ? 1 : -1, dy = -abs(y2 - y), sy = y < y2 ? 1 : -1,
         e = dx + dy;
@@ -57,13 +60,14 @@ void line(int x, int y, int x2, int y2) {
         }
     }
 }
+// Draw a rectangle outline, or fill it when fill is true.
 void rect(int x, int y, int w, int h, bool fill = false) {
     for (int i = 0; i < w; ++i)
         for (int j = 0; j < h; ++j)
             if (fill || i == 0 || j == 0 || i == w - 1 || j == h - 1)
                 pixel(x + i, y + j);
 }
-// Render fixed-width labels and punctuation without heap allocation or font libraries.
+// Draw text using the small built-in font. scale makes the letters larger.
 void label(int x, int y, const char* t, int scale = 1) {
     while (*t) {
         char c = *t++;
@@ -110,13 +114,16 @@ void label(int x, int y, const char* t, int scale = 1) {
         x += 6 * scale;
     }
 }
+// Put a text label in the middle of the screen horizontally.
 void center(int y, const char* t, int scale = 1) {
     label((128 - int(strlen(t)) * 6 * scale) / 2, y, t, scale);
 }
+// Draw a progress bar filled according to a percentage.
 void bar(int x, int y, int w, int percent) {
     rect(x, y, w, 7);
     rect(x + 2, y + 2, (w - 4) * percent / 100, 3, true);
 }
+// Draw a padlock icon, either open or closed.
 void lockIcon(int x, int y, bool open) {
     rect(x + 5 + (open ? 4 : 0), y, 12, 13);
     rect(x + 3, y + 11, 18, 16, true);
@@ -124,6 +131,7 @@ void lockIcon(int x, int y, bool open) {
     rect(x + 11, y + 16, 2, 6, true);
     ink = true;
 }
+// Draw a shield with a check mark or a small lock inside.
 void shield(int x, int y, bool granted) {
     line(x + 12, y, x + 23, y + 5);
     line(x + 23, y + 5, x + 22, y + 20);
@@ -142,6 +150,7 @@ void shield(int x, int y, bool granted) {
         ink = true;
     }
 }
+// Draw a warning triangle with an exclamation mark.
 void warning(int x, int y) {
     line(x + 12, y, x + 24, y + 29);
     line(x + 24, y + 29, x, y + 29);
@@ -149,13 +158,14 @@ void warning(int x, int y) {
     rect(x + 11, y + 10, 3, 10, true);
     rect(x + 11, y + 23, 3, 3, true);
 }
+// Draw the bottom strip that explains the available button actions.
 void footer(const char* text) {
     rect(0, 55, 128, 9, true);
     ink = false;
     center(56, text);
     ink = true;
 }
-// Freeze one complete frame from a snapshot; page transfers use it until the next frame.
+// Build one complete screen from the latest safe status before sending it.
 void compose(const Snapshot& s, uint32_t now) {
     (void)now;
     memset(frame, 0, sizeof(frame));
@@ -163,6 +173,7 @@ void compose(const Snapshot& s, uint32_t now) {
     rect(0, 0, 128, 10, true);
     ink = false;
     label(2, 1, "RAB");
+    // Choose the short status message shown in the top strip.
     const char* status = s.state == State::Boot                         ? "TECHQUEST 2026"
                          : s.state == State::Unlocked                   ? "UNLOCKED"
                          : s.state == State::Locked && !s.wifiConnected ? "OFFLINE"
@@ -173,6 +184,7 @@ void compose(const Snapshot& s, uint32_t now) {
     ink = true;
     char buf[24];
     switch (s.state) {
+    // Startup: show the safe name and initialization progress.
     case State::Boot:
         shield(2, 16, false);
         label(33, 16, "RAB");
@@ -181,6 +193,7 @@ void compose(const Snapshot& s, uint32_t now) {
         bar(34, 48, 88, s.progress);
         footer("INITIALIZING...");
         break;
+    // Home: show ready status, or explain that local access still works offline.
     case State::Locked:
         if (!s.wifiConnected) {
             line(3, 23, 13, 17);
@@ -200,6 +213,7 @@ void compose(const Snapshot& s, uint32_t now) {
         }
         footer("--- START ---");
         break;
+    // PIN: hide confirmed digits and highlight the digit being selected.
     case State::Pin:
         center(13, "ENTER 4-DIGIT PIN");
         for (uint8_t i = 0; i < 4; ++i) {
@@ -215,6 +229,7 @@ void compose(const Snapshot& s, uint32_t now) {
         center(47, buf);
         footer("[+]   [OK]   [DEL]");
         break;
+    // Second step: ask the user to uncover and then cover the light sensor.
     case State::Factor:
         center(15, "STEP 2: LIGHT KEY");
         center(28, "COVER LDR SENSOR");
@@ -224,14 +239,16 @@ void compose(const Snapshot& s, uint32_t now) {
             center(41, "UNCOVER THEN COVER");
         footer("--- --- CANCEL");
         break;
+    // Open: show success and the number of seconds before automatic locking.
     case State::Unlocked:
         shield(2, 16, true);
-        label(32, 17, "ACCESS GRANTED");
+        label(32, 17, s.recovered ? "UNLOCKED!" : "ACCESS GRANTED");
         label(32, 30, "SERVO: 90 DEG");
         snprintf(buf, sizeof(buf), "RELOCK IN: %uS", s.seconds);
         label(32, 43, buf);
-        footer("--- LOCK NOW ---");
+        footer(s.recovered ? "POWER RECOVERY" : "--- LOCK NOW ---");
         break;
+    // Failed try: show how many attempts remain.
     case State::Denied:
         warning(1, 17);
         label(26, 17, "WRONG PIN/TIMEOUT");
@@ -240,24 +257,28 @@ void compose(const Snapshot& s, uint32_t now) {
         label(26, 43, "ACCESS DENIED");
         footer("--- RETRY BACK");
         break;
+    // Too many failed tries: buttons cannot start another attempt.
     case State::Lockout:
         lockIcon(3, 18, false);
         label(26, 17, "LOCKOUT ACTIVE");
         label(26, 30, "3/3 FAILED TRIES");
-        label(26, 43, "RECOVERY REQUIRED");
+        snprintf(buf, sizeof(buf), "WAIT %02u:%02u", s.seconds / 60, s.seconds % 60);
+        label(26, 43, buf);
         footer("BUTTONS DISABLED");
         break;
+    // Fault or tamper: show the saved reason while the safe stays locked.
     case State::Alarm:
         warning(1, 12);
         label(26, 17, "TAMPER DETECTED");
         // Long diagnostic reasons use the full content width.
         center(42, s.reason);
-        label(26, 29, "ALARM ACTIVE");
+        snprintf(buf, sizeof(buf), "WAIT %02u:%02u", s.seconds / 60, s.seconds % 60);
+        label(26, 29, buf);
         footer("SAFE LOCKED");
         break;
     }
 }
-// Command/control bytes and pixel data use separate I2C transaction types.
+// Send OLED instructions; pixel data is sent separately.
 bool command(const uint8_t* p, size_t n) {
     Wire.beginTransmission(cfg::oled);
     Wire.write(0);
@@ -265,7 +286,7 @@ bool command(const uint8_t* p, size_t n) {
     return Wire.endTransmission() == 0;
 }
 } // namespace
-// SSD1306 128x64 initialization; other controllers require their own sequence.
+// Set up the SSD1306 display and turn it on.
 bool oledBegin() {
     const uint8_t init[] = {0xae, 0xd5, 0x80, 0xa8, 0x3f, 0xd3, 0,    0x40, 0x8d,
                             0x14, 0x20, 0,    0xa1, 0xc8, 0xda, 0x12, 0x81, 0x8f,
@@ -273,7 +294,7 @@ bool oledBegin() {
     page = 0;
     return command(init, sizeof(init));
 }
-// Send one page per call in Wire-buffer-sized chunks to keep sensor checks responsive.
+// Send eight pixel rows per call so sensor checks can run between display updates.
 bool oledDraw(const Snapshot& s, uint32_t now) {
     if (page == 0)
         compose(s, now);

@@ -1,3 +1,6 @@
+// Host fixtures model offline networking and must not import private bench credentials.
+#define SENTINEL_WIFI_SSID ""
+#define SENTINEL_WIFI_PASSWORD ""
 #include "../../src/Diagnostics.cpp"
 #include "../../src/Hmi.cpp"
 #include "../../src/main.cpp"
@@ -6,15 +9,22 @@
 #include <string>
 void telemetryBegin() {}
 void telemetryUpdate(const Snapshot&) {}
+Snapshot lastRecovery{};
+uint32_t recoveryAck = 0;
+void telemetryRecovery(const Snapshot& s) { lastRecovery = s; }
+uint32_t telemetryRecoveryAcknowledged() { return recoveryAck; }
 bool telemetryOnline() { return false; }
 bool telemetryWifiConnected() { return false; }
 const char* telemetryStatus() { return "DISABLED: MISSING WIFI/TEAM CONFIG"; }
+// Run the real main loop for a chosen amount of simulated time.
 void run(unsigned ms) {
     uint32_t start = clockMs;
     while (clockMs - start < ms)
         loop();
 }
+// Send one button action directly to the real button handler.
 void key(char c) { buttonEvent(c, clockMs); }
+// Enter a four-digit PIN using the same actions as the physical buttons.
 void pinEntry(const char* digits) {
     key('B');
     for (int i = 0; i < 4; ++i) {
@@ -23,6 +33,7 @@ void pinEntry(const char* digits) {
         key('B');
     }
 }
+// Start with released buttons and check that normal startup stays locked.
 void boot() {
     for (int& p : pins)
         p = HIGH;
@@ -31,9 +42,172 @@ void boot() {
     assert(state == State::Locked);
     assert(angle == 0);
 }
+// Run the test case named on the command line and stop if an assertion fails.
 int main(int argc, char** argv) {
     assert(argc == 2);
     std::string test = argv[1];
+    if (test.compare(0, 6, "final-") == 0) {
+        if (test == "final-startup-retry") {
+            Preferences::saved = 0x100;
+            Wire.failReset = true;
+            for (int& p : pins)
+                p = HIGH;
+            setup();
+            run(1800);
+            assert(state == State::Alarm && !imuReady && imuPhase == ImuPhase::Failed);
+            assert(securityStore.snapshot().state == SavedState::Alarm && angle == 0);
+            Wire.failReset = false;
+            run(2500);
+            assert(imuReady && startupHealth.imuSample && state == State::Alarm && angle == 0);
+            assert(securityStore.snapshot().state == SavedState::Alarm);
+            run(31000);
+            assert(state == State::Locked && angle == 0);
+            printf("PASS final-startup-retry: failed boot recovers only while locked; alarm timer "
+                   "preserved\n");
+            return 0;
+        }
+        if (test == "final-store" || test == "final-store-corrupt" ||
+            test == "final-store-readback") {
+            SecurityStore first;
+            assert(first.load());
+            auto r = first.snapshot();
+            r.state = SavedState::Unlocked;
+            assert(first.save(r));
+            if (test == "final-store-corrupt")
+                Preferences::blob[4] ^= 1;
+            if (test == "final-store-readback")
+                Preferences::readable = false;
+            SecurityStore rebooted;
+            if (test == "final-store")
+                assert(rebooted.load() && rebooted.snapshot().state == SavedState::Unlocked);
+            else
+                assert(!rebooted.load());
+            printf("PASS %s\n", argv[1]);
+            return 0;
+        }
+        if (test == "final-recover-open" || test == "final-recover-fault" ||
+            test == "final-recover-alarm" || test == "final-recover-ack") {
+            SecurityStore seed;
+            assert(seed.load());
+            auto r = seed.snapshot();
+            r.state = SavedState::Unlocked;
+            if (test == "final-recover-alarm") {
+                r.state = SavedState::Alarm;
+                r.cause = AlarmCause::Pin;
+                r.attempts = 3;
+                r.tier = 2;
+                r.duration = 600000;
+            }
+            assert(seed.save(r));
+            if (test == "final-recover-fault")
+                Wire.imu = false;
+            for (int& p : pins)
+                p = HIGH;
+            setup();
+            if (test == "final-recover-alarm")
+                assert(state == State::Alarm && angle == 0 && snapshot(clockMs).seconds == 600);
+            else
+                assert(pwmDuty[cfg::servoChannel] ==
+                       0); // No blind lock/open pulse before validation.
+            run(1800);
+            if (test == "final-recover-alarm") {
+                assert(state == State::Alarm && alarmDuration == 600000 && escalation == 2);
+                key('B');
+                assert(state == State::Alarm && failures == 3);
+            } else if (test == "final-recover-fault") {
+                assert(state == State::Alarm && angle == 0);
+                assert(securityStore.snapshot().state == SavedState::Alarm);
+                assert(lastRecovery.state != State::Unlocked);
+            } else {
+                assert(state == State::Unlocked && recoveredOpen && angle == 90);
+                assert(lastRecovery.recoveryId && lastRecovery.state == State::Unlocked);
+                auto pending = securityStore.snapshot();
+                assert(pending.recoveryPending);
+                if (test == "final-recover-ack") {
+                    recoveryAck = pending.sequence;
+                    run(5);
+                    assert(!securityStore.snapshot().recoveryPending);
+                }
+                run(5100);
+                assert(state == State::Locked &&
+                       securityStore.snapshot().state == SavedState::Locked);
+                if (test == "final-recover-open")
+                    assert(
+                        securityStore.snapshot().recoveryPending); // Relock cannot overwrite event.
+            }
+            printf("PASS %s\n", argv[1]);
+            return 0;
+        }
+        boot();
+        if (test == "final-escalation") {
+            for (int batch = 0; batch < 2; ++batch) {
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    pinEntry("0000");
+                    if (attempt < 2)
+                        key('C');
+                }
+                uint32_t duration = batch ? 600000 : 60000;
+                assert(state == State::Alarm && alarmDuration == duration &&
+                       escalation == batch + 1);
+                assert(snapshot(clockMs).seconds == duration / 1000);
+                key('B');
+                assert(state == State::Alarm && failures == 3);
+                run(duration - 1);
+                assert(state == State::Alarm);
+                run(5);
+                assert(state == State::Locked && failures == 0 && escalation == batch + 1);
+                run(30); // Keypad release gate.
+            }
+        } else if (test == "final-shock") {
+            Wire.accelZRaw = 16000;
+            run(55);
+            assert(state == State::Alarm && angle == 0);
+            assert(securityStore.snapshot().cause == AlarmCause::Motion);
+        } else if (test == "final-tilt") {
+            Wire.accelXRaw = 2802;
+            Wire.accelZRaw = 7698;
+            run(110);
+            assert(state == State::Alarm && angle == 0);
+        } else if (test == "final-deadline") {
+            pinEntry(cfg::pin);
+            run(200);
+            adcValue = 3228;
+            run(600);
+            assert(state == State::Unlocked);
+            uint32_t beat = controlHeartbeat.load();
+            deadlinePoll(beat + cfg::controlDeadlineMs);
+            assert(!deadlineTripped.load());
+            deadlinePoll(beat + cfg::controlDeadlineMs + 1);
+            assert(deadlineTripped.load());
+            assert(pwmDuty[cfg::servoChannel] == cfg::lockUs * 65535UL / 20000UL);
+            assert(securityStore.snapshot().state == SavedState::Alarm);
+            servo(true);
+            assert(pwmDuty[cfg::servoChannel] == cfg::lockUs * 65535UL / 20000UL);
+            run(2);
+            assert(state == State::Alarm && angle == 0);
+        } else if (test == "final-fault-recovery") {
+            Wire.imu = false;
+            run(60);
+            assert(state == State::Alarm);
+            run(31000);
+            assert(state == State::Alarm);
+            Wire.imu = true;
+            run(31000);
+            assert(state == State::Locked && !storageFault);
+        } else if (test == "final-success-resets-tier") {
+            escalation = 2;
+            pinEntry(cfg::pin);
+            assert(escalation == 2);
+            run(200);
+            adcValue = 3228;
+            run(600);
+            assert(state == State::Unlocked && escalation == 0 && failures == 0);
+            assert(securityStore.snapshot().state == SavedState::Unlocked);
+        } else
+            assert(false);
+        printf("PASS %s\n", argv[1]);
+        return 0;
+    }
     if ((test.compare(0, 4, "imu-") == 0 || test.compare(0, 8, "imu6500-") == 0)) {
         if (test == "imu-address69")
             Wire.imuAddress = 0x69;
@@ -77,7 +251,7 @@ int main(int argc, char** argv) {
             test == "imu-reset-fail" || test == "imu-ambiguous" || test == "imu-config-mismatch" ||
             test == "imu6500-filter-mismatch" || test == "imu-burst-read-fail") {
             assert(state == State::Alarm && !imuReady && angle == 0 &&
-                   (Preferences::saved & 0x100));
+                   (securityStore.snapshot().state == SavedState::Alarm));
             if (test == "imu-unknown-id") {
                 assert(startupHealth.imuId == 0x71 && idAttempts == 3);
                 assert(std::string(reason) == "MPU ID MISMATCH");
@@ -100,7 +274,9 @@ int main(int argc, char** argv) {
                 assert(std::string(reason) == "MPU DATA READ FAIL");
                 assert(Serial.output.find("[MPU READY]") == std::string::npos);
                 run(5000);
-                assert(startupHealth.imuReadFailures == 1);
+                assert(startupHealth.imuReadFailures >= 2 && startupHealth.imuReadFailures <= 4);
+                assert(state == State::Alarm && !imuReady && angle == 0);
+                assert(Serial.output.find("[MPU READY]") == std::string::npos);
             }
         } else {
             assert(imuReady && startupHealth.imuConfigVerified);
@@ -126,7 +302,8 @@ int main(int argc, char** argv) {
                 assert(state == State::Unlocked && angle == 90);
                 Wire.gyroXRaw = 6550;
                 run(110);
-                assert(state == State::Alarm && angle == 0 && (Preferences::saved & 0x100));
+                assert(state == State::Alarm && angle == 0 &&
+                       (securityStore.snapshot().state == SavedState::Alarm));
                 assert(startupHealth.rotationDps > 99 && startupHealth.rotationDps < 101);
             }
             if (test == "imu-runtime-cut") {
@@ -188,9 +365,9 @@ int main(int argc, char** argv) {
             p = HIGH;
         setup();
         run(1500);
-        assert(state == State::Lockout);
+        assert(state == State::Alarm);
         key('B');
-        assert(state == State::Lockout);
+        assert(state == State::Alarm);
         return 0;
     }
     if (test == "restore-alarm") {
@@ -317,9 +494,9 @@ int main(int argc, char** argv) {
                 key('C');
             }
         }
-        assert(state == State::Lockout && Preferences::saved == 3);
+        assert(state == State::Alarm && securityStore.snapshot().attempts == 3);
         key('B');
-        assert(state == State::Lockout);
+        assert(state == State::Alarm);
     } else if (test == "delete") {
         key('B');
         key('A');
@@ -327,13 +504,13 @@ int main(int argc, char** argv) {
         key('A');
         key('A');
         key('C');
-        assert(entered == 0 && candidate == 1);
+        assert(entered == 0 && candidate == 0);
         key('C');
         assert(state == State::Locked);
     } else if (test == "timeout") {
         key('B');
         run(10100);
-        assert(state == State::Denied && failures == 1 && angle == 0);
+        assert(state == State::Denied && failures == 0 && angle == 0);
     } else if (test == "wire-cut") {
         pinEntry(cfg::pin);
         run(200);
@@ -342,7 +519,8 @@ int main(int argc, char** argv) {
         assert(angle == 90);
         adcValue = 0;
         run(45);
-        assert(state == State::Alarm && angle == 0 && (Preferences::saved & 0x100));
+        assert(state == State::Alarm && angle == 0 &&
+               (securityStore.snapshot().state == SavedState::Alarm));
         adcValue = 1140;
         run(500);
         key('B');
@@ -410,7 +588,7 @@ int main(int argc, char** argv) {
         clockMs = UINT32_MAX - 100;
         key('B');
         run(10100);
-        assert(state == State::Denied && failures == 1 && angle == 0);
+        assert(state == State::Denied && failures == 0 && angle == 0);
     } else if (test == "preview") {
         for (int i = 0; i < 9; ++i) {
             Snapshot s{};

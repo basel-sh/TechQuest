@@ -6,15 +6,20 @@
 
 namespace {
 uint32_t started = 0;
+// Print the report in small steps, one section per loop call.
 uint8_t row = 0;
 bool reporting = false, done = false;
+// Keep one copy so all report lines describe the same moment.
 StartupHealth captured;
 Snapshot capturedState;
 const char* capturedNetwork = "NOT STARTED";
+// Turn a yes/no check into a short readable result.
 const char* result(bool ok) { return ok ? "OK" : "FAIL"; }
+// Check whether both the Wi-Fi name and team number are provided.
 bool configured() { return cfg::ssid[0] && cfg::team[0]; }
 } // namespace
 
+// Start a new startup report timer.
 void startupDiagnosticsBegin(uint32_t now) {
     started = now;
     row = 0;
@@ -22,6 +27,7 @@ void startupDiagnosticsBegin(uint32_t now) {
     Serial.println("Startup checks running; keep still, uncover LDR and release buttons.");
 }
 
+// Wait for initial checks, copy their results, then print the report gradually.
 void startupDiagnosticsUpdate(const StartupHealth& health, const Snapshot& s, uint32_t now) {
     if (done)
         return;
@@ -94,8 +100,7 @@ void startupDiagnosticsUpdate(const StartupHealth& health, const Snapshot& s, ui
             result(h.servoPwm), cfg::servo, cfg::lockUs, v.angle);
         break;
     case 10:
-        Serial.printf("[%s] Buzzer GPIO%u PWM init (separate timer); sound/wiring UNVERIFIED\n",
-                      result(h.buzzerPwm), cfg::buzzer);
+        Serial.println("[INFO] Silent build: OLED/serial/MQTT alerts; GPIO19 unused.");
         break;
     case 11:
         Serial.printf("[%s] NVS open/read; saved attempts=%u saved alarm=%s; write test NOT RUN\n",
@@ -133,8 +138,7 @@ void startupDiagnosticsUpdate(const StartupHealth& health, const Snapshot& s, ui
         break;
     case 17: {
         bool failure = !h.i2c || !h.imu || !h.imuSample || !h.oled || !h.adcSamples ||
-                       h.adcFaults || !h.storage || !h.savedDataValid || !h.servoPwm ||
-                       !h.buzzerPwm;
+                       h.adcFaults || !h.storage || !h.savedDataValid || !h.servoPwm;
         bool blocked = v.state == State::Alarm || v.state == State::Lockout || !v.baselineReady ||
                        !h.imuBaseline;
         Serial.printf("[SUMMARY] %s; manual checks remain. Security state was not cleared.\n",
@@ -149,4 +153,5 @@ void startupDiagnosticsUpdate(const StartupHealth& health, const Snapshot& s, ui
     }
 }
 
+// Tell the main program whether the one-time report has finished.
 bool startupDiagnosticsDone() { return done; }

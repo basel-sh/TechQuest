@@ -1,5 +1,21 @@
 # RAB — Sentinel Vault: final wiring and tes
 
+## Current silent build — 10 December 2026
+
+The buzzer is removed from all firmware environments, including bench tests. GPIO19
+is unused: no buzzer PWM, tones, or startup dependency. With USB disconnected,
+remove the buzzer and its signal/power/ground jumpers; leave GPIO19 unconnected.
+Alarms still command LOCK and retain OLED countdowns, serial/MQTT alerts, 30/60/600-second
+policies, healthy-sensor recovery gates, persistent NVS and power-loss recovery.
+No NVS erase or firmware upload is part of this change. Failed MPU startup retries
+remain enabled. Flashing and physical testing of this silent build are still pending;
+removing buzzer output does not establish the cause of earlier I2C failures.
+The LDR wire-cut limitation without a bias resistor remains unproven.
+
+This user-requested hardware variant supersedes buzzer wiring/testing directions
+below and the older wiring SVG. Earlier buzzer measurements are historical evidence.
+Any competition requirement for an audible siren is unmet by this silent build.
+
 **Firmware handoff | 10 December 2026 | Team 16 (as configured in the repository)**
 
 This document supersedes conflicting *provisional* bench values in [HARDWARE_WIRING.md](HARDWARE_WIRING.md) and [FIRMWARE_QUICKSTART.md](FIRMWARE_QUICKSTART.md) for the tested replacement hardware. It records measured results, user-confirmed observations, proposed firmware policy and the two surprise challenge requirements supplied by the team. It does not certify a completed safe. Follow the official rules and confirm the supplied parts, logical angle convention, timing interpretation and portal schema with the jury.

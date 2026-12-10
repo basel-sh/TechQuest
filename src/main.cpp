@@ -1,37 +1,57 @@
-// Control-loop owner: security FSM, I2C, ADC, buttons, servo and scheduled tones.
-// The network worker receives snapshots only and cannot unlock or reset security.
+// Main safe program: read inputs, choose the safe state, and control outputs.
+// Wi-Fi runs separately. It only receives status and cannot open the safe.
 #include "Config.h"
 #include "Diagnostics.h"
+#include "SecurityStore.h"
 #include "Services.h"
 #include <Preferences.h>
 #include <Wire.h>
+#include <atomic>
 #include <math.h>
+#include <mutex>
+#ifdef ARDUINO_ARCH_ESP32
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
 
 namespace {
-// Security state and session data are owned only by this task.
+// These variables remember what the safe is doing right now.
 State state = State::Boot;
 StartupHealth startupHealth;
-Preferences nvs;
+// NVS is ESP32 storage that keeps its data after power is removed.
+SecurityStore securityStore;
+uint8_t escalation = 0;
+uint32_t alarmDuration = cfg::tamperMs, alarmStarted = 0, lastHazard = 0, healthySince = 0;
+bool storageFault = false, restoreOpen = false, recoveredOpen = false, requireRelease = false;
+std::mutex actuatorMutex;
+std::atomic<uint32_t> controlHeartbeat{0};
+std::atomic<uint16_t> guardAdc{0};
+std::atomic<bool> guardEnabled{false}, deadlineTripped{false}, deadlinePending{false};
+std::atomic<bool> deadlineCommitFailed{false};
 bool storageOK = false, imuReady = false, oledReady = false, baselineReady = false;
 uint8_t failures = 0, entered = 0, faultSamples = 0, motionSamples = 0, angle = 0;
+// The digit currently selected on the PIN screen, from 0 to 9.
 uint8_t candidate = 0;
 char input[sizeof(cfg::pin)] = {};
 char reason[20] = "STARTING";
+// Saved clock times let us schedule work without waiting in place.
 uint32_t since = 0, lastADC = 0, lastI2C = 0, lastUI = 0, lastReport = 0;
-uint32_t stableSince = 0, beepUntil = 0;
+uint32_t stableSince = 0;
 uint32_t brightSince = 0;
 bool brightTiming = false;
 bool stable = false, freshBright = false;
+// raw is the latest light reading; filtered is its smoothed value.
 uint16_t raw = 0;
 float filtered = 0, bright = 0, baseX = 0, baseY = 0, baseZ = 0;
 uint16_t baselineSamples = 0;
 uint16_t lightSamples = 0;
+// Remember the raw button level, accepted level, and last change time.
 struct Button {
     bool rawHigh = true, high = true;
     uint32_t changed = 0;
 };
 Button buttons[3];
-// Startup steps advance on deadlines; runtime faults never reopen this reset window.
+// Start the motion sensor in small steps so the rest of the safe keeps running.
 enum class ImuPhase : uint8_t {
     PowerWait,
     Scan,
@@ -51,10 +71,12 @@ enum class ImuPhase : uint8_t {
 };
 ImuPhase imuPhase = ImuPhase::PowerWait;
 uint32_t imuSince = 0, scanSince = 0;
+uint32_t lastStartupRetry = 0;
 uint8_t scanAddress = 1, imuAddress = cfg::mpu, imuConfigIndex = 0, idAttempts = 0;
 // Match the team's proven sensor sketch: +/-4g, +/-500deg/s, 50Hz, 20Hz LPFs.
 // Acceleration remains in g here; the test sketch converted its values to m/s^2.
 constexpr float imuAccelLsbPerG = 8192.0f, imuGyroLsbPerDps = 65.5f;
+// Each sensor setting has an address, a value, and bits to check afterward.
 struct ImuSetting {
     uint8_t reg, value, mask;
 };
@@ -62,68 +84,146 @@ constexpr ImuSetting imuSettings[] = {
     {0x6C, 0, 0x3F},  {0x1B, 8, 0xFB}, {0x1C, 8, 0xF8}, {0x1A, 4, 0x07},
     {0x19, 19, 0xFF}, {0x6B, 1, 0x7F}, {0x1D, 4, 0x0F} // Final setting is MPU6500-only.
 };
+// Turn the sensor ID into a readable model name.
 const char* imuModel() { return startupHealth.imuId == 0x70 ? "MPU6500" : "MPU6050"; }
+// The MPU6500 needs one more setting than the MPU6050.
 uint8_t imuSettingCount() { return startupHealth.imuId == 0x70 ? 7 : 6; }
-// Unsigned subtraction keeps elapsed-time checks correct across millis() wraparound.
+// Return true when enough milliseconds have passed, even when the clock wraps around.
 bool due(uint32_t now, uint32_t then, uint32_t ms) { return now - then >= ms; }
-// Convert the configured pulse width to a 16-bit duty cycle in a 20 ms servo period.
+// Send the servo an open or lock command using its configured pulse length.
 void servo(bool open) {
+    std::lock_guard<std::mutex> lock(actuatorMutex);
+    if (open && deadlineTripped.load())
+        return;
     angle = open ? 90 : 0;
     uint32_t us = open ? cfg::unlockUs : cfg::lockUs;
     ledcWrite(cfg::servoChannel, (us * 65535UL) / 20000UL);
 }
-// Start a tone now; loop() silences it at the deadline without waiting here.
-void toneFor(uint16_t hz, uint32_t ms) {
-    ledcWriteTone(cfg::buzzerChannel, hz);
-    beepUntil = millis() + ms;
+// Called independently of the I2C-owning loop. A wedged HAL cannot hold the latch open.
+void deadlinePoll(uint32_t now) {
+    if (!guardEnabled.load() || now - controlHeartbeat.load() <= cfg::controlDeadlineMs ||
+        deadlineTripped.load())
+        return;
+    {
+        std::lock_guard<std::mutex> lock(actuatorMutex);
+        deadlineTripped = true;
+        ledcWrite(cfg::servoChannel, cfg::lockUs * 65535UL / 20000UL);
+    }
+    deadlineCommitFailed = !securityStore.emergencyAlarm();
+    Snapshot s{};
+    auto saved = securityStore.snapshot();
+    s.state = State::Alarm;
+    s.attempts = saved.attempts;
+    s.adc = guardAdc.load();
+    snprintf(s.reason, sizeof(s.reason), "CONTROL DEADLINE");
+    telemetryUpdate(s);
+    deadlinePending = true;
 }
-// Store only security transitions: failed-attempt byte plus the bit-8 alarm latch.
-bool persist(bool alarm) {
+bool startDeadlineGuard() {
+    controlHeartbeat = millis();
+#ifdef ARDUINO_ARCH_ESP32
+    if (xTaskCreatePinnedToCore(
+            [](void*) {
+                for (;;) {
+                    deadlinePoll(millis());
+                    vTaskDelay(pdMS_TO_TICKS(5));
+                }
+            },
+            "latch-guard", 4096, nullptr, 3, nullptr, 0) != pdPASS)
+        return false;
+#endif
+    guardEnabled = true;
+    return true;
+}
+bool saveState(SavedState next, AlarmCause cause = AlarmCause::None) {
     if (!storageOK)
         return false;
-    uint32_t value = failures | (alarm ? 0x100U : 0U);
-    return nvs.putUInt("security", value) == sizeof(value);
+    auto r = securityStore.snapshot();
+    r.state = next;
+    r.attempts = failures;
+    r.tier = escalation;
+    r.cause = cause;
+    r.duration = next == SavedState::Alarm ? alarmDuration : 0;
+    return securityStore.save(r);
 }
-// Start a new state deadline and make its telemetry snapshot immediately due.
+// Change the safe state, restart its timer, and request a fresh status report.
 void enter(State next, uint32_t now) {
     state = next;
     since = now;
     lastReport = now - 2000;
 }
-// Lock before serial/NVS/UI work. Preserve the first alarm and never clear it on reconnect.
-void alarm(const char* why, uint32_t now) {
+// Lock first, remember the alarm, then update saved data and serial output.
+void alarm(const char* why, uint32_t now, AlarmCause cause = AlarmCause::Sensor,
+           uint32_t duration = cfg::tamperMs) {
     servo(false);
-    if (state == State::Alarm)
-        return;
-    snprintf(reason, sizeof(reason), "%s", why);
-    entered = 0;
-    enter(State::Alarm, now);
-    toneFor(1600, 200);
-    persist(true);
-    Serial.printf("ALARM: %s\n", reason);
-}
-// Count exactly one failed authentication and persist it before offering another attempt.
-void fail(uint32_t now) {
-    servo(false);
-    entered = 0;
-    if (failures < cfg::maxAttempts)
-        ++failures;
-    if (!persist(false)) {
-        alarm("STORAGE FAIL", now);
+    lastHazard = now;
+    healthySince = 0;
+    bool blockedRestore = restoreOpen;
+    restoreOpen = false;
+    if (blockedRestore) {
+        auto r = securityStore.snapshot();
+        if (r.recoveryPending) {
+            r.recoveredState = SavedState::Alarm;
+            securityStore.save(r);
+        }
+    }
+    bool wasStorageFault = storageFault;
+    if (cause == AlarmCause::Storage)
+        storageFault = true;
+    if (state == State::Alarm) {
+        if (cause == AlarmCause::Sensor || cause == AlarmCause::Deadline)
+            snprintf(reason, sizeof(reason), "%s", why);
+        if (storageFault && !wasStorageFault)
+            saveState(SavedState::Alarm, AlarmCause::Storage);
         return;
     }
-    enter(failures >= cfg::maxAttempts ? State::Lockout : State::Denied, now);
-    toneFor(350, 180);
+    snprintf(reason, sizeof(reason), "%s", why);
+    entered = 0;
+    stable = freshBright = brightTiming = false;
+    alarmDuration = duration;
+    alarmStarted = now;
+    enter(State::Alarm, now);
+
+    if (!saveState(SavedState::Alarm, cause))
+        storageFault = true;
+    Serial.printf("ALARM: %s\n", reason);
 }
-// Presence probe only: an ACK does not identify the chip or validate sensor data.
+// Count and save one failed try. Too many failures block further attempts.
+void fail(uint32_t now, bool wrongPin = true) {
+    servo(false);
+    entered = 0;
+    if (wrongPin && failures < cfg::maxAttempts)
+        ++failures;
+    if (failures >= cfg::maxAttempts) {
+        escalation = min(uint8_t(2), uint8_t(escalation + 1));
+        alarm("PIN LOCKOUT", now, AlarmCause::Pin,
+              escalation == 1 ? cfg::firstLockoutMs : cfg::laterLockoutMs);
+        return;
+    }
+    if (!saveState(SavedState::Locked)) {
+        alarm("STORAGE FAIL", now, AlarmCause::Storage);
+        return;
+    }
+    enter(State::Denied, now);
+}
+void relock(uint32_t now) {
+    servo(false);
+    recoveredOpen = false;
+    if (!saveState(SavedState::Locked))
+        alarm("STORAGE FAIL", now, AlarmCause::Storage);
+    else
+        enter(State::Locked, now);
+}
+// Check whether a device answers at this I2C address; this does not test its readings.
 bool ack(uint8_t addr) {
     Wire.beginTransmission(addr);
     return Wire.endTransmission() == 0;
 }
+// Look up whether this address answered during the startup scan.
 bool imuAcked(uint8_t address) {
     return startupHealth.i2cSeen[address / 8] & (1U << (address % 8));
 }
-// Address follows the startup scan; all Wire operations stay on the control task.
+// Write one setting to the motion sensor found during startup.
 bool regWrite(uint8_t reg, uint8_t value) {
     Wire.beginTransmission(imuAddress);
     Wire.write(reg);
@@ -154,7 +254,7 @@ bool readRegs(uint8_t reg, uint8_t* buf, uint8_t len) {
         buf[i] = Wire.read();
     return true;
 }
-// MPU register pairs are signed, big-endian 16-bit measurements.
+// Join two sensor bytes into one signed number, with the high byte first.
 int16_t word(const uint8_t* p) { return static_cast<int16_t>((uint16_t(p[0]) << 8) | p[1]); }
 // Distinguish startup/device faults from saved security state in the diagnostic report.
 void imuFailed(const char* detail, const char* why, uint32_t now) {
@@ -167,11 +267,13 @@ void imuFailed(const char* detail, const char* why, uint32_t now) {
                   detail);
     alarm(why, now);
 }
+// Move to the next sensor startup step and restart its waiting timer.
 void imuPhaseEnter(ImuPhase next, const char* detail, uint32_t now) {
     imuPhase = next;
     imuSince = now;
     startupHealth.imuStatus = detail;
 }
+// Reset, identify, configure, and test the sensor one step at a time.
 void updateIMUStartup(uint32_t now) {
     // Only startup can reset/retry. Runtime disconnects remain immediate latched faults.
     switch (imuPhase) {
@@ -179,6 +281,7 @@ void updateIMUStartup(uint32_t now) {
         if (due(now, imuSince, 100))
             imuPhaseEnter(ImuPhase::Scan, "SCANNING I2C", now);
         break;
+    // Try one bus address per turn and remember which devices answer.
     case ImuPhase::Scan:
         if (!due(now, scanSince, 2))
             break;
@@ -247,6 +350,7 @@ void updateIMUStartup(uint32_t now) {
         if (due(now, imuSince, 100))
             imuPhaseEnter(ImuPhase::Identify, "READ WHO_AM_I", now);
         break;
+    // Read the chip identity before choosing its settings.
     case ImuPhase::Identify: {
         if (!due(now, imuSince, 20))
             break;
@@ -284,6 +388,7 @@ void updateIMUStartup(uint32_t now) {
             imuPhaseEnter(ImuPhase::Verify, "VERIFY REGISTER CONFIGURATION", now);
         }
         break;
+    // Read settings back to check that the sensor accepted them.
     case ImuPhase::Verify: {
         const auto& setting = imuSettings[imuConfigIndex];
         uint8_t actual = 0;
@@ -301,6 +406,7 @@ void updateIMUStartup(uint32_t now) {
         }
         break;
     }
+    // A valid ID is not enough: real movement readings must work too.
     case ImuPhase::DataCheck: {
         uint8_t sample[14];
         if (!readRegs(0x3B, sample, sizeof(sample))) {
@@ -330,7 +436,7 @@ void updateIMUStartup(uint32_t now) {
         break;
     }
 }
-// Convert using verified ranges, calibrate stationary gravity, then monitor motion continuously.
+// Read movement, learn the still position, and raise an alarm when movement is too large.
 void sampleIMU(uint32_t now) {
     startupHealth.imuSample = false;
     uint8_t b[14];
@@ -339,7 +445,7 @@ void sampleIMU(uint32_t now) {
         alarm("MPU OFFLINE", now);
         // Keep the alarm latched and continue other supervision; do not hammer a
         // failed bus with burst reads or reset it behind the security state machine.
-        startupHealth.imu = imuReady = false;
+        startupHealth.imu = false;
         return;
     }
     float x = word(b) / imuAccelLsbPerG, y = word(b + 2) / imuAccelLsbPerG,
@@ -353,8 +459,15 @@ void sampleIMU(uint32_t now) {
         return;
     }
     startupHealth.imuSample = true;
+    startupHealth.imu = true;
     startupHealth.accelerationG = norm;
     startupHealth.rotationDps = g;
+    if (norm > cfg::shockG) {
+        Serial.printf("[TAMPER] peak=%.2fg threshold=%.2fg\n", norm, cfg::shockG);
+        alarm("SHOCK >1.85G", now, AlarmCause::Motion);
+        return;
+    }
+    // Average ten still readings to learn the normal resting position.
     if (baselineSamples < 10) {
         if (g > 15 || norm < 0.8f || norm > 1.2f) {
             baselineSamples = 0;
@@ -374,21 +487,31 @@ void sampleIMU(uint32_t now) {
     startupHealth.imuBaseline = baselineSamples >= 10;
     float d =
         sqrtf((x - baseX) * (x - baseX) + (y - baseY) * (y - baseY) + (z - baseZ) * (z - baseZ));
-    motionSamples = (d > cfg::accelDeltaG || g > cfg::gyroLimitDps) ? motionSamples + 1 : 0;
+    // Require two large movement readings in a row before declaring tamper.
+    float baselineNorm = sqrtf(baseX * baseX + baseY * baseY + baseZ * baseZ);
+    float cosine = (x * baseX + y * baseY + z * baseZ) / (norm * baselineNorm);
+    cosine = max(-1.0f, min(1.0f, cosine));
+    float tilt = acosf(cosine) * 57.2957795f;
+    motionSamples = (tilt > cfg::tiltDegrees || d > cfg::accelDeltaG || g > cfg::gyroLimitDps)
+                        ? min(uint8_t(2), uint8_t(motionSamples + 1))
+                        : 0;
     if (motionSamples >= 2)
-        alarm("MOTION TAMPER", now);
+        alarm("MOTION TAMPER", now, AlarmCause::Motion);
 }
-// Absolute Schmitt thresholds match the supplied 1140 exposed / 3228 covered readings.
+// Separate light limits stop small reading changes from switching covered/uncovered repeatedly.
 bool isBright() { return filtered <= cfg::ldrReleaseThreshold; }
+// A high enough smoothed reading means the light sensor is covered.
 bool isCovered() { return filtered >= cfg::ldrCoverThreshold; }
-// Raw rail supervision bypasses the low-pass filter so smoothing cannot hide a cut wire.
+// Check the original light reading for faults before smoothing it.
 void sampleADC(uint32_t now) {
     raw = analogRead(cfg::ldr);
+    guardAdc = raw;
     if (!startupDiagnosticsDone()) {
         ++startupHealth.adcSamples;
         startupHealth.adcMin = min(startupHealth.adcMin, raw);
         startupHealth.adcMax = max(startupHealth.adcMax, raw);
     }
+    // Readings near either end of the ADC range are treated as possible wire faults.
     bool bad = raw < cfg::faultLow || raw > cfg::faultHigh;
     if (bad) {
         if (!startupDiagnosticsDone())
@@ -402,9 +525,11 @@ void sampleADC(uint32_t now) {
         return;
     }
     faultSamples = 0;
+    // Blend old and new readings to reduce light-sensor noise.
     filtered =
         filtered == 0 ? raw : filtered * (1.0f - cfg::ldrFilterAlpha) + raw * cfg::ldrFilterAlpha;
-    if (state == State::Boot && !baselineReady && due(now, since, 700)) {
+    // Learn normal light only during startup with the sensor uncovered.
+    if ((state == State::Boot || state == State::Alarm) && !baselineReady && due(now, since, 700)) {
         if (raw > cfg::ldrReleaseThreshold) {
             bright = 0;
             lightSamples = 0;
@@ -417,11 +542,10 @@ void sampleADC(uint32_t now) {
         }
     }
 }
-// Interpret A/B/C by screen; four confirmed digits are required before the light factor.
+// Handle the buttons for the current screen. A correct PIN starts the light check.
 void buttonEvent(char symbol, uint32_t now) {
     if (state == State::Unlocked) {
-        servo(false);
-        enter(State::Locked, now);
+        relock(now);
         return;
     }
     if (state == State::Denied) {
@@ -447,15 +571,17 @@ void buttonEvent(char symbol, uint32_t now) {
         return;
     }
     since = now;
-    toneFor(1100, 45);
+
+    // A moves to the next digit; after 9 it returns to 0.
     if (symbol == 'A') {
         candidate = (candidate + 1) % 10;
         return;
     }
+    // C removes the last digit, or returns home if no digits were entered.
     if (symbol == 'C') {
         if (entered) {
             --entered;
-            candidate = input[entered] - '0';
+            candidate = 0;
             input[entered] = 0;
         } else {
             candidate = 0;
@@ -463,6 +589,7 @@ void buttonEvent(char symbol, uint32_t now) {
         }
         return;
     }
+    // B confirms the selected digit. Check the PIN after all four digits.
     input[entered++] = '0' + candidate;
     candidate = 0;
     if (entered != sizeof(cfg::pin) - 1)
@@ -479,7 +606,7 @@ void buttonEvent(char symbol, uint32_t now) {
     brightTiming = false;
     enter(State::Factor, now);
 }
-// Debounce press edges, ignore held repeats, and reject simultaneous button chords.
+// Wait for each button to settle. Count one press and ignore buttons pressed together.
 void pollButtons(uint32_t now) {
     uint8_t pressed = 0, held = 0;
     char symbol = 0;
@@ -502,10 +629,15 @@ void pollButtons(uint32_t now) {
         }
     }
     // Ignore chords, including a second key pressed while another is held.
+    if (requireRelease) {
+        if (!held && buttons[0].high && buttons[1].high && buttons[2].high)
+            requireRelease = false;
+        return;
+    }
     if (pressed == 1 && held == 1)
         buttonEvent(symbol, now);
 }
-// Copy the current state into a value object for OLED, diagnostics and the network queue.
+// Make a status copy for the screen, startup report, and Wi-Fi task.
 Snapshot snapshot(uint32_t now) {
     Snapshot s{};
     s.state = state;
@@ -513,6 +645,7 @@ Snapshot snapshot(uint32_t now) {
     s.pinCount = entered;
     s.candidate = candidate;
     s.angle = angle;
+    s.recovered = recoveredOpen;
     s.adc = raw;
     s.online = telemetryOnline();
     s.wifiConnected = telemetryWifiConnected();
@@ -520,23 +653,22 @@ Snapshot snapshot(uint32_t now) {
     s.progress = state == State::Boot
                      ? min(100UL, (now - since) * 100UL / 1200UL)
                      : (stable ? min(100UL, (now - stableSince) * 100UL / cfg::ldrDwellMs) : 0);
-    uint32_t limit = state == State::Unlocked ? cfg::unlockMs
-                     : state == State::Factor ? cfg::ldrTimeoutMs
-                                              : cfg::authTimeout;
-    s.seconds = now - since >= limit ? 0 : (limit - (now - since) + 999) / 1000;
+    uint32_t limit = state == State::Alarm      ? alarmDuration
+                     : state == State::Unlocked ? cfg::unlockMs
+                     : state == State::Factor   ? cfg::ldrTimeoutMs
+                                                : cfg::authTimeout;
+    uint32_t elapsed = now - (state == State::Alarm ? alarmStarted : since);
+    s.seconds = elapsed >= limit ? 0 : (limit - elapsed + 999) / 1000;
     snprintf(s.reason, sizeof(s.reason), "%s", reason);
     return s;
 }
 } // namespace
-// Command lock immediately, restore NVS, then start asynchronous diagnostics and sensor setup.
+// Runs once at power-on: lock, load saved security data, and start the devices.
 void setup() {
     Serial.begin(115200);
     startupDiagnosticsBegin(millis());
     startupHealth.servoPwm = ledcSetup(cfg::servoChannel, 50, 16) != 0;
-    ledcAttachPin(cfg::servo, cfg::servoChannel);
-    servo(false);
-    startupHealth.buzzerPwm = ledcSetup(cfg::buzzerChannel, 2000, 10) != 0;
-    ledcAttachPin(cfg::buzzer, cfg::buzzerChannel);
+    // Do not attach/command the latch until the saved state has been validated.
     for (uint8_t i = 0; i < 3; ++i) {
         pinMode(cfg::buttons[i], INPUT_PULLUP);
         buttons[i].rawHigh = buttons[i].high = digitalRead(cfg::buttons[i]) == HIGH;
@@ -549,30 +681,81 @@ void setup() {
     Wire.setTimeOut(20);
     since = millis();
     imuSince = since;
-    storageOK = nvs.begin("sentinel", false);
-    uint32_t saved = storageOK && nvs.isKey("security") ? nvs.getUInt("security", UINT32_MAX) : 0;
-    failures = min(uint32_t(cfg::maxAttempts), saved & 0xFFU);
+    storageOK = securityStore.load();
+    auto saved = securityStore.snapshot();
+    failures = saved.attempts;
+    escalation = saved.tier;
     startupHealth.storage = storageOK;
-    startupHealth.savedDataValid = !(saved & ~0x1FFU) && (saved & 0xFFU) <= cfg::maxAttempts;
-    startupHealth.savedAttempts = saved & 0xFFU;
-    startupHealth.savedAlarm = saved & 0x100U;
-    if (!storageOK)
-        alarm("STORAGE FAIL", millis());
-    else if ((saved & ~0x1FFU) || (saved & 0xFFU) > cfg::maxAttempts)
-        alarm("STORAGE DATA FAIL", millis());
-    else if (saved & 0x100U)
-        alarm("LATCHED ALARM", millis());
-    else if (failures >= cfg::maxAttempts)
-        enter(State::Lockout, millis());
+    startupHealth.savedDataValid = storageOK;
+    startupHealth.savedAttempts = saved.attempts;
+    startupHealth.savedAlarm = saved.state == SavedState::Alarm;
+    // Loading failed must still permit a checked fail-closed alarm commit if NVS is writable.
+    ledcAttachPin(cfg::servo, cfg::servoChannel);
+    if (!storageOK) {
+        servo(false);
+        storageFault = true;
+        storageOK = true;
+        alarm("STORAGE DATA FAIL", millis(), AlarmCause::Storage);
+    } else if (saved.state == SavedState::Alarm) {
+        servo(false);
+        alarmDuration = saved.duration;
+        alarmStarted = lastHazard = millis();
+        storageFault = saved.cause == AlarmCause::Storage;
+        snprintf(reason, sizeof(reason), "RESTORED ALARM");
+        enter(State::Alarm, millis());
+        Serial.printf("[RECOVERY] ALARM restored; full duration=%lums tier=%u\n",
+                      (unsigned long)alarmDuration, escalation);
+    } else if (saved.state == SavedState::Unlocked) {
+        restoreOpen = true;
+        Serial.println("[RECOVERY] UNLOCKED saved; validating sensors before open command");
+    } else
+        servo(false);
+    if (storageOK && saved.state != SavedState::Locked && !saved.recoveryPending) {
+        auto event = securityStore.snapshot();
+        event.sequence = event.sequence == UINT32_MAX ? 1 : event.sequence + 1;
+        event.recoveryPending = true;
+        event.recoveredState = saved.state;
+        if (!securityStore.save(event))
+            alarm("STORAGE FAIL", millis(), AlarmCause::Storage);
+    }
+    if (!startupHealth.servoPwm)
+        alarm("PWM INIT FAIL", millis(), AlarmCause::Storage);
+    if (!startDeadlineGuard())
+        alarm("GUARD INIT FAIL", millis(), AlarmCause::Storage);
     oledReady = oledBegin();
     if (!oledReady)
         alarm("OLED OFFLINE", millis());
     telemetryBegin();
     Serial.println("Sentinel Vault: keep still and LDR uncovered on boot.");
 }
-// Fault sampling runs before authentication; OLED/network work never authorizes an unlock.
+// Runs repeatedly: check faults first, then handle access, buttons, sound, and the screen.
 void loop() {
     uint32_t now = millis();
+    controlHeartbeat = now;
+    if (deadlinePending.exchange(false)) {
+        auto saved = securityStore.snapshot();
+        failures = saved.attempts;
+        escalation = saved.tier;
+        alarm("CONTROL DEADLINE", now,
+              deadlineCommitFailed.load() ? AlarmCause::Storage : AlarmCause::Deadline,
+              saved.duration ? saved.duration : cfg::tamperMs);
+        Serial.println("[GUARD] Independent latch-lock command issued during stalled control loop");
+    }
+    // A failed startup is not evidence of permanent disconnection. Revalidate in
+    // bounded scheduled steps while the latch/alarm stay enforced. Never clear
+    // NVS, accept authentication, or recalibrate an established runtime baseline.
+    if (state == State::Alarm && !storageFault && imuPhase == ImuPhase::Failed &&
+        due(now, lastStartupRetry, 2000)) {
+        lastStartupRetry = now;
+        imuReady = false;
+        startupHealth.imu = startupHealth.imuSample = false;
+        startupHealth.imuStartupDone = startupHealth.imuConfigVerified = false;
+        memset(startupHealth.i2cSeen, 0, sizeof(startupHealth.i2cSeen));
+        scanAddress = 1;
+        imuConfigIndex = idAttempts = 0;
+        imuPhaseEnter(ImuPhase::PowerWait, "LOCKED STARTUP REVALIDATION", now);
+        Serial.println("[MPU RETRY] Revalidating failed startup; alarm and locked latch retained");
+    }
     updateIMUStartup(now);
     if (due(now, lastADC, cfg::ldrSampleMs)) {
         lastADC = now;
@@ -591,14 +774,23 @@ void loop() {
     now = millis();
     if (state == State::Boot && due(now, since, cfg::bootTimeout))
         alarm("CALIBRATION FAIL", now);
-    if (state == State::Boot && baselineReady && baselineSamples >= 10 && !faultSamples &&
-        due(now, since, 1200)) {
-        enter(State::Locked, now);
-        Serial.printf("Ready. Bright ADC: %.0f\n", bright);
+    if (state == State::Boot && (baselineReady || restoreOpen) && baselineSamples >= 10 &&
+        startupHealth.imuSample && oledReady && !faultSamples && due(now, since, 1200)) {
+        if (restoreOpen && !deadlineTripped.load()) {
+            servo(true);
+            recoveredOpen = true;
+            restoreOpen = false;
+            enter(State::Unlocked, now);
+            Serial.println("[RECOVERY] UNLOCKED restored; full 5-second window restarted");
+        } else {
+            enter(State::Locked, now);
+            Serial.printf("Ready. Bright ADC: %.0f\n", bright);
+        }
     }
     if ((state == State::Pin && due(now, since, cfg::authTimeout)) ||
         (state == State::Factor && due(now, since, cfg::ldrTimeoutMs)))
-        fail(now);
+        fail(now, false);
+    // Require uncovered light first, then a steady cover before opening.
     if (state == State::Factor && !faultSamples) {
         if (isBright()) {
             if (!brightTiming) {
@@ -617,32 +809,67 @@ void loop() {
             }
             if (due(now, stableSince, cfg::ldrDwellMs)) {
                 failures = 0;
-                if (!persist(false))
-                    alarm("STORAGE FAIL", now);
+                escalation = 0;
+                if (!saveState(SavedState::Unlocked))
+                    alarm("STORAGE FAIL", now, AlarmCause::Storage);
                 else {
                     servo(true);
-                    enter(State::Unlocked, now);
-                    toneFor(2200, 150);
+                    if (deadlineTripped.load())
+                        alarm("CONTROL DEADLINE", millis(), AlarmCause::Deadline);
+                    else {
+                        enter(State::Unlocked, now);
+                    }
                 }
             }
-        } else if (isBright())
+        } else
             stable = false;
     }
+    // Automatically lock again when the open time ends.
     if (state == State::Unlocked && due(now, since, cfg::unlockMs)) {
-        servo(false);
-        enter(State::Locked, now);
+        relock(now);
+    }
+    // Timed recovery never clears a still-active fault or a storage failure.
+    bool healthy = startupHealth.imuSample && startupHealth.imuBaseline && oledReady &&
+                   !faultSamples && baselineReady && due(now, lastHazard, cfg::sensorHealthyMs);
+    if (!healthy)
+        healthySince = 0;
+    else if (!healthySince)
+        healthySince = now;
+    if (state == State::Alarm && !storageFault && healthySince &&
+        due(now, healthySince, cfg::sensorHealthyMs) && due(now, alarmStarted, alarmDuration) &&
+        due(now, lastHazard, cfg::tamperMs)) {
+        securityStore.clearEmergency();
+        deadlineTripped = false;
+        failures = 0;
+        if (!saveState(SavedState::Locked))
+            alarm("STORAGE FAIL", now, AlarmCause::Storage);
+        else {
+            entered = candidate = 0;
+            memset(input, 0, sizeof(input));
+            stable = freshBright = brightTiming = false;
+            requireRelease = true;
+            enter(State::Locked, now);
+            Serial.printf("[ALARM] Healthy timed recovery; locked; escalation=%u retained\n",
+                          escalation);
+        }
     }
     pollButtons(now);
-    if (beepUntil && int32_t(now - beepUntil) >= 0) {
-        ledcWriteTone(cfg::buzzerChannel, 0);
-        beepUntil = 0;
-    }
-    if (state == State::Alarm || state == State::Lockout) {
-        uint32_t phase = (now - since) % 1000;
-        if (!beepUntil && phase < 150)
-            toneFor(state == State::Alarm ? 1600 : 450, 150 - phase);
-    }
     Snapshot s = snapshot(now);
+    auto savedEvent = securityStore.snapshot();
+    if (savedEvent.recoveryPending) {
+        if (telemetryRecoveryAcknowledged() == savedEvent.sequence) {
+            savedEvent.recoveryPending = false;
+            if (!securityStore.save(savedEvent))
+                alarm("STORAGE FAIL", now, AlarmCause::Storage);
+        } else if (!restoreOpen && due(now, lastReport, 2000)) {
+            Snapshot event = s;
+            event.state =
+                savedEvent.recoveredState == SavedState::Unlocked ? State::Unlocked : State::Alarm;
+            event.angle = event.state == State::Unlocked ? 90 : 0;
+            event.recoveryId = savedEvent.sequence;
+            telemetryRecovery(event);
+        }
+    }
     if (due(now, lastReport, 2000)) {
         lastReport = now;
         telemetryUpdate(s);
@@ -654,6 +881,7 @@ void loop() {
                           s.wifiConnected ? "ON" : "OFF", telemetryStatus(),
                           state == State::Alarm ? reason : "none");
     }
+    // Send a small part of the OLED image each time its update is due.
     if (oledReady && due(now, lastUI, 15)) {
         lastUI = now;
         if (!oledDraw(s, now)) {

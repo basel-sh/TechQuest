@@ -1,12 +1,14 @@
+// Fake I2C devices for PC tests, including missing devices and failed reads.
 #pragma once
 #include "Arduino.h"
 #include <cassert>
+// Remember pretend sensor registers, chip identity, and injected faults.
 struct WireMock {
     uint8_t addr = 0, reg = 0, value = 0, imuAddress = 0x68, whoAmI = 0x68;
     uint8_t bytesWritten = 0, temporaryBadIds = 0;
     uint8_t registers[128] = {};
     uint8_t badReadRegister = 0xFF;
-    int16_t gyroXRaw = 0;
+    int16_t gyroXRaw = 0, accelXRaw = 0, accelZRaw = 8192;
     int pos = 0;
     bool first = true;
     bool imu = true, oled = true;
@@ -80,7 +82,13 @@ struct WireMock {
             return uint16_t(gyroXRaw) >> 8;
         if (index == 9)
             return uint16_t(gyroXRaw) & 0xFF;
-        return index == 4 ? 0x20 : 0;
+        if (index == 0)
+            return uint16_t(accelXRaw) >> 8;
+        if (index == 1)
+            return uint16_t(accelXRaw) & 0xFF;
+        if (index == 4)
+            return uint16_t(accelZRaw) >> 8;
+        return index == 5 ? uint16_t(accelZRaw) & 0xFF : 0;
     }
 };
 inline WireMock Wire;

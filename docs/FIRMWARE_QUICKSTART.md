@@ -1,5 +1,112 @@
 # Sentinel Vault firmware quick start
 
+## Current silent build — 10 December 2026
+
+The buzzer is removed from all firmware environments, including bench tests. GPIO19
+is unused: no buzzer PWM, tones, or startup dependency. With USB disconnected,
+remove the buzzer and its signal/power/ground jumpers; leave GPIO19 unconnected.
+Alarms still command LOCK and retain OLED countdowns, serial/MQTT alerts, 30/60/600-second
+policies, healthy-sensor recovery gates, persistent NVS and power-loss recovery.
+No NVS erase or firmware upload is part of this change. Failed MPU startup retries
+remain enabled. Flashing and physical testing of this silent build are still pending;
+removing buzzer output does not establish the cause of earlier I2C failures.
+The LDR wire-cut limitation without a bias resistor remains unproven.
+
+This user-requested hardware variant supersedes buzzer wiring/testing directions
+below and the older wiring SVG. Earlier buzzer measurements are historical evidence.
+Any competition requirement for an audible siren is unmet by this silent build.
+
+## Current production handoff — final wiring integration, 10 December 2026
+
+Follow-up: a failed MPU startup is revalidated every two seconds in scheduled steps
+while ALARM and lock remain enforced. This fixes the prior permanent failed-startup
+state; only a successful sensor validation plus timer/health gates can return LOCKED.
+Runtime baselines and NVS are not cleared. Active sensor/deadline errors replace the
+generic restored-alarm UI reason, while persisted escalation/duration are retained.
+
+This section supersedes the earlier preparation/bench descriptions below. The default
+environment is now `esp32dev`: use `pio run`, `pio run -t upload`, `pio device monitor`.
+No component-test servo sweep runs in the production application. Final servo pulses
+are LOCK=2000 us, OPEN=1000 us; MQTT logical angles remain 0/90, not measured shaft angles.
+GPIO assignments and measured LDR thresholds remain those in `final wiring and tes.md`.
+
+The main application now stores one versioned/checksummed/read-back-verified `sec_v2`
+record and conservatively migrates the old `security` value without erasing NVS.
+Wrong committed PINs alone increment attempts. Three cause a 60-second alarm; the next
+batch causes 600 seconds, capped there. Expiry requires healthy sensors; it resets the
+batch counter, retains the tier, clears partial input and requires button release.
+Only complete PIN plus fresh LDR authentication resets the tier. Timeouts deny access
+without counting as a wrong committed PIN. DELETE resets the candidate to zero.
+
+Shock magnitude above 1.85 g is checked before baseline/filtering; sustained 15-degree
+tilt/deviation/gyro and sensor faults also alarm. Tamper alarms last at least 30 seconds
+and remain active for persistent faults. Selected full duration restarts after reboot.
+Storage corruption/write failures stay locked and require service. A migrated saved
+alarm is retained and may recover only after its timer and healthy checks pass.
+
+Saved UNLOCKED is restored only after sensor validation, without an initial blind lock
+pulse; the five-second unlock window restarts. Faults override recovery. Pending power
+recovery events survive later relock and offline operation in NVS. They publish with
+QoS1 to `techquest2026/smartsafe/team-16/recovery`, with event ID and recovered state;
+broker PUBACK permits clearing the pending event. Portal `/status` retains the six
+existing fields. Subscriber/jury acceptance of the separate recovery topic needs verification.
+
+A separate FreeRTOS latch guard commands LOCK if the control heartbeat stalls longer
+than 150 ms, then attempts an emergency alarm commit and telemetry. It also prevents
+a resumed authentication path from opening over that fault. This protects the actuator
+from known HAL stalls; it does not repair buzzer interference or certify physical
+<500 ms fault response. Power failure during an uncommitted transition cannot be
+made atomic with actuator movement. No hardware power-cut/timing pass is claimed.
+
+Host regression checks include NVS validation, recovery priority, 60/600-second escalation,
+single-sample shock, tilt, deadline lock, recovery-event retention and acknowledgment.
+Known physical blockers remain buzzer/I2C interference and unproven ADC wire-cut
+discrimination without external bias. The no-resistor final LDR wiring is recorded as
+an unresolved hardware limitation, not a software-detectable guaranteed disconnect.
+
+## Component test with a two-second servo movement
+
+During the current bench-testing phase, `platformio.ini` defaults to `component_bench`.
+The standard VS Code actions and `pio run`, `pio run -t upload`, `pio device monitor`,
+and `pio run -t clean` therefore work without environment flags. Every bench reboot
+repeats the servo movement. Change `default_envs` back to `esp32dev` when returning
+to the normal safe application. Cleaning is only needed when troubleshooting builds;
+routine cleaning discards cached compilation and makes the next build slower.
+
+The explicitly selected `component_bench` environment commands the configured lock
+pulse on boot, waits one second, commands the configured open pulse for two seconds,
+then returns to lock before starting potentially slow I2C/network tests. Timings use
+millis scheduling. It is a positional SG90 movement test, not continuous rotation.
+Physical movement, safe travel, sound and the OLED image require observation.
+
+```powershell
+pio run -e component_bench -t upload --upload-port COM6
+pio device monitor --port COM6 --baud 115200
+```
+
+Keep the latch free of obstructions. Resetting this bench firmware repeats the servo
+movement. After the return to lock, press/release A/B/C and cover/uncover the LDR;
+serial output records sampled button transitions and the observed ADC range.
+The OLED uses the normal renderer in its display phases. Twelve six-second bus
+phases compare quiet operation, OLED traffic, buzzer output, PWM with GPIO19 detached,
+reattached output and recovery. Buzzer tone changes occur only at pulse edges, as
+in the main firmware. Wi-Fi/MQTT status is reported after the servo has returned.
+Serial success counts only prove full-length I2C transactions; they do not certify
+physical motion, sensor accuracy, electrical safety or all competition requirements.
+
+This test reads existing NVS without clearing it. It is not the authentication
+application. Restore normal operation afterward with:
+
+```powershell
+pio run -e esp32dev -t upload --upload-port COM6
+```
+
+The component environment compiled successfully, but was not flashed in this change:
+COM6 disappeared during preparation, and the user chose to flash manually. The
+normal environment retains locked startup with no automatic opening test. The
+buzzer-related MPU problem remains under investigation; this sequence isolates it
+rather than claiming an unverified repair.
+
 ## Live bench investigation — 10 December 2026
 
 The connected ESP32-D0WD-V3 on COM6 successfully received the main firmware with

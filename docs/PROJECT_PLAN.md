@@ -1,5 +1,21 @@
 # Sentinel Vault — Competition execution plan
 
+## Current silent build — 10 December 2026
+
+The buzzer is removed from all firmware environments, including bench tests. GPIO19
+is unused: no buzzer PWM, tones, or startup dependency. With USB disconnected,
+remove the buzzer and its signal/power/ground jumpers; leave GPIO19 unconnected.
+Alarms still command LOCK and retain OLED countdowns, serial/MQTT alerts, 30/60/600-second
+policies, healthy-sensor recovery gates, persistent NVS and power-loss recovery.
+No NVS erase or firmware upload is part of this change. Failed MPU startup retries
+remain enabled. Flashing and physical testing of this silent build are still pending;
+removing buzzer output does not establish the cause of earlier I2C failures.
+The LDR wire-cut limitation without a bias resistor remains unproven.
+
+This user-requested hardware variant supersedes buzzer wiring/testing directions
+below and the older wiring SVG. Earlier buzzer measurements are historical evidence.
+Any competition requirement for an audible siren is unmet by this silent build.
+
 Source: official rulebook, pp. 2–8. Portal details are not independently verified. Design is provisional until official component requisition and team assignment. Implementation and validation status are recorded in FIRMWARE_QUICKSTART.md.
 
 ## 1. Concept selection
