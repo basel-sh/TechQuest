@@ -1,6 +1,6 @@
 # Sentinel Vault — Competition execution plan
 
-Source: official rulebook, pp. 2–8. Portal details are not independently verified. Design is provisional until official component requisition and team assignment. This is an engineering plan, not submitted firmware.
+Source: official rulebook, pp. 2–8. Portal details are not independently verified. Design is provisional until official component requisition and team assignment. Implementation and validation status are recorded in FIRMWARE_QUICKSTART.md.
 
 ## 1. Concept selection
 
@@ -80,7 +80,7 @@ See [HARDWARE_WIRING.md](HARDWARE_WIRING.md) for the pin/interface contract, ass
 | Any state          | I2C fault, rail fault, physical tamper                     | Immediately command 0°, latch alarm, sound fault pattern, enqueue telemetry                  |
 | LOCKOUT / ALARM    | Reboot, network event, arbitrary PIN                       | Remain locked; no remote unlock; only organizer-approved recovery after healthy sensors      |
 
-Proposed configurable values: four-symbol PIN (team chooses; no secrets in telemetry), 25 ms debounce, 10-second authentication timeout, 300 ms analog dwell, three failed attempts before persistent lockout. Confirm thresholds and recovery policy with organizers. Require initial healthy bright baseline before cover transition; do not accept an already-covered sensor as fresh authentication. Use separate enter and exit light thresholds calibrated from measured bright/dark samples. Store fail counter and lockout/tamper latch at transitions, not every loop; fail closed if storage fails. Verify restart cannot clear lockout. Tamper monitoring remains active in UNLOCKED. Use IMU baseline and sustained motion threshold experimentally calibrated; unplug/fault detection is independent of motion filtering.
+Configurable values: four-digit PIN using A=cycle, B=confirm, C=delete (team chooses; no secrets in telemetry), 25 ms debounce, 10-second authentication timeout, 300 ms analog dwell, three failed attempts before persistent lockout. Confirm thresholds and recovery policy with organizers. Require initial healthy bright baseline before cover transition; do not accept an already-covered sensor as fresh authentication. Use separate enter and exit light thresholds calibrated from measured bright/dark samples. Store fail counter and lockout/tamper latch at transitions, not every loop; fail closed if storage fails. Verify restart cannot clear lockout. Tamper monitoring remains active in UNLOCKED. Use IMU baseline and sustained motion threshold experimentally calibrated; unplug/fault detection is independent of motion filtering.
 
 ## 4. Architecture and latency budget
 
@@ -142,5 +142,5 @@ Day 2 seven-minute pitch: 1 min problem + solution, 2 min FSM and timing, 2 min 
 
 - Confirm team names/number, actual official BOM, exact board and module variants, authorized recovery policy, available pull-up/down components and supply limits.
 - Confirm whether the portal requires MQTT or HTTP specifically and verify any autograder configuration independently (the PDF contains contradictory AI-directed footer text).
-- PlatformIO starter configured for VS Code; no vault implementation, upload, or live testing has been performed. Use pio run to compile and pio run -t upload to flash after hardware confirmation.
+- Sentinel Vault firmware is implemented and compiled for VS Code/PlatformIO. No upload or live hardware testing has been performed. See FIRMWARE_QUICKSTART.md. Use pio run to compile and pio run -t upload to flash after hardware confirmation.
 

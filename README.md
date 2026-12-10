@@ -3,7 +3,7 @@
 **Challenge:** Smart IoT Multi-Factor Safe Lock  
 **Team:** Three members (names and assigned team number pending)  
 **Venue:** Creativa Giza, EME Innovation Labs — OIS × ITIDA  
-**Status:** PlatformIO starter configured; application implementation and physical validation pending.
+**Status:** Firmware implemented and compiled for the latest wiring and RAB OLED references; physical validation pending.
 
 ## Official references
 
@@ -161,7 +161,7 @@ Prize pool: EGP 30,000 (15,000 / 10,000 / 5,000).
 - [ ] Hour 4 surprise task tested
 - [ ] All members prepared for Day 2 individual defense
 
-No vault firmware implementation is claimed yet; the serial-only starter is ready for development.
+Firmware is implemented and compiled. See docs/FIRMWARE_QUICKSTART.md for controls, configuration, validation and remaining bench checks.
 
 ## Development environment — PlatformIO + VS Code
 
@@ -179,9 +179,16 @@ Serial speed: 115200. Port auto-detection is enabled; COM6 was detected during s
 
 Project layout:
 - platformio.ini — pinned ESP32 platform, board, build and serial configuration.
-- src/main.cpp — application entry point (serial-only starter).
+- src/main.cpp — security state machine, sensor supervision and actuators.
+- src/Hmi.cpp — native OLED screens.
+- src/Telemetry.cpp — isolated Wi-Fi/MQTT worker.
+- test/host/ — production-code logic checks and OLED preview generator.
 - include/ — shared headers.
 - docs/ — official rulebook and plan.
 - .clang-format — firmware formatting.
 
-Install project dependencies through platformio.ini as modules are selected. Do not upload the starter over existing firmware without intending to replace it. For first-time toolchain installation, internet access to the PlatformIO registry is required.
+Install project dependencies through platformio.ini as modules are selected. Confirm the target board and intended Sentinel Vault firmware before uploading. For first-time toolchain installation, internet access to the PlatformIO registry is required.
+
+## Firmware quick start
+
+See [firmware configuration and operation](docs/FIRMWARE_QUICKSTART.md).

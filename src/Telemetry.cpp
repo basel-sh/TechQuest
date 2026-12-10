@@ -1,0 +1,146 @@
+#include "Config.h"
+#include "Services.h"
+#include <WiFi.h>
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+
+namespace {
+QueueHandle_t queue = nullptr;
+std::atomic<bool> online{false};
+std::atomic<bool> wifiConnected{false};
+WiFiClient client;
+char topic[96];
+bool sendPacket(uint8_t header, const uint8_t* data, size_t length) {
+    uint8_t prefix[5];
+    size_t i = 0, n = length;
+    prefix[i++] = header;
+    do {
+        uint8_t b = n % 128;
+        n /= 128;
+        prefix[i++] = b | (n ? 0x80 : 0);
+    } while (n);
+    return client.write(prefix, i) == i && client.write(data, length) == length;
+}
+bool connectBroker() {
+    client.stop();
+    if (!client.connect(cfg::broker, 1883, 1500))
+        return false;
+    char id[48];
+    snprintf(id, sizeof(id), "sentinel-%s-%08lx", cfg::team, (unsigned long)ESP.getEfuseMac());
+    uint8_t body[80] = {0, 4, 'M', 'Q', 'T', 'T', 4, 2, 0, 15};
+    size_t len = strlen(id);
+    body[10] = len >> 8;
+    body[11] = len & 255;
+    memcpy(body + 12, id, len);
+    if (!sendPacket(0x10, body, 12 + len))
+        return false;
+    uint32_t start = millis();
+    while (client.available() < 4 && client.connected() && millis() - start < 1500)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    if (client.available() < 4)
+        return false;
+    uint8_t reply[4];
+    if (client.read(reply, 4) != 4)
+        return false;
+    return reply[0] == 0x20 && reply[1] == 2 && reply[2] == 0 && reply[3] == 0;
+}
+bool publish(const Snapshot& s) {
+    char json[320];
+    const char* status = s.state == State::Alarm      ? "TAMPER_ALARM"
+                         : s.state == State::Unlocked ? "UNLOCKED"
+                                                      : "LOCKED";
+    int size = snprintf(json, sizeof(json),
+                        "{\"safe_state\":\"%s\",\"tamper_alert\":%s,\"failed_attempts\":%u,"
+                        "\"ambient_sensor_value\":%u,\"servo_angle\":%u,\"topic\":\"%s\"}",
+                        status, s.state == State::Alarm ? "true" : "false", s.attempts, s.adc,
+                        s.angle, topic);
+    if (size < 0 || size >= int(sizeof(json)))
+        return false;
+    uint8_t body[420];
+    size_t t = strlen(topic);
+    body[0] = t >> 8;
+    body[1] = t & 255;
+    memcpy(body + 2, topic, t);
+    memcpy(body + 2 + t, json, size);
+    return sendPacket(0x30, body, 2 + t + size);
+}
+void worker(void*) {
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(cfg::ssid, cfg::password);
+    Snapshot s{};
+    bool have = false;
+    uint32_t lastConnect = millis() - 5000, lastPublish = 0, lastWifi = millis();
+    for (;;) {
+        Snapshot incoming;
+        if (xQueueReceive(queue, &incoming, pdMS_TO_TICKS(100)) == pdTRUE) {
+            s = incoming;
+            have = true;
+            lastPublish = millis() - 2000;
+        }
+        uint32_t now = millis();
+        wifiConnected = WiFi.status() == WL_CONNECTED;
+        if (WiFi.status() != WL_CONNECTED) {
+            online = false;
+            client.stop();
+            if (now - lastWifi >= 10000) {
+                lastWifi = now;
+                WiFi.reconnect();
+            }
+            continue;
+        }
+        if (!client.connected()) {
+            online = false;
+            if (now - lastConnect >= 5000) {
+                lastConnect = now;
+                if (!connectBroker())
+                    client.stop();
+                else
+                    lastPublish = now - 2000;
+            }
+        }
+        // A fault may have arrived during DNS/TCP/CONNACK waits. Send the latest state.
+        if (xQueueReceive(queue, &incoming, 0) == pdTRUE) {
+            s = incoming;
+            have = true;
+            lastPublish = millis() - 2000;
+        }
+        now = millis();
+        if (client.connected() && have && now - lastPublish >= 2000) {
+            lastPublish = now;
+            bool ok = publish(s);
+            online = ok;
+            if (!ok)
+                client.stop();
+        }
+        while (client.available())
+            client.read();
+    }
+}
+} // namespace
+void telemetryBegin() {
+    if (!cfg::ssid[0] || !cfg::team[0]) {
+        Serial.println("MQTT disabled: configure Wi-Fi and assigned team in Config.h.");
+        return;
+    }
+    if (strlen(cfg::team) != 2 || cfg::team[0] < '0' || cfg::team[0] > '9' || cfg::team[1] < '0' ||
+        cfg::team[1] > '9') {
+        Serial.println("MQTT disabled: team must be the assigned two-digit suffix.");
+        return;
+    }
+    snprintf(topic, sizeof(topic), "techquest2026/smartsafe/team-%s/status", cfg::team);
+    queue = xQueueCreate(1, sizeof(Snapshot));
+    if (queue &&
+        xTaskCreatePinnedToCore(worker, "telemetry", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+        vQueueDelete(queue);
+        queue = nullptr;
+        Serial.println("Telemetry task unavailable; local security remains active.");
+    }
+}
+void telemetryUpdate(const Snapshot& s) {
+    if (queue)
+        xQueueOverwrite(queue, &s);
+}
+bool telemetryOnline() { return online.load(); }
+bool telemetryWifiConnected() { return wifiConnected.load(); }
