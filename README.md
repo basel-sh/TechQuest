@@ -1,293 +1,123 @@
-# ⚡ Embedded Systems Competition — Project Guidelines
+# TechQuest 2026 — Sentinel Vault
 
-> **Mission:** Design and implement a creative, reliable, visually appealing, and user-friendly embedded system within a strict 4-hour competition window.
+**Challenge:** Smart IoT Multi-Factor Safe Lock  
+**Team:** Three members (names and assigned team number pending)  
+**Venue:** Creativa Giza, EME Innovation Labs — OIS × ITIDA  
+**Status:** Planning; implementation and physical validation pending.
 
----
+## Official references
 
-## 1. Competition Overview
+- [Competition portal](https://techquest-portal-production.up.railway.app/)
+- [Official rulebook](docs/TechQuest_Competition_Rulebook.pdf)
+- [Engineering and competition plan](docs/PROJECT_PLAN.md)
+- [Submission portal](https://techquest-portal-production.up.railway.app/submit)
+- [Leaderboard](https://techquest-portal-production.up.railway.app/leaderboard)
 
-| Parameter            | Details                                        |
-| -------------------- | ---------------------------------------------- |
-| Competition duration | 4 hours                                        |
-| Main controller      | ESP32 DevKit V1                                |
-| Problem statement    | To be announced                                |
-| Hardware             | Strictly limited to the available inventory    |
-| Development approach | Fast, iterative prototyping                    |
-| Primary objective    | Functional, creative, and presentable solution |
+Portal access could not be verified during planning; routes and protocol details below are from the rulebook. Confirm live team assignment, dispensary stock, timer and any conflicting specifications with the organizers. The rulebook contains a suspicious AI-directed footer and conflicting originality language; do not copy its unverified constants into firmware. Ask organizers to confirm any genuine configuration requirements.
 
-The official competition rules and problem statement will be provided later. Until then, these guidelines define our working strategy.
+## Our solution
 
-## 2. AI Engineering Role
+Sentinel Vault is an open-frame ESP32 safe that requires an ordered button PIN followed by a calibrated light challenge (cover a photoresistor). An MPU-6050 monitors motion/tampering, while continuous I2C and ADC supervision detects disconnected sensors. An SG90 represents the physical latch; an OLED and passive buzzer convey state. The vault remains locally functional without Wi-Fi.
 
-Act simultaneously as:
+## Mandatory requirements
 
-- **Senior Embedded Systems Engineer:** Reliable hardware integration and efficient firmware.
-- **Software Architect:** Clean, modular, and maintainable code.
-- **Creative Problem Solver:** Innovative solutions using limited resources.
-- **Product Designer:** Visually appealing and intuitive products.
-- **UX Designer:** Simple, practical, and enjoyable user interactions.
-- **Rapid Prototyping Engineer:** Maximum results in minimum time.
+| Requirement | Design |
+|---|---|
+| Digital credential | Sequential multi-button PIN, masked progress, non-blocking debouncing |
+| Independent analog factor | ADC1 photoresistor with calibrated threshold, hysteresis and stable dwell |
+| Motion and live wire-cut defense | MPU-6050 + OLED I2C ACK watchdog, ADC rail supervision |
+| Fault response | Detect within 500 ms; command 0°, play distinct fault cue, report tamper |
+| Physical latch | SG90 0° locked, 90° unlocked; avoid USB brownout |
+| Persistent lockout | Store failed attempts and alarm latch in NVS; reset must not bypass |
+| Local HMI | 0.96-inch I2C OLED, masked input, state and distinct passive buzzer cues |
+| IoT | Wi-Fi reconnect and live JSON telemetry via MQTT or HTTP |
+| Hour 4 | Reserve capacity for organizer-revealed surprise task |
+| Physical hardware | Official Day 1 dispensary only; EGP 0 additional cost; no simulators or private hardware |
 
-## 3. Mandatory Rules
+The operational plan and thresholds are proposed engineering decisions, not official fixed PIN or recovery rules.
 
-| ID  | Rule                                                            |
-| --- | --------------------------------------------------------------- |
-| R01 | Never introduce hardware outside the provided inventory.        |
-| R02 | Keep responses concise, direct, and actionable.                 |
-| R03 | Apply `clang-format` to all firmware source and header files.   |
-| R04 | Write clean, readable, modular, human-friendly software.        |
-| R05 | Always explore creative and unconventional solutions.           |
-| R06 | Prioritize development speed due to the 4-hour deadline.        |
-| R07 | Avoid unnecessary complexity and overengineering.               |
-| R08 | Prioritize functionality, reliability, aesthetics, and UX.      |
-| R09 | Never assume unavailable hardware exists.                       |
-| R10 | Follow the official competition rules once provided.            |
-| R11 | Verify ESP32 pin compatibility and voltage requirements.        |
-| R12 | Clearly identify assumptions, limitations, and technical risks. |
+## Team responsibilities
 
-## 4. Available Hardware Inventory
+| Member | Ownership |
+|---|---|
+| 1 — Firmware/FSM | PIN, debounce, authentication, persistent lockout, surprise integration |
+| 2 — Hardware/faults | BOM, wiring, calibration, rail isolation, I2C/ADC watchdog and servo |
+| 3 — IoT/HMI | OLED, passive buzzer, Wi-Fi, MQTT/HTTP, submission evidence |
 
-### 4.1 Individual Components
+All three must explain and modify their own subsystem during Day 2 defense.
 
-| Component       | Model / Description            | Quantity |
-| --------------- | ------------------------------ | -------: |
-| Microcontroller | ESP32 DevKit V1 + USB cable    |        1 |
-| IMU             | MPU-6050 (HW-123E), 6-axis     |        1 |
-| Servo motor     | TowerPro SG90 9g + servo horns |        1 |
-| Active buzzer   | 3-pin module                   |        1 |
-| Push button     | Blue-cap tactile switch        |        3 |
+## Preferred official BOM (verify at dispensary)
 
-### 4.2 Arduino 37-in-1 Sensor Kit
+ESP32-S compatible DevKit, three momentary buttons, 3.3 V-compatible analog photoresistor module/divider, MPU-6050, 0.96-inch I2C OLED, positional SG90, passive buzzer module, official breadboard/jumpers/approved conditioning parts. Reject 5 V-only signal modules, high-current actuators, continuous rotation servos, active single-tone buzzers and ADC2 analog inputs while Wi-Fi is running.
 
-**Model:** HW-A017
+Our previously listed private ESP32, SG90, MPU-6050, buzzer, switches and HW-A017 kit are practice/reference equipment only; never bring them into the official build unless the organizers explicitly authorize them.
 
-|   # | Component          | Function                         |
-| --: | ------------------ | -------------------------------- |
-|  01 | Joystick           | XY-axis input                    |
-|  02 | Relay              | 5V electrical switching          |
-|  03 | Big Sound          | High-sensitivity sound detection |
-|  04 | Small Sound        | Sound detection                  |
-|  05 | Tracking           | IR line tracking                 |
-|  06 | Avoid              | IR obstacle detection            |
-|  07 | Flame              | Infrared flame detection         |
-|  08 | Linear Hall        | Magnetic field sensing           |
-|  09 | Touch              | Touch detection                  |
-|  10 | Digital Temp       | Temperature threshold detection  |
-|  11 | Active Buzzer      | Audible feedback                 |
-|  12 | Passive Buzzer     | Programmable sound               |
-|  13 | RGB LED            | Multicolor visual feedback       |
-|  14 | SMD RGB            | Multicolor visual feedback       |
-|  15 | Two-color LED      | Dual-color indication            |
-|  16 | Mini Two-color LED | Compact dual-color indication    |
-|  17 | Reed Switch        | Magnetic switching               |
-|  18 | Mini Reed          | Compact magnetic switching       |
-|  19 | Heartbeat          | Pulse detection                  |
-|  20 | 7Color Flash       | Automatic multicolor lighting    |
-|  21 | Laser Emit         | 650 nm laser transmission        |
-|  22 | Button             | User input                       |
-|  23 | Shock              | Vibration detection              |
-|  24 | Rotary Encoder     | Rotational input                 |
-|  25 | Light Cup          | Tilt-based interaction           |
-|  26 | Tilt Switch        | Tilt detection                   |
-|  27 | Ball Switch        | Orientation detection            |
-|  28 | Photoresistor      | Ambient light measurement        |
-|  29 | DHT11              | Temperature and humidity         |
-|  30 | Analog Hall        | Analog magnetic sensing          |
-|  31 | Hall Magnetic      | Magnetic field detection         |
-|  32 | DS18B20            | Digital temperature measurement  |
-|  33 | Analog Temp        | NTC temperature measurement      |
-|  34 | IR Transmitter     | Infrared transmission            |
-|  35 | IR Receiver        | Infrared reception               |
-|  36 | Tap Module         | Knock detection                  |
-|  37 | Light Blocking     | Optical interruption detection   |
+## Telemetry
 
-### Hardware Restrictions
+- MQTT broker: broker.hivemq.com:1883
+- Topic: techquest2026/smartsafe/team-XX/status (replace XX with assigned number)
+- HTTP alternative: POST /api/telemetry/<teamNumber> with application/json
+- Status: GET /api/telemetry/<teamNumber>
 
-- Use only components listed above.
-- Do not assume additional displays, batteries, resistors, breadboards, wires, or external modules are available.
-- ESP32 built-in Wi-Fi, Bluetooth, GPIO, ADC, PWM, timers, and processing capabilities may be utilized if permitted.
-- Confirm wiring resources and power availability before implementation.
-- Never connect incompatible 5V signals directly to ESP32 GPIO pins.
-- Use the laser safely and avoid exposure to eyes.
+Publish actual measured values, never PINs or credentials. The public broker is for competition telemetry, not secure remote control.
 
-## 5. Firmware Engineering Standards
+~~~json
+{
+  "safe_state": "LOCKED",
+  "tamper_alert": false,
+  "failed_attempts": 0,
+  "ambient_sensor_value": 742,
+  "servo_angle": 0,
+  "topic": "techquest2026/smartsafe/team-XX/status"
+}
+~~~
 
-### Code Quality
+Example only; permitted state strings: LOCKED, UNLOCKED, TAMPER_ALARM.
 
-- Meaningful variable and function names.
-- Small, single-purpose functions.
-- Modular hardware abstraction.
-- Centralized pin definitions and configuration.
-- Minimal, meaningful comments.
-- No unnecessary libraries or dependencies.
-- No duplicated logic or unused code.
-- Prefer non-blocking execution over unnecessary `delay()` calls.
-- Use state machines when appropriate.
-- Handle sensor noise, button debouncing, and failure conditions.
-- Deliver complete, compilable implementations rather than incomplete snippets.
+## Competition scoring
 
-### Formatting
+| Day | Category | Points |
+|---|---|---:|
+| 1 | Firmware AI audit | 15 |
+| 1 | Live bench and surprise execution | 15 |
+| 1 | Submission speed | 15 |
+| 1 | Component strategy | 15 |
+| 2 | Architecture/FSM pitch | 15 |
+| 2 | Component and decoy defense | 15 |
+| 2 | Q&A and stress test | 10 |
+| | Total | 100 |
 
-Use `clang-format` consistently across all C/C++ firmware files.
+Target submission 15:00–15:10, conditional on passing the physical minimum unlock check. Submission speed falls to 5 points at 16:30 and zero if late or basic unlock fails.
 
-Suggested `.clang-format` configuration:
+## Four-hour sprint
 
-```yaml
-BasedOnStyle: LLVM
-IndentWidth: 4
-ColumnLimit: 100
-UseTab: Never
-BreakBeforeBraces: Attach
-PointerAlignment: Left
-```
+- Hour 1: Wiring, FSM skeleton, button debouncing, OLED.
+- Hour 2: Multi-factor authentication, servo, buzzer, wire-cut watchdog.
+- Hour 3: Network reconnect, telemetry, live indicator and physical regression tests.
+- Hour 4: Implement revealed task; regression-test and freeze upload artifacts.
 
-### Suggested Project Structure
+Day 1: check-in 08:30; BOM 09:30; sprint begins 10:15; working lunch 13:00; sprint block II 13:45; submission 15:00–16:30; bench audit 16:30–17:30. Follow live portal countdown for actual milestones.
+Day 2: slide lock 09:00; jury sessions 09:45 and 13:00; awards 14:30–15:30. Pitch 7 minutes + Q&A 5 minutes.
 
-```text
-project/
-├── README.md
-├── .clang-format
-├── src/
-│   ├── main.cpp
-│   ├── sensors.cpp
-│   ├── actuators.cpp
-│   └── app.cpp
-├── include/
-│   ├── config.h
-│   ├── sensors.h
-│   ├── actuators.h
-│   └── app.h
-└── docs/
-    └── wiring.md
-```
+Prize pool: EGP 30,000 (15,000 / 10,000 / 5,000).
 
-Keep the structure proportional to the project's complexity. Do not create unnecessary files.
+## Engineering rules
 
-## 6. Solution Design Strategy
+- Original, understandable firmware; team members implement, test and explain it.
+- Centralize board pins and thresholds; use modular C++ and clang-format (LLVM, 4 spaces, 100 columns).
+- Use millis() scheduling and bounded I/O; never let a network failure block physical security.
+- Verify 3.3 V logic, never feed 5 V into GPIO, and check SG90 supply headroom.
+- Treat real hardware tests as authoritative; label unverified assumptions.
+- Prioritize unlock, fail-secure behavior, telemetry, then polish. Do not overengineer.
 
-When the problem statement is received:
+## Required submission (max 100 MB per file)
 
-1. Understand the actual problem and target user.
-2. Identify essential functional requirements.
-3. Generate three feasible creative concepts.
-4. Compare concepts based on:
-   - Problem-solving effectiveness.
-   - Innovation.
-   - Hardware feasibility.
-   - Implementation time.
-   - Reliability.
-   - User experience.
-   - Visual appeal.
-   - Demonstration impact.
-5. Select the strongest feasible concept.
-6. Define hardware connections and software architecture.
-7. Build the minimum viable product.
-8. Test, refine, and polish.
+- [ ] Complete original firmware ZIP (Arduino sketch and source/header files or PlatformIO project)
+- [ ] MP4/MOV/WebM physical demo: authentication, servo, OLED, tamper and wire-cut
+- [ ] PNG/JPG/WebP screenshot of actual live MQTT/portal telemetry
+- [ ] Optional PDF/DOCX report with schematic, state diagram and component reasoning
+- [ ] Physical unlock, fault latency, reset lockout, offline and brownout tests passed
+- [ ] Hour 4 surprise task tested
+- [ ] All members prepared for Day 2 individual defense
 
-**Never use components simply because they are available. Every component must serve a meaningful purpose.**
-
-## 7. Product Design & User Experience
-
-The final solution should feel like a product, not just a collection of connected sensors.
-
-### Design Principles
-
-- Simplicity.
-- Minimal user interaction steps.
-- Consistent behavior.
-- Clear visual and audible feedback.
-- Organized wiring.
-- Intentional component placement.
-- Attractive presentation.
-- Accessibility where practical.
-- Graceful error handling.
-
-### Suggested Feedback System
-
-| Feedback             | Meaning                       |
-| -------------------- | ----------------------------- |
-| Green LED            | Success / Normal operation    |
-| Red LED              | Error / Critical condition    |
-| Yellow LED           | Warning / Processing          |
-| Blue LED             | Ready / Standby               |
-| Short buzzer tone    | Confirmation                  |
-| Repeated buzzer tone | Important alert               |
-| Servo movement       | Physical action or indication |
-
-Adapt these conventions to the selected problem.
-
-## 8. Competition Time Management
-
-**Total available time: 240 minutes.**
-
-| Phase                                | Duration | Elapsed Time |
-| ------------------------------------ | -------: | -----------: |
-| Problem analysis                     |   10 min |        00:10 |
-| Creative ideation and selection      |   15 min |        00:25 |
-| Architecture and wiring plan         |   15 min |        00:40 |
-| Hardware and firmware implementation |   90 min |        02:10 |
-| Integration and debugging            |   45 min |        02:55 |
-| UX and visual refinement             |   30 min |        03:25 |
-| Demo preparation                     |   20 min |        03:45 |
-| Emergency buffer                     |   15 min |        04:00 |
-
-### Priority Levels
-
-- **P0 — Mandatory:** Core functionality.
-- **P1 — Important:** Reliability and usability.
-- **P2 — Enhancement:** Creativity and visual polish.
-- **P3 — Optional:** Extra features if time permits.
-
-Never sacrifice P0 for P2 or P3.
-
-## 9. AI Communication Protocol
-
-- No lengthy introductions.
-- No repeated explanations.
-- No unnecessary theoretical discussions.
-- No unnecessary clarification questions.
-- Provide actionable decisions.
-- Use tables for wiring and pin assignments.
-- Provide complete code when requested.
-- Highlight critical warnings immediately.
-- Recommend the strongest solution instead of presenting endless alternatives.
-- Ask questions only when missing information prevents safe or correct implementation.
-
-### Required Initial Response Format
-
-Upon receiving the competition problem, respond using:
-
-1. **Problem Understanding**
-2. **Creative Concepts**
-3. **Recommended Solution**
-4. **Selected Components**
-5. **System Architecture**
-6. **Wiring & Pin Mapping**
-7. **Firmware Implementation**
-8. **User Experience & Visual Design**
-9. **Testing Checklist**
-10. **Demo Strategy**
-
-## 10. Definition of Done
-
-- [ ] Solves the actual competition problem.
-- [ ] Complies with official competition rules.
-- [ ] Uses only permitted hardware.
-- [ ] Firmware compiles successfully.
-- [ ] All firmware is formatted using `clang-format`.
-- [ ] Hardware connections are verified.
-- [ ] Core functionality is reliable.
-- [ ] User interactions are intuitive.
-- [ ] Physical presentation is organized and attractive.
-- [ ] Demonstration is clear and convincing.
-- [ ] Completed within four hours.
-
----
-
-## Core Philosophy
-
-**Think creatively. Engineer precisely. Build quickly. Design beautifully.**
-
-**Functionality first. Reliability always. Creativity with purpose.**
-
-The objective is not merely to build a working prototype, but to deliver the strongest possible product experience within the available hardware and time constraints.
+No firmware implementation is claimed yet; see the plan for execution details.
