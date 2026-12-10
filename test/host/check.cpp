@@ -46,6 +46,75 @@ void boot() {
 int main(int argc, char** argv) {
     assert(argc == 2);
     std::string test = argv[1];
+    // Separate processes model RAM loss; only the exact NVS bytes survive.
+    if (test.compare(0, 12, "final-power-") == 0) {
+        const bool restoring = test.find("restore") != std::string::npos;
+        const bool open = test.find("open") != std::string::npos;
+        const bool attemptsOnly = test.find("attempts") != std::string::npos;
+        const char* path = ".pio/host-tests/power-cycle.bin";
+        if (!restoring) {
+            boot();
+            if (open) {
+                pinEntry(cfg::pin);
+                run(200);
+                adcValue = 3228;
+                run(600);
+                assert(state == State::Unlocked && angle == 90);
+            } else {
+                for (int i = 0; i < (attemptsOnly ? 2 : 3); ++i) {
+                    pinEntry("0000");
+                    if (state == State::Denied)
+                        key('C');
+                }
+                assert(failures == (attemptsOnly ? 2 : 3));
+                assert(state == (attemptsOnly ? State::Locked : State::Alarm));
+                if (!attemptsOnly)
+                    run(7000); // Cut power mid-alarm, rather than at entry.
+            }
+            std::ofstream file(path, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(Preferences::blob.data()),
+                       Preferences::blob.size());
+            assert(file.good());
+        } else {
+            std::ifstream file(path, std::ios::binary);
+            assert(file.good());
+            Preferences::blob.assign(std::istreambuf_iterator<char>(file),
+                                     std::istreambuf_iterator<char>());
+            for (int& p : pins)
+                p = HIGH;
+            if (open)
+                adcValue = 3228; // LDR can still be covered after the power cut.
+            setup();
+            if (!open && !attemptsOnly) {
+                assert(state == State::Alarm && angle == 0 && failures == 3);
+                assert(snapshot(clockMs).seconds == 30); // Full timer restarts.
+                assert(pwmDuty[cfg::servoChannel] == cfg::lockUs * 65535UL / 20000UL);
+                for (char c : {'A', 'B', 'C'})
+                    key(c);
+                run(29999);
+                assert(state == State::Alarm && angle == 0 && entered == 0);
+                assert(lastRecovery.state == State::Alarm && lastRecovery.recoveryId);
+                run(5);
+                assert(state == State::Locked && failures == 0);
+            } else {
+                run(1800);
+                if (open) {
+                    assert(state == State::Unlocked && angle == 90 && recoveredOpen);
+                    assert(snapshot(clockMs).recovered);
+                    assert(pwmDuty[cfg::servoChannel] == cfg::unlockUs * 65535UL / 20000UL);
+                    assert(lastRecovery.state == State::Unlocked && lastRecovery.recoveryId);
+                    run(5100);
+                    assert(state == State::Locked && angle == 0);
+                } else {
+                    assert(state == State::Locked && failures == 2);
+                    pinEntry("0000");
+                    assert(state == State::Alarm && failures == 3 && alarmDuration == 30000);
+                }
+            }
+        }
+        printf("PASS %s\n", argv[1]);
+        return 0;
+    }
     if (test.compare(0, 6, "final-") == 0) {
         if (test == "final-startup-retry") {
             Preferences::saved = 0x100;
@@ -139,23 +208,24 @@ int main(int argc, char** argv) {
             return 0;
         }
         boot();
-        if (test == "final-escalation") {
-            for (int batch = 0; batch < 2; ++batch) {
+        if (test == "final-pin-lockout") {
+            for (int batch = 0; batch < 3; ++batch) {
                 for (int attempt = 0; attempt < 3; ++attempt) {
                     pinEntry("0000");
                     if (attempt < 2)
                         key('C');
                 }
-                uint32_t duration = batch ? 600000 : 60000;
-                assert(state == State::Alarm && alarmDuration == duration &&
-                       escalation == batch + 1);
+                uint32_t duration = 30000;
+                assert(state == State::Alarm && alarmDuration == duration && escalation == 0);
                 assert(snapshot(clockMs).seconds == duration / 1000);
-                key('B');
-                assert(state == State::Alarm && failures == 3);
+                for (char c : {'A', 'B', 'C'})
+                    key(c);
+                assert(state == State::Alarm && failures == 3 && entered == 0);
+                assert(securityStore.snapshot().duration == 30000);
                 run(duration - 1);
                 assert(state == State::Alarm);
                 run(5);
-                assert(state == State::Locked && failures == 0 && escalation == batch + 1);
+                assert(state == State::Locked && failures == 0 && escalation == 0);
                 run(30); // Keypad release gate.
             }
         } else if (test == "final-shock") {

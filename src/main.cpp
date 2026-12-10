@@ -195,9 +195,10 @@ void fail(uint32_t now, bool wrongPin = true) {
     if (wrongPin && failures < cfg::maxAttempts)
         ++failures;
     if (failures >= cfg::maxAttempts) {
-        escalation = min(uint8_t(2), uint8_t(escalation + 1));
-        alarm("PIN LOCKOUT", now, AlarmCause::Pin,
-              escalation == 1 ? cfg::firstLockoutMs : cfg::laterLockoutMs);
+        // Keep the stored tier field for compatibility with previous firmware,
+        // but every new challenge alarm uses the same mandatory 30-second timer.
+        escalation = 0;
+        alarm("PIN LOCKOUT", now, AlarmCause::Pin);
         return;
     }
     if (!saveState(SavedState::Locked)) {
@@ -728,7 +729,7 @@ void setup() {
     telemetryBegin();
     Serial.println("Sentinel Vault: keep still and LDR uncovered on boot.");
 }
-// Runs repeatedly: check faults first, then handle access, buttons, sound, and the screen.
+// Runs repeatedly: check faults first, then handle access, buttons, and the screen.
 void loop() {
     uint32_t now = millis();
     controlHeartbeat = now;

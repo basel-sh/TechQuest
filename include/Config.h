@@ -21,7 +21,8 @@ constexpr uint8_t mpu = 0x68, oled = 0x3C;
 constexpr uint8_t servoChannel = 0;
 // Servo signal lengths in microseconds for locked and open positions.
 constexpr uint16_t lockUs = 2000, unlockUs = 1000;
-constexpr uint32_t tamperMs = 30000, firstLockoutMs = 60000, laterLockoutMs = 600000;
+// Surprise challenge: every new three-failure batch has a 30-second lockout.
+constexpr uint32_t tamperMs = 30000;
 constexpr float shockG = 1.85f, tiltDegrees = 15.0f;
 constexpr uint32_t controlDeadlineMs = 150, sensorHealthyMs = 500;
 // Servo pulse values are commands only: this hardware has no position feedback.

@@ -1,5 +1,30 @@
 # Sentinel Vault — Competition execution plan
 
+## Surprise challenge update — 10 December 2026
+
+This update supersedes the earlier 60/600-second wrong-PIN policy: every new batch
+of three wrong committed PINs triggers a 30-second TAMPER_ALARM, like shock and
+sensor faults. Buttons are ignored and LOCK is commanded before display/network work.
+An active fault keeps the alarm locked beyond the minimum timer. Existing NVS alarms
+from older firmware retain their stored full duration; they are never erased or shortened.
+
+Challenge A restores saved UNLOCKED after bounded sensor startup validation, shows
+UNLOCKED! / POWER RECOVERY, restarts the five-second opening window, and queues a
+persistent QoS1 recovery event on team-16/recovery until broker PUBACK. Challenge B
+restores saved alarm immediately on reboot and restarts its full timer. Failed attempts
+survive reboot, including two failures followed by a third failure after restart.
+
+Host tests exercise real authentication/alarm writes, restart in a separate process
+with only NVS bytes preserved, restoration with the LDR still covered, keypad rejection,
+and full alarm duration after reboot. These checks do not establish physical latency,
+servo travel, or portal receipt. The observed hardware already restored an alarm and
+returned to LOCKED, and the portal screenshot confirmed team-16 live telemetry.
+
+The buzzer remains removed at the user's request: the alternating-siren requirement
+is NOT fulfilled. ADC open-wire discrimination without an external bias resistor and
+physical fault-to-lock latency below 500 ms still need hardware validation. Use the
+production esp32dev environment for the jury test; do not erase NVS. No upload performed.
+
 ## Current silent build — 10 December 2026
 
 The buzzer is removed from all firmware environments, including bench tests. GPIO19
