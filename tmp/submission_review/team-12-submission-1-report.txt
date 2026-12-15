@@ -1,0 +1,41 @@
+PAGE 1
+Smart Safe - ESP32 Wiring
+ESP32
+DevKit
+Button 1
+other leg to GND
+GPIO 25
+Button 2
+other leg to GND
+GPIO 26
+Button 3
+other leg to GND
+GPIO 27
+Light sensor
+(+) 3.3V   (-) GND
+S: GPIO 34
+OLED 0.96 (0x3C)
+VCC 3.3V   GND
+MPU6050 (0x68)
+3.3V   GND   AD0: GND
+SDA 21
+SCL 22
+Servo SG90
+Red 5V   Brown GND
+GPIO 18
+ Active buzzer
+(-) GND   VCC 3.3V*
+GPIO 19
+All GNDs are common. 470uF capacitor across servo red (+) and brown (-).
+* VCC applies to 3-pin buzzer modules only.
+
+PAGE 2
+Smart Safe - Operating Logic
+Locked
+Waiting for PIN
+PIN ok + light ok
+Wrong PIN / shake
+Open
+Servo unlocks
+Alarm
+Buzzer + OLED message

@@ -1,0 +1,1353 @@
+
+FILE: Frankenstein_SmartSafe_Team02/SmartSafe.ino
+// =====================================================================
+//   >>>>>>>>>>  CHANGE THESE 3 LINES ONLY  <<<<<<<<<<
+// =====================================================================
+const char* WIFI_SSID   = "DK_LABS";
+const char* WIFI_PASS   = "123456789";
+const int   TEAM_NUMBER = 2;              // 1..20, must match the portal form
+// =====================================================================
+
+// Smart IoT Multi-Factor Safe Lock — ESP32
+// Pins, PIN code, thresholds and timings are in src/config/Config.h
+
+#include "src/config/Config.h"
+
+#include "src/hal/Buttons/Buttons.h"
+#include "src/hal/LightSensor/LightSensor.h"
+#include "src/hal/ShockSensor/ShockSensor.h"
+#include "src/hal/Display/Display.h"
+#include "src/hal/Lock/Lock.h"
+#include "src/hal/Buzzer/Buzzer.h"
+#include "src/hal/StatusLed/StatusLed.h"
+#include "src/hal/RgbLed/RgbLed.h"
+
+#include "src/logic/Storage/Storage.h"
+#include "src/logic/Watchdog/Watchdog.h"
+#include "src/logic/SafeFSM/SafeFSM.h"
+
+#include "src/net/Telemetry/Telemetry.h"
+
+// Prints: state, LDR value, tilt level, OLED, Wi-Fi, MQTT — once per second.
+void print_status(unsigned long now) {
+  if (!DEBUG_STATUS) return;
+  static unsigned long last = 0;
+  if (now - last < 1000) return;
+  last = now;
+
+  Serial.printf("[TEST] state=%s  LDR=%d bright=%s  tilt=%s  OLED=%s  WiFi=%s  MQTT=%s\n",
+                fsm_state_name(),
+                light_get_value(), light_is_bright() ? "yes" : "no",
+                digitalRead(PIN_SHOCK) == HIGH ? "HIGH" : "LOW",
+                display_is_connected() ? "ok" : "MISSING",
+                telemetry_wifi_ok() ? "ok" : "no",
+                telemetry_mqtt_ok() ? "ok" : "no");
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n[BOOT] Smart Safe");
+
+  // hardware
+  rgb_init();                              // white while booting
+  buttons_init();
+  light_init();
+  shock_init();
+  if (!display_init()) Serial.println("[BOOT] OLED not found");
+  lock_init();
+  buzzer_init();
+  led_init();
+
+  // logic
+  storage_init();
+  fsm_init();
+
+  // network
+  telemetry_init(WIFI_SSID, WIFI_PASS, TEAM_NUMBER);
+
+  // Surprise task A: tell the portal we came back after a power cut
+  if (fsm_was_restored()) telemetry_report_event("STATE_RESTORED");
+
+  // Boot animation with the team name (~4 s, Wi-Fi connects meanwhile).
+  // Skipped after a power cut, so the restored state shows at once.
+  if (!fsm_was_restored()) display_splash(TEAM_NUMBER);
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // 1) read sensors
+  light_update();
+  shock_update(now);
+
+  // 2) check wires
+  watchdog_update(now);
+
+  // 3) decide (also reads the buttons, moves the servo and draws the screen)
+  display_set_net(telemetry_wifi_ok(), telemetry_mqtt_ok());   // icons on the OLED
+  fsm_update(now);
+
+  // 4) outputs that need time
+  buzzer_update(now);
+  led_update(now, telemetry_wifi_ok(), telemetry_mqtt_ok());
+  rgb_update(now);                         // flashing colors in the alarm
+
+  // test helper: one line per second with every sensor
+  print_status(now);
+
+  // 5) send to the portal
+  telemetry_update(now, fsm_state_name(), fsm_is_tamper(), fsm_fails(),light_get_value(), lock_get_angle());
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/config/Config.h
+#pragma once
+#include <Arduino.h>
+
+// =====================================================================
+//  Config.h — every pin, number and timing in ONE place.
+// =====================================================================
+
+// ---------- Pins ----------
+#define PIN_SDA      21    // OLED
+#define PIN_SCL      22    // OLED
+#define PIN_LDR      34    // light sensor (ADC1)
+#define PIN_RGB_R    32    // RGB status LED, red leg   (through 220 ohm)
+#define PIN_RGB_G    33    // RGB status LED, green leg (through 220 ohm)
+#define PIN_RGB_B    4     // RGB status LED, blue leg  (through 220 ohm)
+#define RGB_COMMON_ANODE  0   // 0 = long leg to GND (common cathode), 1 = long leg to 3V3
+#define PIN_SHOCK    23    // tilt / shock sensor DO (power it from 3.3 V)
+#define PIN_SERVO    18
+#define PIN_BUZZER   19    // passive buzzer
+#define PIN_LED      2     // on-board LED
+
+#define PIN_KEY_1    25
+#define PIN_KEY_2    26
+#define PIN_KEY_3    27
+#define PIN_KEY_OK   13
+
+// Key codes returned by buttons_get_key()
+#define KEY_NONE  0
+#define KEY_1     1
+#define KEY_2     2
+#define KEY_3     3
+#define KEY_OK    4
+
+// ---------- OLED ----------
+#define OLED_ADDR    0x3C
+
+// ---------- Boot screen ----------
+#define TEAM_LINE_1    "FRANKEN"      // team name, big letters (max 10 per line)
+#define TEAM_LINE_2    "STEIN"
+#define TEAM_MEMBERS   "Adel & Dina"  // small line (max 21 letters)
+
+// ---------- Factor 1: PIN ----------
+#define SAFE_PIN     "2131"   // 4 digits, each 1, 2 or 3
+#define PIN_LENGTH   4
+#define MAX_FAILS    3
+
+// ---------- Factor 2: light ----------
+#define LIGHT_ON        2200   // above = bright      (measure in the lab!)
+#define LIGHT_OFF       1800   // below = not bright  (hysteresis)
+#define LIGHT_HOLD_MS   2000   // must stay bright this long (2 s)
+#define ADC_FAULT_LOW   10     // LDR wire pulled
+#define ADC_FAULT_HIGH  4085   // LDR shorted to 3.3 V
+
+// ---------- Tilt / shock sensor ----------
+// Level of DO while tilted/shaken. At boot the Serial prints "[SHK] idle level = ...":
+// it must be the OPPOSITE of this. If not, flip HIGH <-> LOW.
+#define SHOCK_ACTIVE_LEVEL  LOW    // our tilt sensor: HIGH = normal, LOW = tampering
+#define SHOCK_STUCK_MS      1500   // active this long = wire cut
+
+// ---------- Timings ----------
+#define DEBOUNCE_MS           30
+#define KEY_TIMEOUT_MS        15000
+#define PIN_OK_SHOW_MS        1500   // "PIN OK" screen before the light step
+#define LIGHT_TIMEOUT_MS      20000  // time to bring the light (after "PIN OK")
+#define AUTO_RELOCK_MS        10000
+#define DENIED_SHOW_MS        2000
+#define TAMPER_ALARM_MS       30000  // surprise task B: alarm lasts 30 s
+#define WATCHDOG_PERIOD_MS    100    // check wires every 100 ms
+#define DISPLAY_FRAME_MS      100    // redraw the OLED 10 times per second (animations)
+#define FAULT_CONFIRM         2      // 2 bad checks in a row = fault (~200 ms)
+#define FAULT_CLEAR           10     // 10 good checks (1 s) = fault cleared
+
+// ---------- Servo ----------
+#define SERVO_LOCKED   0
+#define SERVO_OPEN     90
+
+// ---------- Testing ----------
+#define DEBUG_STATUS  1    // 1 = print one status line per second on Serial, 0 = off
+
+// ---------- Network ----------
+#define MQTT_HOST            "broker.hivemq.com"
+#define MQTT_PORT            1883
+#define TELEMETRY_PERIOD_MS  3000
+#define MQTT_RETRY_MS        5000
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/Buttons/Buttons.cpp
+#include "Buttons.h"
+#include <Bounce2.h>     // library: debounce is done for us
+
+static Bounce key1, key2, key3, keyOk;
+
+void buttons_init(void) {
+  key1.attach(PIN_KEY_1, INPUT_PULLUP);   key1.interval(DEBOUNCE_MS);
+  key2.attach(PIN_KEY_2, INPUT_PULLUP);   key2.interval(DEBOUNCE_MS);
+  key3.attach(PIN_KEY_3, INPUT_PULLUP);   key3.interval(DEBOUNCE_MS);
+  keyOk.attach(PIN_KEY_OK, INPUT_PULLUP); keyOk.interval(DEBOUNCE_MS);
+}
+
+// Returns the key that was just pressed (once per press).
+int buttons_get_key(void) {
+  key1.update();
+  key2.update();
+  key3.update();
+  keyOk.update();
+
+  // fell() = the pin went from HIGH to LOW = the button was pressed
+  if (key1.fell())  return KEY_1;
+  if (key2.fell())  return KEY_2;
+  if (key3.fell())  return KEY_3;
+  if (keyOk.fell()) return KEY_OK;
+  return KEY_NONE;
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/Buttons/Buttons.h
+#pragma once
+#include "../../config/Config.h"
+
+void buttons_init(void);
+int  buttons_get_key(void);   // KEY_1, KEY_2, KEY_3, KEY_OK or KEY_NONE
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/Buzzer/Buzzer.cpp
+#include "Buzzer.h"
+
+static unsigned long stop_at     = 0;
+static bool          alarm_on    = false;
+static bool          alarm_high  = false;
+static unsigned long last_toggle = 0;
+
+void buzzer_init(void) {
+  // Built-in ESP32 PWM. Channel 6 so it never shares a timer with the servo.
+  ledcAttachChannel(PIN_BUZZER, 2000, 10, 6);
+  ledcWriteTone(PIN_BUZZER, 0);
+}
+
+void buzzer_beep(int freq, int ms) {
+  if (alarm_on) return;               // the siren has priority
+  ledcWriteTone(PIN_BUZZER, freq);
+  stop_at = millis() + ms;
+}
+
+void buzzer_alarm(bool on) {
+  alarm_on = on;
+  if (!on) ledcWriteTone(PIN_BUZZER, 0);
+}
+
+void buzzer_update(unsigned long now) {
+  if (alarm_on) {
+    if (now - last_toggle >= 150) {     // switch tone every 150 ms
+      last_toggle = now;
+      alarm_high  = !alarm_high;
+      ledcWriteTone(PIN_BUZZER, alarm_high ? 2500 : 1200);
+    }
+    return;
+  }
+  if (stop_at != 0 && (long)(now - stop_at) >= 0) {   // beep finished
+    ledcWriteTone(PIN_BUZZER, 0);
+    stop_at = 0;
+  }
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/Buzzer/Buzzer.h
+#pragma once
+#include "../../config/Config.h"
+
+void buzzer_init(void);
+void buzzer_beep(int freq, int ms);    // one beep, does not wait
+void buzzer_alarm(bool on);            // two-tone siren on / off
+void buzzer_update(unsigned long now);
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/Display/Display.cpp
+#include "Display.h"
+#include <Wire.h>
+#include <Adafruit_SSD1306.h>   // library: OLED driver + Adafruit_GFX shapes (circles, lines, ...)
+
+static Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+
+static const uint16_t C_ON  = SSD1306_WHITE;
+static const uint16_t C_OFF = SSD1306_BLACK;
+
+static bool          ready     = false;
+static bool          inverted  = false;
+static bool          net_wifi  = false;
+static bool          net_mqtt  = false;
+static unsigned long last_draw = 0;
+
+// =================================================================
+//  Small drawing helpers
+// =================================================================
+static bool blink(int period_ms) {
+  return (millis() / period_ms) % 2 == 0;
+}
+
+static void text(int x, int y, int size, const char* s) {
+  oled.setTextSize(size);
+  oled.setTextColor(C_ON);
+  oled.setCursor(x, y);
+  oled.print(s);
+}
+
+static void text_center(int y, int size, const char* s) {
+  int w = strlen(s) * 6 * size;
+  text((128 - w) / 2, y, size, s);
+}
+
+static void text_right(int y, int size, const char* s) {
+  text(128 - strlen(s) * 6 * size, y, size, s);
+}
+
+// progress bar with a rounded frame
+static void draw_bar(int x, int y, int w, int h, int pct) {
+  if (pct < 0)   pct = 0;
+  if (pct > 100) pct = 100;
+  oled.drawRoundRect(x, y, w, h, 2, C_ON);
+  int fill = (w - 4) * pct / 100;
+  if (fill > 0) oled.fillRect(x + 2, y + 2, fill, h - 4, C_ON);
+}
+
+// filled dot = one failed try
+static void draw_dots(int x, int y, int filled, int total) {
+  for (int i = 0; i < total; i++) {
+    int cx = x + 3 + i * 9;
+    if (i < filled) oled.fillCircle(cx, y + 3, 3, C_ON);
+    else            oled.drawCircle(cx, y + 3, 3, C_ON);
+  }
+}
+
+static void draw_fails(int x, int y, int fails, int max_fails) {
+  draw_dots(x, y, fails, max_fails);
+  char s[16];
+  snprintf(s, sizeof(s), "%d/%d fails", fails, max_fails);
+  text(x + max_fails * 9 + 4, y, 1, s);
+}
+
+// Wi-Fi bars (8x8)
+static void draw_wifi(int x, int y, bool on) {
+  if (on) {
+    for (int i = 0; i < 3; i++) {
+      int h = 2 + i * 2;
+      oled.fillRect(x + i * 3, y + 8 - h, 2, h, C_ON);
+    }
+  } else {
+    oled.drawLine(x + 1, y + 1, x + 6, y + 6, C_ON);
+    oled.drawLine(x + 6, y + 1, x + 1, y + 6, C_ON);
+  }
+}
+
+// cloud = MQTT (10x8): filled when connected, outline when not
+static void draw_cloud(int x, int y, bool on) {
+  if (on) {
+    oled.fillCircle(x + 3, y + 5, 2, C_ON);
+    oled.fillCircle(x + 6, y + 4, 3, C_ON);
+    oled.fillRect(x + 3, y + 5, 5, 3, C_ON);
+  } else {
+    oled.drawCircle(x + 3, y + 5, 2, C_ON);
+    oled.drawCircle(x + 6, y + 4, 3, C_ON);
+  }
+}
+
+// top bar: title on the left, Wi-Fi + MQTT icons on the right, then a line
+static void draw_header(const char* title) {
+  text(0, 0, 1, title);
+  draw_wifi(104, 0, net_wifi);
+  draw_cloud(116, 0, net_mqtt);
+  oled.drawFastHLine(0, 10, 128, C_ON);
+}
+
+// padlock (24x30). Open = the shackle goes up and the right leg comes out.
+static void draw_lock(int x, int y, bool open) {
+  int sy = open ? y - 5 : y;
+  oled.fillRoundRect(x + 4, sy, 16, 18, 8, C_ON);        // shackle
+  oled.fillRoundRect(x + 8, sy + 4, 8, 16, 4, C_OFF);    // hole inside it
+  if (open) oled.fillRect(x + 16, sy + 10, 4, 8, C_OFF); // free right leg
+  oled.fillRoundRect(x, y + 12, 24, 18, 3, C_ON);        // body
+  oled.fillCircle(x + 12, y + 19, 2, C_OFF);             // keyhole
+  oled.fillRect(x + 11, y + 20, 3, 5, C_OFF);
+}
+
+// sun with turning rays; bigger rays when the light is strong
+static void draw_sun(int cx, int cy, bool bright) {
+  if (bright) oled.fillCircle(cx, cy, 7, C_ON);
+  else        oled.drawCircle(cx, cy, 7, C_ON);
+
+  int turn = (millis() / 80) % 15 * 3;           // 0..42 degrees, loops smoothly
+  int r2   = bright ? 15 : 12;
+  for (int i = 0; i < 8; i++) {
+    float a = (i * 45 + turn) * DEG_TO_RAD;
+    oled.drawLine(cx + 10 * cos(a), cy + 10 * sin(a),
+                  cx + r2 * cos(a), cy + r2 * sin(a), C_ON);
+  }
+}
+
+// X inside a circle
+static void draw_cross(int cx, int cy) {
+  oled.drawCircle(cx, cy, 13, C_ON);
+  oled.drawCircle(cx, cy, 12, C_ON);
+  for (int d = -1; d <= 1; d++) {
+    oled.drawLine(cx - 6 + d, cy - 6, cx + 6 + d, cy + 6, C_ON);
+    oled.drawLine(cx + 6 + d, cy - 6, cx - 6 + d, cy + 6, C_ON);
+  }
+}
+
+// warning triangle with "!" (29x28)
+static void draw_warning(int x, int y) {
+  oled.fillTriangle(x + 14, y, x, y + 27, x + 28, y + 27, C_ON);
+  oled.fillRect(x + 13, y + 9, 3, 10, C_OFF);
+  oled.fillRect(x + 13, y + 22, 3, 3, C_OFF);
+}
+
+// start a new frame (returns false if the screen is off)
+static bool frame_start(bool invert) {
+  if (!ready) return false;
+  if (invert != inverted) {          // only send the command when it changes
+    oled.invertDisplay(invert);
+    inverted = invert;
+  }
+  oled.clearDisplay();
+  return true;
+}
+
+// =================================================================
+//  Basic
+// =================================================================
+bool display_init(void) {
+  ready = oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);   // also starts Wire on 21/22
+  Wire.setTimeOut(50);           // a pulled wire must not freeze the program
+  inverted  = false;             // begin() resets the screen colors
+  last_draw = 0;
+  return ready;
+}
+
+void display_disable(void) {
+  ready = false;
+}
+
+bool display_is_connected(void) {
+  Wire.beginTransmission(OLED_ADDR);
+  return Wire.endTransmission() == 0;   // 0 = the OLED answered
+}
+
+void display_set_net(bool wifi, bool mqtt) {
+  net_wifi = wifi;
+  net_mqtt = mqtt;
+}
+
+bool display_frame_due(unsigned long now) {
+  if (!ready || now - last_draw < DISPLAY_FRAME_MS) return false;
+  last_draw = now;
+  return true;
+}
+
+// =================================================================
+//  Boot animation: loading bar, then the team name typed letter by letter
+// =================================================================
+// prints the first `count` letters of `line`, centred as if the whole line was there
+static void type_line(int y, const char* line, int count) {
+  char part[16];
+  int len = strlen(line);
+  if (count > len) count = len;
+  if (count > 15)  count = 15;
+  strncpy(part, line, count);
+  part[count] = '\0';
+  text((128 - len * 12) / 2, y, 2, part);
+}
+
+void display_splash(int team) {
+  if (!ready) return;
+  char line[16];
+  snprintf(line, sizeof(line), "TEAM %02d", team);
+
+  // 1) loading bar, the lock snaps shut at the end (~1.8 s)
+  for (int pct = 0; pct <= 100; pct += 7) {
+    oled.clearDisplay();
+    draw_lock(8, 12, pct < 98);
+    text(42, 6, 2, "SMART");
+    text(42, 24, 2, "SAFE");
+    text(42, 44, 1, line);
+    draw_bar(0, 56, 128, 7, pct);
+    oled.display();
+    delay(120);
+  }
+  delay(400);
+
+  // 2) team name typed letter by letter (~1.1 s), then held (~1.8 s)
+  int len1 = strlen(TEAM_LINE_1), len2 = strlen(TEAM_LINE_2);
+  for (int k = 0; k <= len1 + len2; k++) {
+    oled.clearDisplay();
+    oled.drawRoundRect(0, 0, 128, 64, 6, C_ON);
+    text_center(5, 1, line);
+    type_line(17, TEAM_LINE_1, k);
+    if (k > len1) type_line(34, TEAM_LINE_2, k - len1);
+    if (k == len1 + len2) text_center(53, 1, TEAM_MEMBERS);
+    oled.display();
+    delay(90);
+  }
+  delay(1800);
+}
+
+// =================================================================
+//  Screens
+// =================================================================
+void display_locked(int fails, int max_fails) {
+  if (!frame_start(false)) return;
+  draw_header("SMART SAFE");
+  draw_lock(6, 20, false);
+  text(40, 16, 2, "LOCKED");
+  if (blink(500)) text(40, 36, 1, "Press a key");
+  draw_fails(40, 50, fails, max_fails);
+  oled.display();
+}
+
+void display_pin(int entered, int length, int pct_left) {
+  if (!frame_start(false)) return;
+  draw_header("ENTER PIN");
+
+  int box_w = 20, gap = 8;
+  int x0 = (128 - (length * box_w + (length - 1) * gap)) / 2;
+  for (int i = 0; i < length; i++) {
+    int x = x0 + i * (box_w + gap);
+    oled.drawRoundRect(x, 15, box_w, 22, 3, C_ON);
+    if (i < entered)                       oled.fillCircle(x + box_w / 2, 26, 4, C_ON);
+    else if (i == entered && blink(400))   oled.fillRect(x + 5, 31, box_w - 10, 2, C_ON);  // cursor
+  }
+  text_center(42, 1, entered >= length ? "Press OK" : "Keys 1 2 3, then OK");
+  draw_bar(0, 55, 128, 7, pct_left);       // time left before it gives up
+  oled.display();
+}
+
+void display_pin_ok(void) {
+  if (!frame_start(false)) return;
+  draw_header("ACCESS");
+  oled.drawCircle(18, 37, 13, C_ON);
+  oled.drawCircle(18, 37, 12, C_ON);
+  for (int d = -1; d <= 1; d++) {                     // thick check mark
+    oled.drawLine(10, 37 + d, 15, 42 + d, C_ON);
+    oled.drawLine(15, 42 + d, 26, 31 + d, C_ON);
+  }
+  text(42, 16, 2, "PIN OK");
+  text(42, 36, 1, "Now the light key");
+  if (blink(250)) text(42, 50, 1, "Get ready...");
+  oled.display();
+}
+
+void display_light(int value, int threshold, bool bright, int hold_pct, int secs_left) {
+  if (!frame_start(false)) return;
+  draw_header("LIGHT KEY");
+  draw_sun(18, 37, bright);
+
+  text(40, 13, 1, "Shine a torch");
+
+  // light meter with a mark at the threshold
+  oled.drawRect(40, 24, 86, 10, C_ON);
+  int fill = 82L * value / 4095;
+  if (fill > 0) oled.fillRect(42, 26, fill, 6, C_ON);
+  int tx = 42 + 82L * threshold / 4095;
+  oled.drawFastVLine(tx, 21, 3, C_ON);
+  oled.drawFastVLine(tx, 34, 3, C_ON);
+
+  char s[12];
+  snprintf(s, sizeof(s), "%d", value);
+  text(40, 40, 1, s);
+  snprintf(s, sizeof(s), "%ds", secs_left);
+  text_right(40, 1, s);
+
+  if (bright) {
+    text(40, 52, 1, "HOLD");
+    draw_bar(66, 51, 60, 9, hold_pct);
+  } else if (blink(400)) {
+    text(40, 52, 1, "More light!");
+  }
+  oled.display();
+}
+
+void display_open(int secs_left, int pct_left) {
+  if (!frame_start(false)) return;
+  draw_header("UNLOCKED");
+  draw_lock(6, 24, true);
+  text(40, 16, 2, "OPEN");
+  text(40, 36, 1, "OK = lock now");
+  draw_bar(40, 50, 64, 7, pct_left);       // time left before auto relock
+  char s[8];
+  snprintf(s, sizeof(s), "%ds", secs_left);
+  text_right(50, 1, s);
+  oled.display();
+}
+
+void display_denied(int fails, int max_fails) {
+  if (!frame_start(false)) return;
+  draw_header("ACCESS");
+  draw_cross(18, 37);
+  text(42, 16, 2, "DENIED");
+  text(42, 36, 1, "Try again");
+  draw_fails(42, 50, fails, max_fails);
+  oled.display();
+}
+
+void display_tamper(const char* reason, int secs_left, int pct_left) {
+  if (!frame_start(blink(300))) return;    // whole screen flashes (under 2 per second)
+  draw_header("!! ALARM !!");
+  draw_warning(2, 14);
+  text(38, 16, 2, "TAMPER");
+  char s[16];
+  snprintf(s, sizeof(s), "Locked %ds", secs_left);
+  text(38, 36, 1, s);
+  text_center(46, 1, reason);
+  draw_bar(0, 56, 128, 7, pct_left);
+  oled.display();
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/Display/Display.h
+#pragma once
+#include "../../config/Config.h"
+
+// ---- basic ----
+bool display_init(void);                 // also used to restart the screen after a wire cut
+void display_disable(void);              // stop drawing (wire is cut)
+bool display_is_connected(void);         // does the OLED answer on I2C?
+
+// ---- boot animation: loading bar, then the team name (blocks ~4 s, once in setup) ----
+void display_splash(int team);
+
+// ---- status bar icons (top right) ----
+void display_set_net(bool wifi, bool mqtt);
+
+// ---- one full screen per safe state ----
+bool display_frame_due(unsigned long now);   // true once every DISPLAY_FRAME_MS
+void display_locked(int fails, int max_fails);
+void display_pin(int entered, int length, int pct_left);
+void display_pin_ok(void);                   // check mark after a correct PIN
+void display_light(int value, int threshold, bool bright, int hold_pct, int secs_left);
+void display_open(int secs_left, int pct_left);
+void display_denied(int fails, int max_fails);
+void display_tamper(const char* reason, int secs_left, int pct_left);
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/LightSensor/LightSensor.cpp
+#include "LightSensor.h"
+
+static int  value  = 0;
+static bool bright = false;
+
+void light_init(void) {
+  analogReadResolution(12);   // 0..4095
+}
+
+void light_update(void) {
+  value = analogRead(PIN_LDR);
+
+  // Hysteresis: turn ON above LIGHT_ON, turn OFF only below LIGHT_OFF.
+  if (value >= LIGHT_ON)  bright = true;
+  if (value <= LIGHT_OFF) bright = false;
+}
+
+int light_get_value(void) {
+  return value;
+}
+
+bool light_is_bright(void) {
+  return bright;
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/LightSensor/LightSensor.h
+#pragma once
+#include "../../config/Config.h"
+
+void light_init(void);
+void light_update(void);
+int  light_get_value(void);   // 0..4095  (this is ambient_sensor_value)
+bool light_is_bright(void);   // true after the value passes LIGHT_ON
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/Lock/Lock.cpp
+#include "Lock.h"
+#include <ESP32Servo.h>     // library: servo control
+
+static Servo servo;
+static int   angle = SERVO_LOCKED;
+
+void lock_init(void) {
+  ESP32PWM::allocateTimer(0);           // servo uses PWM timer 0
+  servo.setPeriodHertz(50);             // standard servo signal
+  servo.attach(PIN_SERVO, 500, 2400);   // SG90 pulse range in microseconds
+  lock_close();
+}
+
+void lock_open(void) {
+  angle = SERVO_OPEN;
+  servo.write(angle);
+}
+
+void lock_close(void) {
+  angle = SERVO_LOCKED;
+  servo.write(angle);
+}
+
+int lock_get_angle(void) {
+  return angle;
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/Lock/Lock.h
+#pragma once
+#include "../../config/Config.h"
+
+void lock_init(void);
+void lock_open(void);        // servo -> 90
+void lock_close(void);       // servo -> 0
+int  lock_get_angle(void);
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/RgbLed/RgbLed.cpp
+#include "RgbLed.h"
+
+static RgbColor color_a   = RGB_OFF;
+static RgbColor color_b   = RGB_OFF;
+static int      flash_ms  = 0;          // 0 = steady color
+static int      shown     = -1;         // color now on the LED
+
+// turn one leg on or off (common anode LEDs work the other way round)
+static void write_pin(int pin, bool on) {
+  digitalWrite(pin, (on != RGB_COMMON_ANODE) ? HIGH : LOW);
+}
+
+static void write_color(RgbColor c) {
+  if ((int)c == shown) return;          // nothing changed
+  shown = c;
+  bool r = (c == RGB_RED   || c == RGB_YELLOW || c == RGB_MAGENTA || c == RGB_WHITE);
+  bool g = (c == RGB_GREEN || c == RGB_YELLOW || c == RGB_CYAN    || c == RGB_WHITE);
+  bool b = (c == RGB_BLUE  || c == RGB_CYAN   || c == RGB_MAGENTA || c == RGB_WHITE);
+  write_pin(PIN_RGB_R, r);
+  write_pin(PIN_RGB_G, g);
+  write_pin(PIN_RGB_B, b);
+}
+
+void rgb_init(void) {
+  pinMode(PIN_RGB_R, OUTPUT);
+  pinMode(PIN_RGB_G, OUTPUT);
+  pinMode(PIN_RGB_B, OUTPUT);
+  rgb_set(RGB_WHITE);                   // white while booting
+}
+
+void rgb_set(RgbColor color) {
+  color_a  = color;
+  flash_ms = 0;
+  write_color(color);
+}
+
+void rgb_flash(RgbColor a, RgbColor b, int period_ms) {
+  color_a  = a;
+  color_b  = b;
+  flash_ms = period_ms;
+}
+
+void rgb_update(unsigned long now) {
+  if (flash_ms == 0) return;
+  bool first = (now / flash_ms) % 2 == 0;
+  write_color(first ? color_a : color_b);
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/RgbLed/RgbLed.h
+#pragma once
+#include "../../config/Config.h"
+
+// RGB LED that shows the safe state with a color.
+typedef enum {
+  RGB_OFF, RGB_RED, RGB_GREEN, RGB_BLUE,
+  RGB_YELLOW, RGB_CYAN, RGB_MAGENTA, RGB_WHITE
+} RgbColor;
+
+void rgb_init(void);                                  // starts WHITE (booting)
+void rgb_set(RgbColor color);                         // one steady color
+void rgb_flash(RgbColor a, RgbColor b, int period_ms); // swap between two colors
+void rgb_update(unsigned long now);                   // call every loop (for flashing)
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/ShockSensor/ShockSensor.cpp
+#include "ShockSensor.h"
+
+static bool          was_active   = false;
+static unsigned long active_since = 0;
+static bool          shaken       = false;
+static bool          stuck        = false;
+
+void shock_init(void) {
+  // Our tilt module only pulls DO LOW when moved; at rest it does not drive
+  // a clean HIGH (its LED was glowing dim). The internal pull-up gives a solid HIGH.
+  pinMode(PIN_SHOCK, INPUT_PULLUP);
+
+  // At rest this must be the OPPOSITE of SHOCK_ACTIVE_LEVEL.
+  Serial.printf("[SHK] idle level = %s\n", digitalRead(PIN_SHOCK) == HIGH ? "HIGH" : "LOW");
+}
+
+void shock_update(unsigned long now) {
+  bool active = (digitalRead(PIN_SHOCK) == SHOCK_ACTIVE_LEVEL);
+
+  if (active && !was_active) {   // it just started: a shake
+    shaken       = true;
+    active_since = now;
+  }
+  was_active = active;
+
+  stuck = active && (now - active_since >= SHOCK_STUCK_MS);
+}
+
+bool shock_was_shaken(void) {
+  bool result = shaken;
+  shaken = false;
+  return result;
+}
+
+bool shock_wire_cut(void) {
+  return stuck;
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/ShockSensor/ShockSensor.h
+#pragma once
+#include "../../config/Config.h"
+
+void shock_init(void);
+void shock_update(unsigned long now);
+bool shock_was_shaken(void);   // true once after each shake
+bool shock_wire_cut(void);     // true if DO is stuck active (wire pulled)
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/StatusLed/StatusLed.cpp
+#include "StatusLed.h"
+
+static bool          led_on      = false;
+static unsigned long last_toggle = 0;
+
+void led_init(void) {
+  pinMode(PIN_LED, OUTPUT);
+}
+
+void led_update(unsigned long now, bool wifi_ok, bool mqtt_ok) {
+  if (mqtt_ok) {
+    digitalWrite(PIN_LED, HIGH);
+    return;
+  }
+  unsigned long period = wifi_ok ? 600 : 150;
+  if (now - last_toggle >= period) {
+    last_toggle = now;
+    led_on = !led_on;
+    digitalWrite(PIN_LED, led_on);
+  }
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/hal/StatusLed/StatusLed.h
+#pragma once
+#include "../../config/Config.h"
+
+// fast blink = no Wi-Fi, slow blink = Wi-Fi only, solid = MQTT connected
+void led_init(void);
+void led_update(unsigned long now, bool wifi_ok, bool mqtt_ok);
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/logic/SafeFSM/SafeFSM.cpp
+#include "SafeFSM.h"
+#include "../../hal/Buttons/Buttons.h"
+#include "../../hal/LightSensor/LightSensor.h"
+#include "../../hal/ShockSensor/ShockSensor.h"
+#include "../../hal/Lock/Lock.h"
+#include "../../hal/Buzzer/Buzzer.h"
+#include "../../hal/Display/Display.h"
+#include "../../hal/RgbLed/RgbLed.h"
+#include "../Watchdog/Watchdog.h"
+#include "../Storage/Storage.h"
+
+static const char* STATE_NAMES[] = {
+  "LOCKED", "KEY_ENTRY", "ANALOG_REQ", "UNLOCKED", "ACCESS_DENIED", "TAMPER_ALARM"
+};
+
+static SafeState     state        = STATE_LOCKED;
+static unsigned long state_start  = 0;       // when we entered this state
+static unsigned long last_key     = 0;       // last key time (for timeout)
+static char          entered[PIN_LENGTH + 1];
+static int           entered_len  = 0;
+static int           fails        = 0;
+static unsigned long bright_start = 0;       // 0 = not bright yet
+static const char*   tamper_text  = "";
+static bool          restored     = false;   // true if we came back after a power cut
+
+// ---------------------------------------------------------------
+//  go_to(): change state + do what happens ONCE on entering it
+// ---------------------------------------------------------------
+static void go_to(SafeState next, unsigned long now) {
+  if (state == STATE_TAMPER_ALARM && next != STATE_TAMPER_ALARM) buzzer_alarm(false);
+
+  state        = next;
+  state_start  = now;
+  last_key     = now;
+  bright_start = 0;
+
+  switch (next) {
+    case STATE_LOCKED:        lock_close(); rgb_set(RGB_BLUE); break;
+    case STATE_KEY_ENTRY:     rgb_set(RGB_CYAN); break;
+    case STATE_ANALOG_REQ:    buzzer_beep(1800, 150); rgb_set(RGB_YELLOW); break;
+    case STATE_UNLOCKED:      lock_open();  buzzer_beep(2000, 300); rgb_set(RGB_GREEN); break;
+    case STATE_ACCESS_DENIED: lock_close(); buzzer_beep(300, 400);  rgb_set(RGB_RED);   break;
+    case STATE_TAMPER_ALARM:  lock_close(); buzzer_alarm(true);                          // servo 0 at once
+                              rgb_flash(RGB_RED, RGB_BLUE, 150); break;                // police lights
+  }
+
+  // Surprise task A+B: save safe_state + tamper_alert in flash on every change
+  storage_save_state(next, next == STATE_TAMPER_ALARM);
+
+  if (next == STATE_TAMPER_ALARM) Serial.printf("[FSM] TAMPER_ALARM because: %s\n", tamper_text);
+  else                            Serial.printf("[FSM] %s  fails=%d\n", STATE_NAMES[state], fails);
+}
+
+static void start_alarm(const char* why, unsigned long now) {
+  tamper_text = why;
+  go_to(STATE_TAMPER_ALARM, now);
+}
+
+static void add_fail(unsigned long now) {
+  fails++;
+  storage_save_fails(fails);
+  if (fails >= MAX_FAILS) start_alarm("3 wrong PINs", now);   // task B (1)
+  else                    go_to(STATE_ACCESS_DENIED, now);
+}
+
+static void add_digit(int key, unsigned long now) {
+  last_key = now;
+  if (entered_len < PIN_LENGTH) {
+    entered[entered_len] = '0' + key;     // KEY_1 -> '1'
+    entered_len++;
+  }
+  buzzer_beep(2000, 30);
+}
+
+static void check_pin(unsigned long now) {
+  entered[entered_len] = '\0';
+  bool correct = (strcmp(entered, SAFE_PIN) == 0);
+  entered_len = 0;
+
+  if (correct) {
+    fails = 0;                            // "3 wrong in a row" starts over
+    storage_save_fails(0);
+    go_to(STATE_ANALOG_REQ, now);
+  } else {
+    add_fail(now);
+  }
+}
+
+// ---------------------------------------------------------------
+//  update_screen(): what the OLED shows in each state
+// ---------------------------------------------------------------
+// percent of the time still left (100 -> 0)
+static int pct_left(unsigned long used, unsigned long total) {
+  if (used >= total) return 0;
+  return 100 - (int)(used * 100 / total);
+}
+
+// whole seconds still left (rounded up)
+static int secs_left(unsigned long used, unsigned long total) {
+  if (used >= total) return 0;
+  return (int)((total - used + 999) / 1000);
+}
+
+static void update_screen(unsigned long now) {
+  if (!display_frame_due(now)) return;      // ~10 frames per second
+  unsigned long in_state = now - state_start;
+
+  switch (state) {
+    case STATE_LOCKED:
+      display_locked(fails, MAX_FAILS);
+      break;
+
+    case STATE_KEY_ENTRY:
+      display_pin(entered_len, PIN_LENGTH, pct_left(now - last_key, KEY_TIMEOUT_MS));
+      break;
+
+    case STATE_ANALOG_REQ: {
+      if (in_state < PIN_OK_SHOW_MS) { display_pin_ok(); break; }   // check mark first
+      unsigned long used = in_state - PIN_OK_SHOW_MS;
+      int hold = (bright_start == 0) ? 0 : (int)((now - bright_start) * 100 / LIGHT_HOLD_MS);
+      display_light(light_get_value(), LIGHT_ON, light_is_bright(), hold,
+                    secs_left(used, LIGHT_TIMEOUT_MS));
+      break;
+    }
+
+    case STATE_UNLOCKED:
+      display_open(secs_left(in_state, AUTO_RELOCK_MS), pct_left(in_state, AUTO_RELOCK_MS));
+      break;
+
+    case STATE_ACCESS_DENIED:
+      display_denied(fails, MAX_FAILS);
+      break;
+
+    case STATE_TAMPER_ALARM:
+      display_tamper(tamper_text, secs_left(in_state, TAMPER_ALARM_MS),
+                     pct_left(in_state, TAMPER_ALARM_MS));
+      break;
+  }
+}
+
+// ---------------------------------------------------------------
+//  Public functions
+// ---------------------------------------------------------------
+void fsm_init(void) {
+  unsigned long now = millis();
+  fails = storage_load_fails();
+
+  // Surprise task A+B: come back to the state we had before the power cut
+  int  saved_state  = storage_load_state();
+  bool saved_tamper = storage_load_tamper();
+
+  if (saved_tamper || saved_state == STATE_TAMPER_ALARM) {
+    restored = true;
+    start_alarm("Power cut in alarm", now);   // the 30 s start again: no bypass
+  } else if (saved_state == STATE_UNLOCKED) {
+    restored = true;
+    go_to(STATE_UNLOCKED, now);               // servo back to 90
+  } else {
+    go_to(STATE_LOCKED, now);                 // anything else = safe default
+  }
+  if (restored) Serial.printf("[FSM] restored after power cut: %s\n", STATE_NAMES[state]);
+}
+
+void fsm_update(unsigned long now) {
+  int  key    = buttons_get_key();
+  bool shaken = shock_was_shaken();
+  if (key != KEY_NONE) Serial.printf("[KEY] %s\n", key == KEY_OK ? "OK" : (key == KEY_1 ? "1" : key == KEY_2 ? "2" : "3"));
+
+  // 1) Tamper check first, from any state (task B (2) and (3))
+  if (state != STATE_TAMPER_ALARM) {
+    if (watchdog_has_fault()) {
+      start_alarm(watchdog_reason(), now);
+    } else if (shaken && state != STATE_UNLOCKED) {   // moving an open door is OK
+      start_alarm("Tilt / shock", now);
+    }
+  }
+
+  // 2) Normal states
+  switch (state) {
+    case STATE_LOCKED:
+      if (key == KEY_1 || key == KEY_2 || key == KEY_3) {
+        entered_len = 0;
+        go_to(STATE_KEY_ENTRY, now);
+        add_digit(key, now);
+      }
+      break;
+
+    case STATE_KEY_ENTRY:                                  // factor 1: PIN
+      if (key == KEY_OK)              check_pin(now);
+      else if (key != KEY_NONE)       add_digit(key, now);
+      else if (now - last_key >= KEY_TIMEOUT_MS) go_to(STATE_LOCKED, now);
+      break;
+
+    case STATE_ANALOG_REQ: {                               // factor 2: light held 2 s
+      unsigned long in_state = now - state_start;
+      if (in_state < PIN_OK_SHOW_MS) break;                // first the "PIN OK" screen
+      if (light_is_bright()) {
+        if (bright_start == 0) bright_start = now;
+        if (now - bright_start >= LIGHT_HOLD_MS) { go_to(STATE_UNLOCKED, now); break; }
+      } else {
+        bright_start = 0;
+      }
+      if (in_state >= PIN_OK_SHOW_MS + LIGHT_TIMEOUT_MS) add_fail(now);
+      break;
+    }
+
+    case STATE_UNLOCKED:
+      if (key == KEY_OK || now - state_start >= AUTO_RELOCK_MS) go_to(STATE_LOCKED, now);
+      break;
+
+    case STATE_ACCESS_DENIED:
+      if (now - state_start >= DENIED_SHOW_MS) go_to(STATE_LOCKED, now);
+      break;
+
+    case STATE_TAMPER_ALARM:
+      // Buttons are ignored here (key is simply not used).
+      if (now - state_start >= TAMPER_ALARM_MS) {
+        if (watchdog_has_fault()) {
+          state_start = now;                 // wire still cut: another 30 s
+        } else {
+          fails = 0;
+          storage_save_fails(0);
+          go_to(STATE_LOCKED, now);
+        }
+      }
+      break;
+  }
+
+  update_screen(now);
+}
+
+const char* fsm_state_name(void) {
+  return STATE_NAMES[state];
+}
+
+int fsm_fails(void) {
+  return fails;
+}
+
+bool fsm_is_tamper(void) {
+  return state == STATE_TAMPER_ALARM;
+}
+
+bool fsm_was_restored(void) {
+  return restored;
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/logic/SafeFSM/SafeFSM.h
+#pragma once
+#include "../../config/Config.h"
+
+// The 6 states the portal expects in "safe_state".
+typedef enum {
+  STATE_LOCKED,
+  STATE_KEY_ENTRY,
+  STATE_ANALOG_REQ,
+  STATE_UNLOCKED,
+  STATE_ACCESS_DENIED,
+  STATE_TAMPER_ALARM
+} SafeState;
+
+void        fsm_init(void);
+void        fsm_update(unsigned long now);
+const char* fsm_state_name(void);   // "LOCKED", "UNLOCKED", ...
+int         fsm_fails(void);
+bool        fsm_is_tamper(void);
+bool        fsm_was_restored(void);  // true if the state came back from flash after a power cut
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/logic/Storage/Storage.cpp
+#include "Storage.h"
+#include <Preferences.h>    // built-in: save values in flash (NVS)
+
+static Preferences prefs;
+
+void storage_init(void) {
+  prefs.begin("safe-lock", false);
+}
+
+int storage_load_state(void) {
+  return prefs.getInt("state", 0);          // 0 = LOCKED
+}
+
+bool storage_load_tamper(void) {
+  return prefs.getBool("tamper", false);
+}
+
+void storage_save_state(int state, bool tamper) {
+  prefs.putInt("state", state);
+  prefs.putBool("tamper", tamper);
+}
+
+int storage_load_fails(void) {
+  return prefs.getInt("fails", 0);
+}
+
+void storage_save_fails(int fails) {
+  prefs.putInt("fails", fails);
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/logic/Storage/Storage.h
+#pragma once
+#include "../../config/Config.h"
+
+// Saved in flash (NVS): survives unplugging the USB cable.
+void storage_init(void);
+
+int  storage_load_state(void);                   // safe_state (SafeState number)
+bool storage_load_tamper(void);                  // tamper_alert
+void storage_save_state(int state, bool tamper);
+
+int  storage_load_fails(void);                   // failed_attempts
+void storage_save_fails(int fails);
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/logic/Watchdog/Watchdog.cpp
+#include "Watchdog.h"
+#include "../../hal/Display/Display.h"
+#include "../../hal/LightSensor/LightSensor.h"
+#include "../../hal/ShockSensor/ShockSensor.h"
+
+static unsigned long last_check = 0;
+static int  oled_bad  = 0;      // bad checks in a row
+static int  ldr_bad   = 0;
+static int  shock_bad = 0;
+static int  good      = 0;      // good checks in a row
+static bool oled_down = false;
+static bool fault     = false;
+static const char* reason = "";
+
+void watchdog_update(unsigned long now) {
+  if (now - last_check < WATCHDOG_PERIOD_MS) return;
+  last_check = now;
+
+  // 1) check each part
+  bool oled_ok  = display_is_connected();
+  int  value    = light_get_value();
+  bool ldr_ok   = (value >= ADC_FAULT_LOW && value <= ADC_FAULT_HIGH);
+  bool shock_ok = !shock_wire_cut();
+
+  oled_bad  = oled_ok  ? 0 : oled_bad  + 1;
+  ldr_bad   = ldr_ok   ? 0 : ldr_bad   + 1;
+  shock_bad = shock_ok ? 0 : shock_bad + 1;
+
+  // 2) OLED: stop drawing while cut, restart it when the wire is back
+  if (oled_bad >= FAULT_CONFIRM && !oled_down) { oled_down = true;  display_disable(); }
+  if (oled_ok && oled_down)                    { oled_down = false; display_init(); }
+
+  // 3) fault or not?
+  bool had_fault = fault;
+  if      (oled_bad  >= FAULT_CONFIRM) { fault = true; reason = "OLED wire cut"; }
+  else if (ldr_bad   >= FAULT_CONFIRM) { fault = true; reason = "LDR wire cut"; }
+  else if (shock_bad >= FAULT_CONFIRM) { fault = true; reason = "Tilt held/fault"; }
+  if (fault && !had_fault) Serial.printf("[WDG] fault: %s (LDR=%d)\n", reason, value);
+
+  // 4) clear the fault after 1 s of good checks
+  good = (oled_ok && ldr_ok && shock_ok) ? good + 1 : 0;
+  if (fault && good >= FAULT_CLEAR) {
+    fault  = false;
+    reason = "";
+    Serial.println("[WDG] fault cleared");
+  }
+}
+
+bool watchdog_has_fault(void) {
+  return fault;
+}
+
+const char* watchdog_reason(void) {
+  return reason;
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/logic/Watchdog/Watchdog.h
+#pragma once
+#include "../../config/Config.h"
+
+// Every 100 ms: OLED answering? LDR in range? Shock wire stuck?
+void        watchdog_update(unsigned long now);
+bool        watchdog_has_fault(void);
+const char* watchdog_reason(void);    // text for the OLED, e.g. "OLED wire cut"
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/net/Telemetry/Telemetry.cpp
+#include "Telemetry.h"
+#include <WiFi.h>
+#include <PubSubClient.h>   // library: MQTT
+#include <ArduinoJson.h>    // library: build the JSON message
+
+static WiFiClient   wifi_client;
+static PubSubClient mqtt(wifi_client);
+
+static char          topic[64];
+static char          client_id[32];
+static unsigned long last_try  = 0;
+static unsigned long last_send = 0;
+
+// what we sent last time (to detect a change)
+static const char* last_state  = "";
+static bool        last_tamper = false;
+static int         last_fails  = -1;
+static const char* pending_event = nullptr;   // e.g. "STATE_RESTORED"
+
+void telemetry_report_event(const char* event) {
+  pending_event = event;
+}
+
+void telemetry_init(const char* ssid, const char* password, int team) {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);           // the ESP32 reconnects by itself
+
+  snprintf(topic, sizeof(topic), "techquest2026/smartsafe/team-%02d/status", team);
+  snprintf(client_id, sizeof(client_id), "safe-team%02d-%04X", team, (uint16_t)ESP.getEfuseMac());
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+
+  Serial.printf("[NET] topic: %s\n", topic);
+}
+
+static void mqtt_reconnect(unsigned long now) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (mqtt.connected()) return;
+  if (now - last_try < MQTT_RETRY_MS) return;   // try every 5 s, not every loop
+  last_try = now;
+
+  if (mqtt.connect(client_id)) Serial.println("[NET] MQTT connected");
+}
+
+static void send_status(const char* state, bool tamper, int fails, int light, int servo) {
+  JsonDocument doc;
+  doc["safe_state"]           = state;
+  doc["tamper_alert"]         = tamper;
+  doc["failed_attempts"]      = fails;
+  doc["ambient_sensor_value"] = light;
+  doc["servo_angle"]          = servo;
+  if (pending_event != nullptr) {
+    doc["event"] = pending_event;          // surprise task A: restore event
+    pending_event = nullptr;
+  }
+
+  char json[256];
+  serializeJson(doc, json);
+  mqtt.publish(topic, json);
+  Serial.printf("[NET] %s\n", json);
+}
+
+void telemetry_update(unsigned long now, const char* state, bool tamper,
+                      int fails, int light, int servo) {
+  mqtt_reconnect(now);
+  if (!mqtt.connected()) return;
+  mqtt.loop();
+
+  bool changed = (strcmp(state, last_state) != 0) || tamper != last_tamper ||
+                 fails != last_fails || pending_event != nullptr;
+
+  // send right away on a change, otherwise every 3 s
+  if (changed || now - last_send >= TELEMETRY_PERIOD_MS) {
+    send_status(state, tamper, fails, light, servo);
+    last_send   = now;
+    last_state  = state;
+    last_tamper = tamper;
+    last_fails  = fails;
+  }
+}
+
+bool telemetry_wifi_ok(void) {
+  return WiFi.status() == WL_CONNECTED;
+}
+
+bool telemetry_mqtt_ok(void) {
+  return mqtt.connected();
+}
+
+
+FILE: Frankenstein_SmartSafe_Team02/src/net/Telemetry/Telemetry.h
+#pragma once
+#include "../../config/Config.h"
+
+void telemetry_init(const char* ssid, const char* password, int team);
+void telemetry_update(unsigned long now, const char* state, bool tamper,
+                      int fails, int light, int servo);
+void telemetry_report_event(const char* event);   // added as "event" to the next message
+bool telemetry_wifi_ok(void);
+bool telemetry_mqtt_ok(void);

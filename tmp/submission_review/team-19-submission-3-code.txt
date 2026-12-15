@@ -1,0 +1,1331 @@
+
+FILE: techquest_main/AnalogGuard.cpp
+#include "AnalogGuard.h"
+
+AnalogGuard::AnalogGuard(int adcPin, int faultLow, int faultHigh, int hystLow, int hystHigh)
+  : _pin(adcPin),
+    _faultLow(faultLow),
+    _faultHigh(faultHigh),
+    _hystLow(hystLow),
+    _hystHigh(hystHigh),
+    _raw(0),
+    _faultCount(0),
+    _lineFault(false),
+    _conditionMet(false) {}
+
+void AnalogGuard::begin() {
+  analogReadResolution(12);
+  _raw = analogRead(_pin);
+}
+
+void AnalogGuard::update() {
+  _raw = analogRead(_pin);
+
+  // Eyad: We tested the 37-in-1 kit options (DHT11 was too slow at 1Hz and sound mic
+  // was too noisy in the lab), so we went with the LDR on ADC1 (GPIO34) - reliable
+  // and safe while Wi-Fi is running.
+  // Require 3 consecutive out-of-bounds readings (~150ms <= 500ms) for wire-cut / short
+  if (_raw < _faultLow || _raw > _faultHigh) {
+    if (_faultCount < 5) _faultCount++;
+    if (_faultCount >= 3) {
+      _lineFault = true;
+    }
+  } else {
+    _faultCount = 0;
+    _lineFault = false;
+  }
+
+  // Hysteresis filter for environmental factor
+  if (!_conditionMet && _raw >= _hystHigh) {
+    _conditionMet = true;
+  } else if (_conditionMet && _raw <= _hystLow) {
+    _conditionMet = false;
+  }
+}
+
+
+FILE: techquest_main/AnalogGuard.h
+#pragma once
+#include <Arduino.h>
+
+class AnalogGuard {
+public:
+  AnalogGuard(int adcPin, int faultLow, int faultHigh, int hystLow, int hystHigh);
+  void begin();
+  void update();
+
+  int  rawValue() const { return _raw; }
+  bool isLineFault() const { return _lineFault; }
+  bool isConditionMet() const { return _conditionMet; }
+
+private:
+  int  _pin;
+  int  _faultLow;
+  int  _faultHigh;
+  int  _hystLow;
+  int  _hystHigh;
+  int  _raw;
+  uint8_t _faultCount;
+  bool _lineFault;
+  bool _conditionMet;
+};
+
+
+FILE: techquest_main/BuzzerFeedback.cpp
+#include "BuzzerFeedback.h"
+
+BuzzerFeedback::BuzzerFeedback(int pin)
+  : _pin(pin), _active(Pattern::NONE), _step(0), _stepStartMs(0), _alarmHigh(false) {}
+
+void BuzzerFeedback::begin() {
+  pinMode(_pin, OUTPUT);
+  noTone(_pin);
+}
+
+void BuzzerFeedback::play(Pattern pattern) {
+  _active = pattern;
+  _step = 0;
+  _stepStartMs = millis();
+
+  // Eyad: skipped the bagged active buzzer (only 1 fixed tone) and used the
+  // passive piezo from the 37-in-1 box; 2.5-3.6 kHz is way louder on this board.
+  switch (pattern) {
+    case Pattern::KEY_PRESS:
+      tone(_pin, 2700);
+      break;
+    case Pattern::PIN_OK:
+      tone(_pin, 2700);
+      break;
+    case Pattern::UNLOCK_CHIME:
+      tone(_pin, 2500);
+      break;
+    case Pattern::ACCESS_DENIED:
+      tone(_pin, 1800);
+      break;
+    case Pattern::TAMPER_ALARM:
+      _alarmHigh = true;
+      tone(_pin, 3600);
+      break;
+    case Pattern::NONE:
+    default:
+      noTone(_pin);
+      break;
+  }
+}
+
+void BuzzerFeedback::stop() {
+  _active = Pattern::NONE;
+  noTone(_pin);
+}
+
+void BuzzerFeedback::update(unsigned long nowMs) {
+  if (_active == Pattern::NONE) return;
+  unsigned long elapsed = nowMs - _stepStartMs;
+
+  switch (_active) {
+    case Pattern::KEY_PRESS:
+      if (elapsed >= 55) stop();
+      break;
+
+    case Pattern::PIN_OK:
+      if (_step == 0 && elapsed >= 90) {
+        _step = 1;
+        _stepStartMs = nowMs;
+        tone(_pin, 3400);
+      } else if (_step == 1 && elapsed >= 120) {
+        stop();
+      }
+      break;
+
+    case Pattern::UNLOCK_CHIME:
+      if (_step == 0 && elapsed >= 110) {
+        _step = 1;
+        _stepStartMs = nowMs;
+        tone(_pin, 3500);
+      } else if (_step == 1 && elapsed >= 180) {
+        stop();
+      }
+      break;
+
+    case Pattern::ACCESS_DENIED:
+      if (_step == 0 && elapsed >= 150) {
+        _step = 1;
+        _stepStartMs = nowMs;
+        tone(_pin, 1200);
+      } else if (_step == 1 && elapsed >= 220) {
+        stop();
+      }
+      break;
+
+    case Pattern::TAMPER_ALARM:
+      if (elapsed >= 160) {
+        _stepStartMs = nowMs;
+        _alarmHigh = !_alarmHigh;
+        tone(_pin, _alarmHigh ? 3600 : 2800);
+      }
+      break;
+
+    case Pattern::NONE:
+    default:
+      break;
+  }
+}
+
+
+FILE: techquest_main/BuzzerFeedback.h
+#pragma once
+#include <Arduino.h>
+
+class BuzzerFeedback {
+public:
+  enum class Pattern {
+    NONE,
+    KEY_PRESS,
+    PIN_OK,
+    UNLOCK_CHIME,
+    ACCESS_DENIED,
+    TAMPER_ALARM
+  };
+
+  explicit BuzzerFeedback(int pin);
+  void begin();
+  void play(Pattern pattern);
+  void stop();
+  void update(unsigned long nowMs);
+
+private:
+  int _pin;
+  Pattern _active;
+  uint8_t _step;
+  unsigned long _stepStartMs;
+  bool _alarmHigh;
+};
+
+
+FILE: techquest_main/DebouncedButton.cpp
+#include "DebouncedButton.h"
+
+DebouncedButton::DebouncedButton(int pin, unsigned long debounceMs)
+  : _pin(pin),
+    _debounceMs(debounceMs),
+    _lastReading(HIGH),
+    _stableState(HIGH),
+    _lastChangeMs(0),
+    _lastAcceptedMs(0),
+    _pressedEdge(false) {}
+
+void DebouncedButton::begin() {
+  pinMode(_pin, INPUT_PULLUP);
+  _lastReading = digitalRead(_pin);
+  _stableState = _lastReading;
+}
+
+void DebouncedButton::update(unsigned long nowMs) {
+  int reading = digitalRead(_pin);
+  if (reading != _lastReading) {
+    _lastChangeMs = nowMs;
+    _lastReading = reading;
+  }
+
+  if ((nowMs - _lastChangeMs) >= _debounceMs) {
+    if (reading != _stableState) {
+      _stableState = reading;
+      if (_stableState == LOW && (nowMs - _lastAcceptedMs) >= 180) {
+        _lastAcceptedMs = nowMs;
+        _pressedEdge = true;
+      }
+    }
+  }
+}
+
+bool DebouncedButton::wasPressed() {
+  if (_pressedEdge) {
+    _pressedEdge = false;
+    return true;
+  }
+  return false;
+}
+
+bool DebouncedButton::isHeld() const {
+  return _stableState == LOW;
+}
+
+
+FILE: techquest_main/DebouncedButton.h
+#pragma once
+#include <Arduino.h>
+
+class DebouncedButton {
+public:
+  DebouncedButton(int pin, unsigned long debounceMs = 25);
+  void begin();
+  void update(unsigned long nowMs);
+  bool wasPressed();
+  bool isHeld() const;
+
+private:
+  int _pin;
+  unsigned long _debounceMs;
+  int _lastReading;
+  int _stableState;
+  unsigned long _lastChangeMs;
+  unsigned long _lastAcceptedMs;
+  bool _pressedEdge;
+};
+
+
+FILE: techquest_main/I2CWatchdog.cpp
+#include "I2CWatchdog.h"
+#include <math.h>
+
+I2CWatchdog::I2CWatchdog(uint8_t oledAddr, uint8_t mpuAddr, unsigned long pollMs, float shockDelta)
+  : _oledAddr(oledAddr),
+    _mpuAddr(mpuAddr),
+    _pollMs(pollMs),
+    _lastPollMs(0),
+    _shockDelta(shockDelta),
+    _oledPresentAtBoot(false),
+    _mpuPresentAtBoot(false),
+    _oledOk(false),
+    _mpuOk(false),
+    _missCount(0),
+    _shockCount(0),
+    _wireFault(false),
+    _motionTamper(false) {}
+
+bool I2CWatchdog::pingAddress(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return (Wire.endTransmission() == 0);
+}
+
+void I2CWatchdog::begin() {
+  // Abdelwadoud: keep I2C timeout short (50ms) so a pulled SDA/SCL wire never stalls
+  // the main loop like it would on bare-metal STM32/ESP32 without bus recovery.
+  Wire.setTimeOut(50);
+  _oledPresentAtBoot = pingAddress(_oledAddr);
+  _mpuPresentAtBoot  = pingAddress(_mpuAddr);
+  _oledOk = _oledPresentAtBoot;
+  _mpuOk  = _mpuPresentAtBoot;
+
+  if (_mpuPresentAtBoot && _mpu.begin(_mpuAddr, &Wire)) {
+    _mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
+    _mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+  }
+}
+
+void I2CWatchdog::update(unsigned long nowMs) {
+  if (nowMs - _lastPollMs < _pollMs) return;
+  _lastPollMs = nowMs;
+
+  _oledOk = pingAddress(_oledAddr);
+  _mpuOk  = pingAddress(_mpuAddr);
+
+  // If any device that was connected at boot stops ACKing, flag I2C wire-cut
+  bool expectedOledLost = (_oledPresentAtBoot && !_oledOk);
+  bool expectedMpuLost  = (_mpuPresentAtBoot  && !_mpuOk);
+  // Also fault if neither device is responding
+  bool busDead = (!_oledOk && !_mpuOk);
+
+  // Require 2 consecutive failed pings (200ms <= 500ms) to ignore 1-frame wiggles
+  bool missing = expectedOledLost || expectedMpuLost || busDead;
+  if (missing) {
+    if (_missCount < 5) _missCount++;
+    if (_missCount >= 2) _wireFault = true;
+  } else {
+    _missCount = 0;
+    _wireFault = false;
+  }
+
+  _motionTamper = false;
+  if (_mpuPresentAtBoot && _mpuOk) {
+    sensors_event_t a, g, temp;
+    if (_mpu.getEvent(&a, &g, &temp)) {
+      float mag = sqrtf(a.acceleration.x * a.acceleration.x +
+                        a.acceleration.y * a.acceleration.y +
+                        a.acceleration.z * a.acceleration.z);
+      if (mag > (_shockDelta * 9.81f)) {
+        if (_shockCount < 5) _shockCount++;
+        if (_shockCount >= 2) _motionTamper = true;
+      } else {
+        _shockCount = 0;
+      }
+    }
+  }
+}
+
+
+FILE: techquest_main/I2CWatchdog.h
+#pragma once
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+
+class I2CWatchdog {
+public:
+  I2CWatchdog(uint8_t oledAddr, uint8_t mpuAddr, unsigned long pollMs, float shockDelta);
+  void begin();
+  void update(unsigned long nowMs);
+
+  bool isOledPresent() const { return _oledOk; }
+  bool isMpuPresent()  const { return _mpuOk; }
+  bool isWireFault()   const { return _wireFault; }
+  bool isMotionTamper() const { return _motionTamper; }
+  bool isAnyFault()    const { return _wireFault || _motionTamper; }
+
+private:
+  bool pingAddress(uint8_t addr);
+
+  uint8_t _oledAddr;
+  uint8_t _mpuAddr;
+  unsigned long _pollMs;
+  unsigned long _lastPollMs;
+  float _shockDelta;
+
+  bool _oledPresentAtBoot;
+  bool _mpuPresentAtBoot;
+  bool _oledOk;
+  bool _mpuOk;
+  uint8_t _missCount;
+  uint8_t _shockCount;
+  bool _wireFault;
+  bool _motionTamper;
+  Adafruit_MPU6050 _mpu;
+};
+
+
+FILE: techquest_main/OledHMI.cpp
+#include "OledHMI.h"
+
+OledHMI::OledHMI(uint8_t addr, int width, int height)
+  : _addr(addr),
+    _display(width, height, &Wire, -1),
+    _initialized(false),
+    _wasDisconnected(false) {}
+
+void OledHMI::begin() {
+  if (_display.begin(SSD1306_SWITCHCAPVCC, _addr)) {
+    _initialized = true;
+    _display.clearDisplay();
+    _display.setTextColor(SSD1306_WHITE);
+    _display.setTextSize(1);
+    _display.setCursor(0, 0);
+    _display.println("Debugging 101 | T-19");
+    _display.println("Booting Safe FSM...");
+    _display.display();
+  }
+}
+
+void OledHMI::render(bool busOk,
+                     const char* stateLabel,
+                     const uint8_t* enteredPin,
+                     uint8_t enteredDigits,
+                     uint8_t pinLength,
+                     bool showPin,
+                     int ldrValue,
+                     uint8_t failedAttempts,
+                     bool mqttConnected,
+                     bool wifiConnected) {
+  if (!busOk) {
+    _wasDisconnected = true;
+    return;
+  }
+
+  // Re-init OLED automatically if it was hot-reconnected after a wire-cut test
+  if (_wasDisconnected || !_initialized) {
+    _wasDisconnected = false;
+    if (_display.begin(SSD1306_SWITCHCAPVCC, _addr)) {
+      _initialized = true;
+    } else {
+      return;
+    }
+  }
+
+  _display.clearDisplay();
+  _display.setTextSize(1);
+  _display.setTextColor(SSD1306_WHITE);
+
+  // Header
+  _display.setCursor(0, 0);
+  _display.print("TEAM 19 | ");
+  if (mqttConnected) {
+    _display.println("MQTT:OK");
+  } else if (wifiConnected) {
+    _display.println("HTTP:OK");
+  } else {
+    _display.println("OFFLINE");
+  }
+  _display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+
+  // State
+  _display.setCursor(0, 15);
+  _display.print("STATE: ");
+  _display.println(stateLabel);
+
+  // PIN progress or contextual prompt
+  _display.setCursor(0, 29);
+  if (strcmp(stateLabel, "ANALOG_REQ") == 0) {
+    _display.println("FACTOR 2: PENDING");
+  } else {
+    _display.print("PIN  : ");
+    for (uint8_t i = 0; i < pinLength; i++) {
+      if (i < enteredDigits) {
+        if (showPin && enteredPin != nullptr) {
+          _display.printf("%d ", enteredPin[i]);
+        } else {
+          _display.print("* ");
+        }
+      } else {
+        _display.print("_ ");
+      }
+    }
+    _display.println();
+  }
+
+  // Telemetry values
+  _display.setCursor(0, 43);
+  _display.printf("LDR:%4d  FAIL:%d/3", ldrValue, failedAttempts);
+
+  _display.setCursor(0, 55);
+  _display.print("BTN1..3 | I2C:OK");
+
+  _display.display();
+}
+
+
+FILE: techquest_main/OledHMI.h
+#pragma once
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+class OledHMI {
+public:
+  OledHMI(uint8_t addr, int width = 128, int height = 64);
+  void begin();
+  void render(bool busOk,
+              const char* stateLabel,
+              const uint8_t* enteredPin,
+              uint8_t enteredDigits,
+              uint8_t pinLength,
+              bool showPin,
+              int ldrValue,
+              uint8_t failedAttempts,
+              bool mqttConnected,
+              bool wifiConnected);
+
+private:
+  uint8_t _addr;
+  Adafruit_SSD1306 _display;
+  bool _initialized;
+  bool _wasDisconnected;
+};
+
+
+FILE: techquest_main/ServoLatch.cpp
+#include "ServoLatch.h"
+
+ServoLatch::ServoLatch(int pin)
+  : _pin(pin), _currentAngle(0), _targetAngle(0), _lastStepMs(0) {}
+
+void ServoLatch::begin() {
+  _servo.setPeriodHertz(50);
+  _servo.attach(_pin, 500, 2400);
+  lockImmediate();
+}
+
+void ServoLatch::lockImmediate() {
+  _targetAngle = 0;
+  _currentAngle = 0;
+  _servo.write(0);
+}
+
+void ServoLatch::unlockImmediate() {
+  _targetAngle = 90;
+  _currentAngle = 90;
+  _servo.write(90);
+}
+
+void ServoLatch::unlock() {
+  _targetAngle = 90;
+}
+
+void ServoLatch::update(unsigned long nowMs) {
+  if (_currentAngle == _targetAngle) return;
+  if (nowMs - _lastStepMs < 10) return;  // Smooth ramp to avoid brownout
+  _lastStepMs = nowMs;
+
+  if (_currentAngle < _targetAngle) {
+    _currentAngle += 5;
+    if (_currentAngle > _targetAngle) _currentAngle = _targetAngle;
+  } else {
+    _currentAngle -= 5;
+    if (_currentAngle < _targetAngle) _currentAngle = _targetAngle;
+  }
+  _servo.write(_currentAngle);
+}
+
+
+FILE: techquest_main/ServoLatch.h
+#pragma once
+#include <Arduino.h>
+#include <ESP32Servo.h>
+
+class ServoLatch {
+public:
+  explicit ServoLatch(int pin);
+  void begin();
+  void lockImmediate();
+  void unlockImmediate();
+  void unlock();
+  void update(unsigned long nowMs);
+
+  int currentAngle() const { return _currentAngle; }
+  bool isUnlocked() const { return _targetAngle >= 90; }
+
+private:
+  int _pin;
+  Servo _servo;
+  int _currentAngle;
+  int _targetAngle;
+  unsigned long _lastStepMs;
+};
+
+
+FILE: techquest_main/TelemetryClient.cpp
+#include "TelemetryClient.h"
+#include "VaultConfig.h"
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+
+TelemetryClient::TelemetryClient(const char* ssid,
+                                 const char* pass,
+                                 const char* mqttBroker,
+                                 int mqttPort,
+                                 const char* mqttTopic,
+                                 const char* httpFallbackUrl,
+                                 unsigned long periodMs)
+  : _ssid(ssid),
+    _pass(pass),
+    _broker(mqttBroker),
+    _port(mqttPort),
+    _topic(mqttTopic),
+    _httpUrl(httpFallbackUrl),
+    _periodMs(periodMs),
+    _mqtt(_wifiClient),
+    _lastWifiAttemptMs(0),
+    _lastMqttAttemptMs(0),
+    _lastPublishMs(0) {}
+
+void TelemetryClient::begin() {
+  // Eyad: using eFuse MAC for the MQTT client ID so we never collide on broker.hivemq.com,
+  // plus HTTPS POST fallback to Railway in case lab Wi-Fi blocks port 1883.
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(_ssid, _pass);
+  _lastWifiAttemptMs = millis();
+
+  uint64_t mac = ESP.getEfuseMac();
+  char cid[40];
+  snprintf(cid, sizeof(cid), "TechQuest-T19-%04X%08X",
+           (uint16_t)(mac >> 32), (uint32_t)mac);
+  _clientId = cid;
+
+  _mqtt.setServer(_broker, _port);
+  _mqtt.setBufferSize(512);
+  _mqtt.setKeepAlive(15);
+  _mqtt.setSocketTimeout(10);
+}
+
+bool TelemetryClient::isWifiConnected() const {
+  return WiFi.status() == WL_CONNECTED;
+}
+
+bool TelemetryClient::isMqttConnected() {
+  return _mqtt.connected();
+}
+
+void TelemetryClient::ensureWifi(unsigned long nowMs) {
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (nowMs - _lastWifiAttemptMs < VaultConfig::WIFI_RETRY_MS) return;
+  _lastWifiAttemptMs = nowMs;
+  WiFi.disconnect();
+  WiFi.begin(_ssid, _pass);
+}
+
+void TelemetryClient::ensureMqtt(unsigned long nowMs) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (_mqtt.connected()) {
+    _mqtt.loop();
+    return;
+  }
+  if (nowMs - _lastMqttAttemptMs < VaultConfig::MQTT_RETRY_MS) return;
+  _lastMqttAttemptMs = nowMs;
+
+  static const char* lwt =
+    "{\"safe_state\":\"OFFLINE\",\"tamper_alert\":false,"
+    "\"failed_attempts\":0,\"ambient_sensor_value\":0,\"servo_angle\":0}";
+
+  if (_mqtt.connect(_clientId.c_str(), nullptr, nullptr, _topic, 1, false, lwt)) {
+    Serial.printf("[MQTT] Connected as %s\n", _clientId.c_str());
+    _lastPublishMs = 0;  // Force immediate status push on next tick
+  } else {
+    Serial.printf("[MQTT] Connect failed rc=%d\n", _mqtt.state());
+  }
+}
+
+void TelemetryClient::sendHttpFallback(const char* jsonPayload) {
+  if (WiFi.status() != WL_CONNECTED || _httpUrl == nullptr) return;
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(2);
+
+  HTTPClient http;
+  if (http.begin(client, _httpUrl)) {
+    http.addHeader("Content-Type", "application/json");
+    http.setTimeout(2000);
+    int code = http.POST((uint8_t*)jsonPayload, strlen(jsonPayload));
+    Serial.printf("[HTTP] POST -> %d\n", code);
+    http.end();
+  }
+}
+
+void TelemetryClient::publishNow(const char* safeState,
+                                 bool tamperAlert,
+                                 uint8_t failedAttempts,
+                                 int ambientValue,
+                                 int servoAngle) {
+  JsonDocument doc;
+  doc["safe_state"] = safeState;
+  doc["tamper_alert"] = tamperAlert;
+  doc["failed_attempts"] = failedAttempts;
+  doc["ambient_sensor_value"] = ambientValue;
+  doc["servo_angle"] = servoAngle;
+
+  char payload[256];
+  size_t len = serializeJson(doc, payload, sizeof(payload));
+  if (len == 0 || len >= sizeof(payload)) return;
+
+  _lastPublishMs = millis();
+
+  if (_mqtt.connected()) {
+    if (_mqtt.publish(_topic, payload)) {
+      Serial.printf("[MQTT] -> %s\n", payload);
+    }
+  } else if (WiFi.status() == WL_CONNECTED) {
+    sendHttpFallback(payload);
+  }
+}
+
+void TelemetryClient::update(unsigned long nowMs,
+                             const char* safeState,
+                             bool tamperAlert,
+                             uint8_t failedAttempts,
+                             int ambientValue,
+                             int servoAngle) {
+  ensureWifi(nowMs);
+  ensureMqtt(nowMs);
+
+  if (nowMs - _lastPublishMs >= _periodMs) {
+    publishNow(safeState, tamperAlert, failedAttempts, ambientValue, servoAngle);
+  }
+}
+
+
+FILE: techquest_main/TelemetryClient.h
+#pragma once
+#include <Arduino.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+class TelemetryClient {
+public:
+  TelemetryClient(const char* ssid,
+                  const char* pass,
+                  const char* mqttBroker,
+                  int mqttPort,
+                  const char* mqttTopic,
+                  const char* httpFallbackUrl,
+                  unsigned long periodMs);
+
+  void begin();
+  void update(unsigned long nowMs,
+              const char* safeState,
+              bool tamperAlert,
+              uint8_t failedAttempts,
+              int ambientValue,
+              int servoAngle);
+
+  void publishNow(const char* safeState,
+                  bool tamperAlert,
+                  uint8_t failedAttempts,
+                  int ambientValue,
+                  int servoAngle);
+
+  bool isWifiConnected() const;
+  bool isMqttConnected();
+
+private:
+  void ensureWifi(unsigned long nowMs);
+  void ensureMqtt(unsigned long nowMs);
+  void sendHttpFallback(const char* jsonPayload);
+
+  const char* _ssid;
+  const char* _pass;
+  const char* _broker;
+  int _port;
+  const char* _topic;
+  const char* _httpUrl;
+  unsigned long _periodMs;
+
+  WiFiClient _wifiClient;
+  PubSubClient _mqtt;
+  String _clientId;
+
+  unsigned long _lastWifiAttemptMs;
+  unsigned long _lastMqttAttemptMs;
+  unsigned long _lastPublishMs;
+};
+
+
+FILE: techquest_main/VaultConfig.h
+#pragma once
+
+// Team 19 Wi-Fi & Safe Config - Abdelwadoud & Eyad
+// Tested on Giza-ITI lab network during Day 1 sprint
+namespace VaultConfig {
+  constexpr const char* WIFI_SSID = "Giza-ITI";
+  constexpr const char* WIFI_PASS = "1T!00Net88#";
+
+  // 4-digit PIN using buttons 1, 2, 3
+  constexpr uint8_t PIN_LENGTH = 4;
+  constexpr uint8_t SECRET_PIN[PIN_LENGTH] = {1, 2, 3, 1};
+  constexpr bool    SHOW_PIN_ON_OLED = false; // Masked (* * _ _) per competition rubric
+
+  // Security & Timing (ms)
+  constexpr uint8_t       MAX_FAILED_ATTEMPTS = 3;
+  constexpr unsigned long DEBOUNCE_MS         = 50;
+  constexpr unsigned long DENIED_DISPLAY_MS   = 2000;
+  constexpr unsigned long LOCKOUT_DURATION_MS = 30000; // Mandatory 30s TAMPER_ALARM lockout
+  constexpr unsigned long ANALOG_TIMEOUT_MS   = 15000;
+  constexpr unsigned long AUTO_RELOCK_MS      = 60000; // Long enough for USB power-cut test
+
+  // Watchdog & Telemetry Cadence (ms)
+  constexpr unsigned long I2C_POLL_MS         = 100;   // <= 500ms requirement
+  constexpr unsigned long TELEMETRY_PERIOD_MS = 4000;  // 3-5s periodic push
+  constexpr unsigned long WIFI_RETRY_MS       = 5000;
+  constexpr unsigned long MQTT_RETRY_MS       = 3000;
+
+  // Analog LDR Thresholds (12-bit ADC: 0..4095)
+  // Wire-cut / short bounds from rulebook: < 10 or > 4085
+  constexpr int ADC_FAULT_LOW      = 10;
+  constexpr int ADC_FAULT_HIGH     = 4085;
+  // Hysteresis band for environmental unlock (Room ~1400, Flash 100-400, Covered ~3000)
+  // Cover LDR >= 2300 to unlock; uncover <= 1900 to reset.
+  constexpr int LDR_HYST_HIGH      = 2300;
+  constexpr int LDR_HYST_LOW       = 1900;
+
+  // MPU-6050 physical shock/tamper threshold (> 1.85g per Surprise Challenge B)
+  constexpr float MPU_SHOCK_G      = 1.85f;
+}
+
+
+FILE: techquest_main/VaultFSM.cpp
+#include "VaultFSM.h"
+#include "VaultConfig.h"
+
+VaultFSM::VaultFSM(DebouncedButton* buttons[3],
+                   AnalogGuard& analog,
+                   I2CWatchdog& watchdog,
+                   ServoLatch& servo,
+                   BuzzerFeedback& buzzer,
+                   TelemetryClient& telemetry,
+                   VaultStorage& storage)
+  : _analog(analog),
+    _watchdog(watchdog),
+    _servo(servo),
+    _buzzer(buzzer),
+    _telemetry(telemetry),
+    _storage(storage),
+    _state(State::LOCKED),
+    _stateEnteredMs(0),
+    _pinIndex(0),
+    _failedAttempts(0),
+    _inLockout(false) {
+  for (int i = 0; i < 3; i++) {
+    _buttons[i] = buttons[i];
+  }
+  memset(_enteredPin, 0, sizeof(_enteredPin));
+}
+
+void VaultFSM::begin() {
+  // Abdelwadoud: NVS restore runs first on boot so a USB power-cut can't bypass
+  // either an UNLOCKED latch or an active 30s TAMPER_ALARM lockout.
+  uint8_t savedState = 0;
+  uint8_t savedFails = 0;
+  bool    savedTamper = false;
+  _storage.loadState(savedState, savedFails, savedTamper);
+
+  _failedAttempts = savedFails;
+  _stateEnteredMs = millis();
+
+  if (savedTamper || savedState == static_cast<uint8_t>(State::TAMPER_ALARM)) {
+    _state = State::TAMPER_ALARM;
+    _inLockout = true;
+    _servo.lockImmediate();
+    _buzzer.play(BuzzerFeedback::Pattern::TAMPER_ALARM);
+    Serial.println("[NVS] Restored TAMPER_ALARM (anti-bypass active)");
+  } else if (savedState == static_cast<uint8_t>(State::UNLOCKED)) {
+    _state = State::UNLOCKED;
+    _failedAttempts = 0;
+    _servo.unlockImmediate();
+    _buzzer.play(BuzzerFeedback::Pattern::UNLOCK_CHIME);
+    Serial.println("[NVS] Restored UNLOCKED (servo 90 deg)");
+  } else {
+    _state = State::LOCKED;
+    _servo.lockImmediate();
+    Serial.printf("[NVS] Restored LOCKED (fails=%d)\n", _failedAttempts);
+  }
+}
+
+const char* VaultFSM::stateName() const {
+  switch (_state) {
+    case State::LOCKED:        return "LOCKED";
+    case State::KEY_ENTRY:     return "KEY_ENTRY";
+    case State::ANALOG_REQ:    return "ANALOG_REQ";
+    case State::UNLOCKED:      return "UNLOCKED";
+    case State::ACCESS_DENIED: return "ACCESS_DENIED";
+    case State::TAMPER_ALARM:  return "TAMPER_ALARM";
+    default:                   return "LOCKED";
+  }
+}
+
+void VaultFSM::pushTelemetry() {
+  _telemetry.publishNow(stateName(),
+                        isTamperActive(),
+                        _failedAttempts,
+                        _analog.rawValue(),
+                        _servo.currentAngle());
+}
+
+void VaultFSM::transitionTo(State next, unsigned long nowMs) {
+  _state = next;
+  _stateEnteredMs = nowMs;
+  _storage.saveState(static_cast<uint8_t>(_state), _failedAttempts, isTamperActive());
+  pushTelemetry();
+}
+
+void VaultFSM::handleKeyInput(uint8_t digit, unsigned long nowMs) {
+  if (_pinIndex < VaultConfig::PIN_LENGTH) {
+    _enteredPin[_pinIndex++] = digit;
+    _buzzer.play(BuzzerFeedback::Pattern::KEY_PRESS);
+  }
+  if (_pinIndex >= VaultConfig::PIN_LENGTH) {
+    checkPin();
+  }
+}
+
+void VaultFSM::checkPin() {
+  bool match = true;
+  for (uint8_t i = 0; i < VaultConfig::PIN_LENGTH; i++) {
+    if (_enteredPin[i] != VaultConfig::SECRET_PIN[i]) {
+      match = false;
+      break;
+    }
+  }
+  _pinIndex = 0;
+  unsigned long nowMs = millis();
+
+  if (match) {
+    _failedAttempts = 0;
+    _buzzer.play(BuzzerFeedback::Pattern::PIN_OK);
+    transitionTo(State::ANALOG_REQ, nowMs);
+  } else {
+    if (_failedAttempts < VaultConfig::MAX_FAILED_ATTEMPTS) {
+      _failedAttempts++;
+    }
+    if (_failedAttempts >= VaultConfig::MAX_FAILED_ATTEMPTS) {
+      _inLockout = true;
+      _servo.lockImmediate();
+      _buzzer.play(BuzzerFeedback::Pattern::TAMPER_ALARM);
+      transitionTo(State::TAMPER_ALARM, nowMs);
+    } else {
+      _buzzer.play(BuzzerFeedback::Pattern::ACCESS_DENIED);
+      transitionTo(State::ACCESS_DENIED, nowMs);
+    }
+  }
+}
+
+void VaultFSM::update(unsigned long nowMs) {
+  // 1. Live wire-cut & shock tamper supervision (highest priority in every state)
+  if (_watchdog.isAnyFault() || _analog.isLineFault()) {
+    if (_state != State::TAMPER_ALARM) {
+      Serial.printf("[FSM] TAMPER! wireFlt=%d mot=%d ldrFlt=%d (ldr=%d)\n",
+                    _watchdog.isWireFault(),
+                    _watchdog.isMotionTamper(),
+                    _analog.isLineFault(),
+                    _analog.rawValue());
+      _servo.lockImmediate();
+      _pinIndex = 0;
+      _inLockout = true;
+      _buzzer.play(BuzzerFeedback::Pattern::TAMPER_ALARM);
+      transitionTo(State::TAMPER_ALARM, nowMs);
+    }
+    return;
+  }
+
+  // 2. State machine transitions
+  switch (_state) {
+    case State::TAMPER_ALARM: {
+      // Mandatory 30s lockout: ignore all keypad buttons until timer expires & faults clear
+      for (uint8_t i = 0; i < 3; i++) {
+        _buttons[i]->wasPressed(); // Drain pending edges so they don't fire later
+      }
+      if (nowMs - _stateEnteredMs >= VaultConfig::LOCKOUT_DURATION_MS) {
+        _failedAttempts = 0;
+        _inLockout = false;
+        _buzzer.stop();
+        transitionTo(State::LOCKED, nowMs);
+      }
+      break;
+    }
+
+    case State::LOCKED: {
+      for (uint8_t i = 0; i < 3; i++) {
+        if (_buttons[i]->wasPressed()) {
+          _pinIndex = 0;
+          transitionTo(State::KEY_ENTRY, nowMs);
+          handleKeyInput(i + 1, nowMs);
+          break;
+        }
+      }
+      break;
+    }
+
+    case State::KEY_ENTRY: {
+      for (uint8_t i = 0; i < 3; i++) {
+        if (_buttons[i]->wasPressed()) {
+          handleKeyInput(i + 1, nowMs);
+          break;
+        }
+      }
+      if (_state == State::KEY_ENTRY && (nowMs - _stateEnteredMs >= VaultConfig::ANALOG_TIMEOUT_MS)) {
+        _pinIndex = 0;
+        transitionTo(State::LOCKED, nowMs);
+      }
+      break;
+    }
+
+    case State::ANALOG_REQ: {
+      if (_analog.isConditionMet()) {
+        _servo.unlock();
+        _buzzer.play(BuzzerFeedback::Pattern::UNLOCK_CHIME);
+        transitionTo(State::UNLOCKED, nowMs);
+      } else if (nowMs - _stateEnteredMs >= VaultConfig::ANALOG_TIMEOUT_MS) {
+        _buzzer.play(BuzzerFeedback::Pattern::ACCESS_DENIED);
+        transitionTo(State::LOCKED, nowMs);
+      }
+      break;
+    }
+
+    case State::ACCESS_DENIED: {
+      if (nowMs - _stateEnteredMs >= VaultConfig::DENIED_DISPLAY_MS) {
+        transitionTo(State::LOCKED, nowMs);
+      }
+      break;
+    }
+
+    case State::UNLOCKED: {
+      bool manualLock = false;
+      for (uint8_t i = 0; i < 3; i++) {
+        if (_buttons[i]->wasPressed()) manualLock = true;
+      }
+      if (manualLock || (nowMs - _stateEnteredMs >= VaultConfig::AUTO_RELOCK_MS)) {
+        _servo.lockImmediate();
+        _buzzer.play(BuzzerFeedback::Pattern::KEY_PRESS);
+        transitionTo(State::LOCKED, nowMs);
+      }
+      break;
+    }
+  }
+}
+
+
+FILE: techquest_main/VaultFSM.h
+#pragma once
+#include <Arduino.h>
+#include "DebouncedButton.h"
+#include "AnalogGuard.h"
+#include "I2CWatchdog.h"
+#include "ServoLatch.h"
+#include "BuzzerFeedback.h"
+#include "TelemetryClient.h"
+#include "VaultStorage.h"
+
+class VaultFSM {
+public:
+  enum class State : uint8_t {
+    LOCKED = 0,
+    KEY_ENTRY = 1,
+    ANALOG_REQ = 2,
+    UNLOCKED = 3,
+    ACCESS_DENIED = 4,
+    TAMPER_ALARM = 5
+  };
+
+  VaultFSM(DebouncedButton* buttons[3],
+           AnalogGuard& analog,
+           I2CWatchdog& watchdog,
+           ServoLatch& servo,
+           BuzzerFeedback& buzzer,
+           TelemetryClient& telemetry,
+           VaultStorage& storage);
+
+  void begin();
+  void update(unsigned long nowMs);
+
+  const char* stateName() const;
+  State currentState() const { return _state; }
+  uint8_t enteredCount() const { return _pinIndex; }
+  const uint8_t* enteredDigits() const { return _enteredPin; }
+  uint8_t failedAttempts() const { return _failedAttempts; }
+  bool isTamperActive() const { return _state == State::TAMPER_ALARM; }
+
+private:
+  void transitionTo(State next, unsigned long nowMs);
+  void handleKeyInput(uint8_t digit, unsigned long nowMs);
+  void checkPin();
+  void pushTelemetry();
+
+  DebouncedButton* _buttons[3];
+  AnalogGuard& _analog;
+  I2CWatchdog& _watchdog;
+  ServoLatch& _servo;
+  BuzzerFeedback& _buzzer;
+  TelemetryClient& _telemetry;
+  VaultStorage& _storage;
+
+  State _state;
+  unsigned long _stateEnteredMs;
+  uint8_t _enteredPin[4];
+  uint8_t _pinIndex;
+  uint8_t _failedAttempts;
+  bool _inLockout;
+};
+
+
+FILE: techquest_main/VaultStorage.cpp
+#include "VaultStorage.h"
+
+void VaultStorage::begin() {
+  _prefs.begin(NVS_NS, false);
+}
+
+void VaultStorage::saveState(uint8_t stateCode, uint8_t failedAttempts, bool tamperAlert) {
+  _prefs.putUChar("state", stateCode);
+  _prefs.putUChar("fails", failedAttempts);
+  _prefs.putBool("tamper", tamperAlert);
+}
+
+void VaultStorage::loadState(uint8_t& stateCode, uint8_t& failedAttempts, bool& tamperAlert) {
+  stateCode      = _prefs.getUChar("state", 0);
+  failedAttempts = _prefs.getUChar("fails", 0);
+  tamperAlert    = _prefs.getBool("tamper", false);
+}
+
+
+FILE: techquest_main/VaultStorage.h
+#pragma once
+#include <Arduino.h>
+#include <Preferences.h>
+
+class VaultStorage {
+public:
+  void begin();
+  void saveState(uint8_t stateCode, uint8_t failedAttempts, bool tamperAlert);
+  void loadState(uint8_t& stateCode, uint8_t& failedAttempts, bool& tamperAlert);
+
+private:
+  Preferences _prefs;
+  static constexpr const char* NVS_NS = "team19-safe";
+};
+
+
+FILE: techquest_main/pins.h
+#pragma once
+
+/*
+ * 30-Pin ESP32 DevKit V1 Pin Map & Hardware Safety Guards
+ * Team 19: Debugging 101 (TechQuest Competition 2026)
+ *
+ * CAUTIONS:
+ * 1. ESP32 GPIO is 3.3V logic (NOT 5V tolerant). Power SG90 servo from VIN (5V), sensors from 3V3.
+ * 2. Never use GPIO6-11 (connected to internal SPI flash).
+ * 3. Avoid GPIO1 (TX0) and GPIO3 (RX0) when using Serial.
+ * 4. Avoid strapping pins (GPIO0, GPIO2, GPIO5, GPIO12, GPIO15) for sensors that hold a level at boot.
+ * 5. Analog sensors MUST use ADC1 (GPIO32, 33, 34, 35, 36, 39) because ADC2 fails while Wi-Fi is active.
+ * 6. GPIO34, 35, 36, 39 are INPUT-ONLY and have NO internal pull-up/pull-down resistors.
+ */
+
+// --- Team & Telemetry Constants ---
+constexpr int         TEAM_NUMBER      = 19;
+constexpr const char* MQTT_BROKER      = "broker.hivemq.com";
+constexpr int         MQTT_PORT        = 1883;
+constexpr const char* MQTT_TOPIC       = "techquest2026/smartsafe/team-19/status";
+constexpr const char* HTTP_TELEMETRY_URL = "https://techquest-portal-production.up.railway.app/api/telemetry/19";
+
+// --- I2C Bus (Shared: OLED 0x3C, MPU-6050 0x68) ---
+constexpr int PIN_I2C_SDA   = 21;
+constexpr int PIN_I2C_SCL   = 22;
+constexpr uint8_t ADDR_OLED = 0x3C;
+constexpr uint8_t ADDR_MPU  = 0x68;
+
+// --- ADC1 Analog Sensor (Wi-Fi Safe) ---
+constexpr int PIN_LDR_ADC   = 34; // Photoresistor (LDR) module analog output
+
+// --- Tactile Pushbuttons (INPUT_PULLUP, active LOW) ---
+constexpr int PIN_BTN_1     = 26; // Digit '1'
+constexpr int PIN_BTN_2     = 27; // Digit '2'
+constexpr int PIN_BTN_3     = 14; // Digit '3'
+
+// --- Actuators (PWM) ---
+constexpr int PIN_SERVO_PWM = 13; // SG90 180-deg micro-servo (power from VIN 5V)
+constexpr int PIN_BUZZER    = 25; // Passive buzzer (37-in-1 kit)
+
+
+FILE: techquest_main/techquest_main.ino
+/*
+ * TechQuest 2026 - Smart IoT Multi-Factor Safe Lock (Team 19: Debugging 101)
+ * Abdelwadoud: FSM, NVS persistence, non-blocking millis() scheduling
+ * Eyad:        MQTT/HTTP telemetry, OLED HMI, buzzer feedback
+ * Mohaned:     Dual-breadboard power isolation & sensor/fault wiring
+ */
+#include <Arduino.h>
+#include <Wire.h>
+#include "pins.h"
+#include "VaultConfig.h"
+#include "DebouncedButton.h"
+#include "AnalogGuard.h"
+#include "I2CWatchdog.h"
+#include "ServoLatch.h"
+#include "BuzzerFeedback.h"
+#include "OledHMI.h"
+#include "TelemetryClient.h"
+#include "VaultStorage.h"
+#include "VaultFSM.h"
+
+DebouncedButton btn1(PIN_BTN_1, VaultConfig::DEBOUNCE_MS);
+DebouncedButton btn2(PIN_BTN_2, VaultConfig::DEBOUNCE_MS);
+DebouncedButton btn3(PIN_BTN_3, VaultConfig::DEBOUNCE_MS);
+DebouncedButton* buttonPtrs[3] = { &btn1, &btn2, &btn3 };
+
+AnalogGuard     analogGuard(PIN_LDR_ADC,
+                            VaultConfig::ADC_FAULT_LOW,
+                            VaultConfig::ADC_FAULT_HIGH,
+                            VaultConfig::LDR_HYST_LOW,
+                            VaultConfig::LDR_HYST_HIGH);
+
+I2CWatchdog     i2cWatchdog(ADDR_OLED,
+                            ADDR_MPU,
+                            VaultConfig::I2C_POLL_MS,
+                            VaultConfig::MPU_SHOCK_G);
+
+ServoLatch      servoLatch(PIN_SERVO_PWM);
+BuzzerFeedback  buzzer(PIN_BUZZER);
+OledHMI         oledHmi(ADDR_OLED);
+VaultStorage    vaultStorage;
+
+TelemetryClient telemetry(VaultConfig::WIFI_SSID,
+                          VaultConfig::WIFI_PASS,
+                          MQTT_BROKER,
+                          MQTT_PORT,
+                          MQTT_TOPIC,
+                          HTTP_TELEMETRY_URL,
+                          VaultConfig::TELEMETRY_PERIOD_MS);
+
+VaultFSM        vaultFsm(buttonPtrs, analogGuard, i2cWatchdog, servoLatch, buzzer, telemetry, vaultStorage);
+
+unsigned long lastAnalogMs  = 0;
+unsigned long lastDisplayMs = 0;
+unsigned long lastDebugMs   = 0;
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.printf("\n[Debugging 101 | Team %d] Smart Safe Booting...\n", TEAM_NUMBER);
+
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+
+  btn1.begin();
+  btn2.begin();
+  btn3.begin();
+  analogGuard.begin();
+  i2cWatchdog.begin();
+  servoLatch.begin();
+  buzzer.begin();
+  oledHmi.begin();
+  vaultStorage.begin();
+  telemetry.begin();
+  vaultFsm.begin();
+
+  Serial.println("[Debugging 101] All subsystems ready.");
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  btn1.update(now);
+  btn2.update(now);
+  btn3.update(now);
+
+  if (now - lastAnalogMs >= 50) {
+    lastAnalogMs = now;
+    analogGuard.update();
+  }
+
+  i2cWatchdog.update(now);
+  vaultFsm.update(now);
+  servoLatch.update(now);
+  buzzer.update(now);
+
+  telemetry.update(now,
+                   vaultFsm.stateName(),
+                   vaultFsm.isTamperActive(),
+                   vaultFsm.failedAttempts(),
+                   analogGuard.rawValue(),
+                   servoLatch.currentAngle());
+
+  if (now - lastDisplayMs >= 200) {
+    lastDisplayMs = now;
+    oledHmi.render(i2cWatchdog.isOledPresent(),
+                   vaultFsm.stateName(),
+                   vaultFsm.enteredDigits(),
+                   vaultFsm.enteredCount(),
+                   VaultConfig::PIN_LENGTH,
+                   VaultConfig::SHOW_PIN_ON_OLED,
+                   analogGuard.rawValue(),
+                   vaultFsm.failedAttempts(),
+                   telemetry.isMqttConnected(),
+                   telemetry.isWifiConnected());
+  }
+
+  if (now - lastDebugMs >= 1000) {
+    lastDebugMs = now;
+    Serial.printf("[DBG] state=%s pin=%d/%d fail=%d ldr=%d(ok=%d,flt=%d) oled=%d mpu=%d wireFlt=%d mot=%d servo=%d wifi=%d mqtt=%d\n",
+                  vaultFsm.stateName(),
+                  vaultFsm.enteredCount(),
+                  VaultConfig::PIN_LENGTH,
+                  vaultFsm.failedAttempts(),
+                  analogGuard.rawValue(),
+                  analogGuard.isConditionMet(),
+                  analogGuard.isLineFault(),
+                  i2cWatchdog.isOledPresent(),
+                  i2cWatchdog.isMpuPresent(),
+                  i2cWatchdog.isWireFault(),
+                  i2cWatchdog.isMotionTamper(),
+                  servoLatch.currentAngle(),
+                  telemetry.isWifiConnected(),
+                  telemetry.isMqttConnected());
+  }
+}

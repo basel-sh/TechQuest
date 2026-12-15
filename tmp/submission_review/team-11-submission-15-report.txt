@@ -1,0 +1,220 @@
+PAGE 1
+TechQuest 2026 · Team 11 · Smart IoT Multi-Factor Safe Lock
+1
+Smart IoT Multi-Factor Safe Lock — Technical Schematic
+& Engineering Report
+TechQuest Competition 2026 · Team 11 · 10 December 2026
+The safe unlocks only after three sequential factors: PIR presence, a 4-digit PIN entered with a rotary
+encoder and three push buttons, and a qualified ambient-light condition on the LDR (with hysteresis). Any
+wire cut, I²C failure, shock above 1.85 g, or a third failed attempt forces the SG90 latch to 0° (LOCKED)
+and enters a 30-second TAMPER_ALARM that survives power loss through NVS. Live JSON telemetry is
+published to the portal over HiveMQ MQTT.
+1. Hardware architecture
+Phase 1 core parts wired to one ESP32 DevKit (ESP-WROOM-32). RGB LED is now enabled for state indication; the
+KY-037 microphone pins are reserved and not populated (BOM efficiency).
+2. Pin mapping
+GPIO
+Module
+Signal
+Supply
+Notes
+21
+OLED 0.96" (0x3C) +
+MPU (0x68)
+SDA
+3.3 V
+Shared I²C, 400 kHz, 20 ms timeout;
+module pull-ups only
+22
+OLED + MPU
+SCL
+3.3 V
+23
+MPU
+INT
+(optional)
+—
+Not required; polled
+16 / 17 / 4
+Rotary encoder HW-040
+CLK / DT /
+SW
+3.3 V
+ISR quadrature decode; SW =
+INPUT_PULLUP
+32 / 14 / 13
+Push buttons LEFT / OK /
+RIGHT
+to GND
+—
+INPUT_PULLUP, active LOW, 30 ms
+debounce
+34
+LDR module
+Analog S
+3.3 V
+ADC1_CH6; 100 kΩ pull-down for wire-cut
+detection
+36 (SP)
+PIR HC-SR501
+OUT
+5 V (V5)
+On-board 3.3 V regulator -> 3.3 V output
+
+PAGE 2
+TechQuest 2026 · Team 11 · Smart IoT Multi-Factor Safe Lock
+2
+GPIO
+Module
+Signal
+Supply
+Notes
+18
+SG90 servo
+PWM
+5 V (V5)
+LEDC ch0 / timer 0, 50 Hz; 0° locked, 90°
+unlocked
+19
+Passive buzzer
+PWM
+—
+LEDC ch2 / timer 1 (variable tone)
+25 / 26 / 27
+RGB LED KY-016
+R / G / B
+—
+LEDC ch4–6 / timers 2–3, 5 kHz, 220 Ω
+series
+33 / 35
+Mic KY-037 (reserved)
+AO / DO
+3.3 V
+ADC1; not populated
+All analog inputs are on ADC1 (GPIO 32–39) so Wi-Fi never blocks them. Strapping pins 0, 2, 5, 12, 15 and flash pins
+6–11 are unused.
+
+PAGE 3
+TechQuest 2026 · Team 11 · Smart IoT Multi-Factor Safe Lock
+3
+3. Board wiring (top view)
+
+PAGE 4
+TechQuest 2026 · Team 11 · Smart IoT Multi-Factor Safe Lock
+4
+4. Extra components schematic
+(A) 100 kΩ pull-down makes a pulled LDR wire read ~0 -> line fault. (B) 220 Ω per RGB colour. (C) 1000 µF bulk
+capacitor at the servo absorbs start-up current. (D) Buttons use internal pull-ups; no resistors.
+5. Power design: 5 V vs 3.3 V isolation
+• USB 5 V feeds two rails: V5 (through the board diode, ~4.7 V) powers only the servo and PIR; the 3V3
+regulator powers all logic modules. All grounds common.
+• No 5 V signal ever reaches a GPIO: PIR output is regulated to 3.3 V; I²C pull-ups are on the 3.3 V
+modules.
+• Brownout prevention: 1000 µF at the servo, servo PWM detached 500 ms after each move, latch never
+driven into a stall. Typical peak (Wi-Fi TX + servo move) ~600 mA, absorbed by the capacitor.
+
+PAGE 5
+TechQuest 2026 · Team 11 · Smart IoT Multi-Factor Safe Lock
+5
+6. Finite state machine
+Faults (shock, I²C, ADC) enter TAMPER_ALARM from any locked state. Rule: the new state is committed to NVS before
+the servo moves (unlock and relock); on alarm the servo locks immediately.
+Factor / timing
+Value
+PIN
+4 digits; encoder edits selected digit, LEFT/RIGHT move cursor, OK submits; selected digit
+shown, others masked *
+Ambient factor
+LDR average of 8 @ 20 ms; baseline calibrated at boot; T_high = baseline + 600, T_low =
+T_high - 200; must hold 500 ms
+Timeouts
+PIN inactivity 15 s (no failure); presence lost 30 s -> IDLE; ambient 10 s (failure);
+auto-relock 15 s
+Lockdown
+3 consecutive failures / shock > 1.85 g / wire cut -> TAMPER_ALARM 30 s, inputs
+disabled, siren, servo 0°
+7. Fault defense and surprise tasks (Hour 4)
+• I²C wire-cut watchdog: Wire.beginTransmission/endTransmission probe of 0x3C and 0x68 every 100
+ms; 2 consecutive NACKs -> fault (~200 ms).
+• ADC1 line supervision: raw < 10 or > 4085 for 3 samples at 20 ms -> fault (60 ms).
+• Shock: MPU sampled every 10 ms, DLPF ~184 Hz, alarm when total acceleration magnitude exceeds
+1.85 g. Motion ignored while UNLOCKED, 1 s after servo moves and 400 ms after a control is pressed. The
+board carries an MPU-6500-compatible chip (WHO_AM_I 0x70); firmware accepts 0x68 and 0x70.
+• (A) NVS power-loss recovery: Preferences.h stores safe_state, failed_attempts, tamper_alert. On boot
+NVS is read before the servo is driven; a stored UNLOCKED state is restored at 90° and a "power_restore"
+event is published over MQTT.
+• (B) Anti-bypass: a power cut during the 30 s alarm restores TAMPER_ALARM from NVS and restarts the
+full 30 s.
+• Every fault path reaches the 0° lock command well inside the 500 ms budget (worst blocking call: OLED
+page write ~25 ms).
+8. Telemetry
+MQTT broker.hivemq.com:1883, topic techquest2026/smartsafe/team-11/status, every 1 s and on
+each state change; Wi-Fi auto-reconnect every 5 s; the safe works fully offline.
+{"safe_state":"LOCKED","tamper_alert":false,"failed_attempts":0,"ambient_sensor_value":742,"servo_a
+ngle":0,"last_unlock_method":"none","topic":"techquest2026/smartsafe/team-11/status"}
+
+PAGE 6
+TechQuest 2026 · Team 11 · Smart IoT Multi-Factor Safe Lock
+6
+9. Component selection and decoy rejection
+Component
+Decision
+Engineering justification
+ESP32 DevKit
+Selected
+Wi-Fi + dual core; ADC1 for analog; LEDC timers for servo,
+buzzer, RGB
+Rotary encoder + 3 tactile
+buttons
+Selected
+Digital credential stage; 3.3 V pull-ups; software debounce
+LDR module
+Selected
+Analog environmental factor on ADC1 with hysteresis and line
+supervision
+PIR HC-SR501
+Selected
+Human presence gate; 5 V supply but 3.3 V regulated output
+MPU-6050 module
+(6500-compatible)
+Selected
+I²C shock/tamper sensing; shares bus with OLED
+OLED 0.96" SSD1306
+Selected
+I²C HMI, masked PIN, alarm cause and countdown
+SG90 servo (positional)
+Selected
+0°/90° latch on 5 V rail with bulk capacitor
+Passive buzzer
+Selected
+Multiple tones (click, success, error, siren)
+RGB LED
+Selected
+State colours: red idle, blue PIN, yellow ambient, green unlocked,
+red/blue alarm
+Active buzzer
+Rejected
+(decoy)
+Single fixed tone; cannot distinguish feedback from alarm
+Relay module
+Rejected
+(decoy)
+5 V coil; not needed for the latch
+HC-SR04 ultrasonic
+Rejected
+(decoy)
+5 V echo output would over-drive an ESP32 GPIO
+Continuous-rotation servo
+Rejected
+(decoy)
+No position control; cannot hold 0°/90°
+Analog sensor on ADC2 pins
+Rejected
+(decoy)
+ADC2 is unavailable while Wi-Fi is active
+TCRT5000 tracking module
+Rejected
+1–15 mm range; cannot detect a person
+10. Software architecture
+FreeRTOS tasks per subsystem; inputs only raise events, the FSM is the single writer of the safe state, outputs follow
+the shared snapshot. No delay() in task logic; all timing uses millis() deltas. Host unit tests cover the FSM and LDR filter.

@@ -1,0 +1,2006 @@
+
+FILE: TechQuest_SafeLock_Team20/README.md
+# TechQuest 2026 — Smart IoT Multi-Factor Safe Lock (Team 20: 7mada belganzabeel)
+
+**Board:** FireBeetle 2 ESP32-E V1.0 (`Tools -> Board -> FireBeetle 2 ESP32-E`)  
+**Display:** 0.96" I2C OLED (`SSD1306`, `128x64`, `0x3C`)  
+**Architecture:** Dual-Core FreeRTOS (`Core 1 = security_fsm`, `Core 0 = net_ota`), ESP-IDF Task Watchdog (`10 s`), Authorized Maintenance-Only ArduinoOTA, Official 5-Field HiveMQ MQTT Telemetry
+
+## File Ownership (Day 2 Individual Verification)
+| Member | Files Owned | Core Responsibility |
+|---|---|---|
+| **Member 1 (Firmware & FSM)** | `TechQuest_SafeLock_Team20.ino`, `buttons.h/.cpp`, `surprise.h/.cpp`, `config.h` | 6-state FSM, `millis()` 35 ms debouncing, NVS persistent lockout & tamper latch, authorized recovery, Task Watchdog, Hour 4 Surprise |
+| **Member 2 (Hardware & Faults)** | `sensors.h/.cpp`, `actuators.h/.cpp` | Shared I2C wire-cut watchdog (OLED `0x3C` + MPU6050 `0x68`), dual-path ADC1 supervision + hysteresis, 6-axis motion & stale-data detection, SG90 5V isolation & LEDC servo/buzzer |
+| **Member 3 (IoT, OTA & HMI)** | `oled_ui.h/.cpp`, `iot_ota.h/.cpp` | 0.96" OLED status UI (`7mada belganzabeel` header), Core 0 Wi-Fi/MQTT/Maintenance-OTA task, 1-slot Queue sync, 16-entry offline event ring buffer |
+
+## Local Configuration (`config.h`)
+- Wi-Fi credentials, unlock PIN, admin recovery/maintenance code, and OTA password are kept locally in `config.h` and never printed to Serial, OLED, MQTT, or public documentation.
+- Official MQTT Broker: `broker.hivemq.com:1883` | Topic: `techquest2026/smartsafe/team-20/status`
+- Optional HTTPS Fallback (`USE_HTTP_PUSH 0` by default): `POST https://techquest-portal-production.up.railway.app/api/telemetry/20` (ISRG Root X1 CA verified)
+
+## Required Libraries (Verified with ESP32 Arduino Core 3.3.12)
+- `Adafruit SSD1306` (`2.5.17`) + `Adafruit GFX Library` (`1.13.0`) + `Adafruit BusIO` (`1.17.4`)
+- `ESP32Servo` (`6.0.0`)
+- `PubSubClient` (`2.8`)
+- Built-in ESP32 Core `3.3.12`: `Wire`, `WiFi`, `ArduinoOTA`, `HTTPClient`, `WiFiClientSecure`, `Preferences`, `esp_task_wdt`
+
+
+FILE: TechQuest_SafeLock_Team20/TechQuest_SafeLock_Team20.ino
+// TechQuest_SafeLock_Team20.ino - TechQuest 2026 Smart IoT Multi-Factor Safe Lock
+// Team:  7mada belganzabeel (Team 20)
+// Board: FireBeetle 2 ESP32-E V1.0 (ESP32-WROOM-32E) | Display: 0.96" SSD1306 I2C OLED
+//
+// FreeRTOS Dual-Core Architecture:
+//   - Core 1 (security_fsm, priority 2, TWDT monitored): FSM, buttons, shared I2C watchdog
+//     (OLED + MPU6050), ADC1 dual-path, SG90 servo, passive buzzer, RGB LED, OLED HMI,
+//     Hour 4 Surprise A & B (Preferences.h NVS power-loss recovery & 30 s anti-bypass TAMPER_ALARM).
+//   - Core 0 (net_ota, priority 1, TWDT monitored): Wi-Fi backoff, HiveMQ MQTT (5-field JSON),
+//     offline event ring buffer, authorized maintenance-only ArduinoOTA, optional HTTPS.
+#include <Wire.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
+#include "config.h"
+#include "buttons.h"
+#include "sensors.h"
+#include "actuators.h"
+#include "oled_ui.h"
+#include "iot_ota.h"
+#include "surprise.h"
+
+enum class SafeState : uint8_t {
+  LOCKED,
+  PIN_ENTRY,
+  SENSOR_CHECK,
+  UNLOCKED,
+  LOCKOUT,
+  TAMPER_ALARM
+};
+
+static SafeState    state              = SafeState::LOCKED;
+static uint32_t     stateSinceMs       = 0;
+static uint32_t     lastActivityMs     = 0;
+static uint32_t     wrongPinUntilMs    = 0;
+static bool         wrongPinActive     = false;
+
+static bool         otaMaintActive     = false;
+static uint32_t     otaMaintSinceMs    = 0;
+static uint32_t     sensorCheckSeq     = 0;
+
+static uint8_t      entered[PIN_LEN];
+static uint8_t      enteredLen         = 0;
+
+static uint8_t      failedAttempts     = 0;
+static bool         tamperLatched      = false;
+static FaultCode    latchedFault       = FaultCode::NONE;
+static uint32_t     bootCount          = 0;
+static uint32_t     eventSeq           = 0;
+static uint32_t     lastFaultLatUs     = 0;
+
+static TaskHandle_t securityTaskHandle = nullptr;
+
+// ---------------------------------------------------------------- helpers
+static const char* stateName(SafeState s) {
+  switch (s) {
+    case SafeState::LOCKED:       return "LOCKED";
+    case SafeState::PIN_ENTRY:    return "PIN_ENTRY";
+    case SafeState::SENSOR_CHECK: return "SENSOR_CHECK";
+    case SafeState::UNLOCKED:     return "UNLOCKED";
+    case SafeState::LOCKOUT:      return "LOCKOUT";
+    case SafeState::TAMPER_ALARM: return "TAMPER_ALARM";
+  }
+  return "UNKNOWN";
+}
+
+static const char* portalState(SafeState s) {
+  if (s == SafeState::LOCKED && wrongPinActive) return "ACCESS_DENIED";
+  switch (s) {
+    case SafeState::LOCKED:       return "LOCKED";
+    case SafeState::PIN_ENTRY:    return "KEY_ENTRY";
+    case SafeState::SENSOR_CHECK: return "ANALOG_REQ";
+    case SafeState::UNLOCKED:     return "UNLOCKED";
+    case SafeState::LOCKOUT:      return "TAMPER_ALARM";
+    case SafeState::TAMPER_ALARM: return "TAMPER_ALARM";
+  }
+  return "LOCKED";
+}
+
+static const char* resetReasonStr(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:  return "POWERON";
+    case ESP_RST_SW:       return "SW_RESET";
+    case ESP_RST_PANIC:    return "PANIC";
+    case ESP_RST_INT_WDT:  return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    default:               return "OTHER";
+  }
+}
+
+static void clearPin() {
+  memset(entered, 0, sizeof(entered));
+  enteredLen = 0;
+}
+
+static bool appendPin(uint8_t digit) {
+  if (digit >= NUM_BTNS || enteredLen >= PIN_LEN) return false;
+  entered[enteredLen++] = digit;
+  return true;
+}
+
+static bool pinEquals(const uint8_t target[PIN_LEN]) {
+  if (enteredLen != PIN_LEN) return false;
+  for (uint8_t i = 0; i < PIN_LEN; i++) {
+    if (entered[i] != target[i]) return false;
+  }
+  return true;
+}
+
+static const char* currentFaultStr() {
+  if (state == SafeState::UNLOCKED && surpriseWasUnlockedRecovered()) {
+    return "NVS RECOVERED";
+  }
+  if (state == SafeState::TAMPER_ALARM) {
+    FaultCode live = activeFaultCode();
+    return (live != FaultCode::NONE) ? faultCodeToStr(live) : faultCodeToStr(latchedFault);
+  }
+  return faultReason();
+}
+
+static TelemetryPacket makePacket(bool urgent, const char* evType) {
+  if (urgent) eventSeq++;
+  TelemetryPacket pkt;
+  strncpy(pkt.safeState,   portalState(state), sizeof(pkt.safeState) - 1);
+  pkt.safeState[sizeof(pkt.safeState) - 1] = '\0';
+  strncpy(pkt.eventType,   evType ? evType : "TICK", sizeof(pkt.eventType) - 1);
+  pkt.eventType[sizeof(pkt.eventType) - 1] = '\0';
+  strncpy(pkt.faultReason, currentFaultStr(), sizeof(pkt.faultReason) - 1);
+  pkt.faultReason[sizeof(pkt.faultReason) - 1] = '\0';
+  pkt.tamper         = (state == SafeState::TAMPER_ALARM);
+  pkt.failedAttempts = failedAttempts;
+  pkt.ambient        = ambientValue();
+  pkt.servoAngle     = servoTargetAngle(); // Official 0 or 90 commanded target
+  pkt.eventSeq       = eventSeq;
+  return pkt;
+}
+
+static void exitMaintenanceMode() {
+  if (otaMaintActive) {
+    otaMaintActive = false;
+    iotOtaSetMaintenanceMode(false);
+    Serial.println("[OTA] Exited maintenance mode");
+  }
+}
+
+static void enter(SafeState next, uint32_t now, const char* evType) {
+  Serial.printf("[FSM] %s -> %s (%s)\n", stateName(state), stateName(next), evType ? evType : "");
+  if (next != SafeState::LOCKED) exitMaintenanceMode();
+
+  state          = next;
+  stateSinceMs   = now;
+  lastActivityMs = now;
+
+  switch (next) {
+    case SafeState::LOCKED:
+      clearPin();
+      tamperLatched = false;
+      latchedFault  = FaultCode::NONE;
+      surpriseClearRecoveryBanner();
+      servoMoveTo(SERVO_LOCKED);
+      buzzAlarm(false);
+      surprisePersist("LOCKED", failedAttempts, false, FaultCode::NONE);
+      break;
+
+    case SafeState::PIN_ENTRY:
+      clearPin();
+      wrongPinActive = false;
+      break;
+
+    case SafeState::SENSOR_CHECK:
+      clearPin();
+      wrongPinActive = false;
+      sensorCheckSeq = sensorsSampleSeq(); // Require fresh ADC1 sample after PIN passes
+      buzz(Tone::PIN_OK);
+      break;
+
+    case SafeState::UNLOCKED:
+      clearPin();
+      wrongPinActive = false;
+      tamperLatched  = false;
+      failedAttempts = 0;
+      servoMoveTo(SERVO_UNLOCKED);         // Command 90 deg (including NVS power-cut restore)
+      buzzAlarm(false);
+      buzz(Tone::SUCCESS);
+      // Surprise Challenge A: persist UNLOCKED state in NVS immediately
+      surprisePersist("UNLOCKED", 0, false, FaultCode::NONE);
+      break;
+
+    case SafeState::LOCKOUT:
+    case SafeState::TAMPER_ALARM:
+      state = SafeState::TAMPER_ALARM;
+      clearPin();
+      wrongPinActive = false;
+      tamperLatched  = true;
+      servoSlamLocked();                   // Fail-secure 0 deg immediately
+      buzzAlarm(true);                     // Pulsed alternating siren tones
+      if (latchedFault == FaultCode::NONE) {
+        FaultCode live = activeFaultCode();
+        latchedFault = (live != FaultCode::NONE) ? live : FaultCode::PERSISTED_TAMPER;
+      }
+      // Surprise Challenge B: persist TAMPER_ALARM + tamper_alert=true in NVS (anti-bypass)
+      surprisePersist("TAMPER_ALARM", failedAttempts, true, latchedFault);
+      if (lastFaultDetectUs() != 0) {
+        lastFaultLatUs = micros() - lastFaultDetectUs();
+        Serial.printf("[FAULT] %s | lock latency=%lu us\n",
+                      faultCodeToStr(latchedFault), (unsigned long)lastFaultLatUs);
+      }
+      break;
+  }
+
+  iotOtaSendSnapshot(makePacket(true, evType));
+}
+
+static void recordFailure(uint32_t now, const char* evType) {
+  if (failedAttempts < MAX_ATTEMPTS) failedAttempts++;
+  Serial.printf("[AUTH] failed attempt %u/%u\n", failedAttempts, MAX_ATTEMPTS);
+
+  if (failedAttempts >= MAX_ATTEMPTS) {
+    // Surprise Challenge B: 3 failed attempts trigger mandatory 30 s TAMPER_ALARM lockout
+    latchedFault = FaultCode::BRUTE_FORCE_3X;
+    enter(SafeState::TAMPER_ALARM, now, "BRUTE_FORCE_3X");
+  } else {
+    wrongPinActive  = true;
+    wrongPinUntilMs = now + WRONG_PIN_BANNER_MS;
+    enter(SafeState::LOCKED, now, evType); // Persists failed_attempts & publishes ACCESS_DENIED
+    buzz(Tone::FAIL);                      // Played after enter(LOCKED) so never cancelled
+  }
+}
+
+static uint32_t remainingSec(uint32_t now, uint32_t startMs, uint32_t durMs) {
+  uint32_t elapsed = now - startMs;
+  if (elapsed >= durMs) return 0;
+  return (durMs - elapsed + 999) / 1000;
+}
+
+static UiScreen currentUiScreen(const NetStatus& ns) {
+  if (ns.otaFlashing) return UiScreen::OTA_UPDATE;
+  if (otaMaintActive) return UiScreen::OTA_MAINT;
+  switch (state) {
+    case SafeState::LOCKED:       return wrongPinActive ? UiScreen::WRONG_PIN : UiScreen::LOCKED;
+    case SafeState::PIN_ENTRY:    return UiScreen::PIN_ENTRY;
+    case SafeState::SENSOR_CHECK: return UiScreen::VERIFYING_SENSOR;
+    case SafeState::UNLOCKED:     return UiScreen::ACCESS_GRANTED;
+    case SafeState::LOCKOUT:
+    case SafeState::TAMPER_ALARM: return UiScreen::TAMPER_ALARM;
+  }
+  return UiScreen::LOCKED;
+}
+
+static void configureTaskWatchdog() {
+  esp_task_wdt_config_t cfg = {
+    .timeout_ms     = WDT_TIMEOUT_MS,
+    .idle_core_mask = (1 << 0) | (1 << 1),
+    .trigger_panic  = true
+  };
+  esp_err_t err = esp_task_wdt_reconfigure(&cfg);
+  if (err == ESP_ERR_INVALID_STATE) err = esp_task_wdt_init(&cfg);
+  Serial.printf("[WDT] Configured %lus (%s)\n",
+                (unsigned long)(WDT_TIMEOUT_MS / 1000),
+                err == ESP_OK ? "OK" : "WARN");
+}
+
+// ---------------------------------------------------------------- Core 1 FreeRTOS Task
+static void securityTask(void*) {
+  esp_task_wdt_add(NULL);
+
+  uint32_t lastSnapMs = 0;
+  uint32_t lastDiagMs = 0;
+
+  for (;;) {
+    esp_task_wdt_reset();
+    uint32_t now = millis();
+
+    NetStatus ns;
+    iotOtaGetStatus(ns);
+
+    // 1. Active OTA flash write (maintenance mode only, servo locked at 0 deg)
+    if (ns.otaFlashing) {
+      servoSlamLocked();
+      buzzAlarm(false);
+      rgbSet(RgbColor::PURPLE);
+      UiView otaView = {
+        UiScreen::OTA_UPDATE, 0, failedAttempts, ambientValue(), false,
+        servoTargetAngle(), "OTA", ns.ipStr, ns.wifiUp, ns.mqttUp, 0, ns.otaPercent
+      };
+      oledUpdate(now, otaView, oledOnline());
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+
+    sensorsUpdate(now);
+    int key = buttonsPoll(now);
+    actuatorsUpdate(now);
+
+    // 2. Global tamper priority (wire cut / I2C NACK / ADC fault / >1.85g shock / tilt)
+    if ((wireFault() || motionDetected()) && state != SafeState::TAMPER_ALARM) {
+      latchedFault = activeFaultCode();
+      enter(SafeState::TAMPER_ALARM, now, "TAMPER");
+    }
+
+    // 3. Expire WRONG_PIN banner & restore live portal state to LOCKED
+    if (wrongPinActive && (int32_t)(now - wrongPinUntilMs) >= 0) {
+      wrongPinActive = false;
+      iotOtaSendSnapshot(makePacket(true, "LOCKED"));
+    }
+
+    // 4. Authorized OTA Maintenance Mode (from healthy LOCKED via ADMIN_CODE)
+    if (otaMaintActive) {
+      servoSlamLocked();
+      if (key >= 0 || (now - otaMaintSinceMs) >= OTA_MAINT_TIMEOUT_MS) {
+        exitMaintenanceMode();
+        buzz(Tone::CLICK);
+      }
+    } else {
+      // 5. Security FSM
+      switch (state) {
+        case SafeState::LOCKED:
+          if (key >= 0) {
+            enter(SafeState::PIN_ENTRY, now, "KEY_ENTRY");
+            appendPin((uint8_t)key);
+            buzz(Tone::CLICK);
+          }
+          break;
+
+        case SafeState::PIN_ENTRY:
+          if (key >= 0 && appendPin((uint8_t)key)) {
+            lastActivityMs = now;
+            buzz(Tone::CLICK);
+          }
+          if (enteredLen >= PIN_LEN) {
+            if (pinEquals(PIN_CODE)) {
+              enter(SafeState::SENSOR_CHECK, now, "PIN_OK");
+            } else if (pinEquals(ADMIN_CODE) && !wireFault() && !tamperLatched && failedAttempts < MAX_ATTEMPTS) {
+              clearPin();
+              servoSlamLocked();
+              enter(SafeState::LOCKED, now, "OTA_MAINT");
+              otaMaintActive  = true;
+              otaMaintSinceMs = now;
+              iotOtaSetMaintenanceMode(true);
+              buzz(Tone::PIN_OK);
+              Serial.println("[OTA] Authorized maintenance mode entered");
+            } else {
+              recordFailure(now, "WRONG_PIN");
+            }
+          } else if ((now - lastActivityMs) >= PIN_TIMEOUT_MS) {
+            enter(SafeState::LOCKED, now, "PIN_TIMEOUT");
+          }
+          break;
+
+        case SafeState::SENSOR_CHECK:
+          if (sensorsSampleSeq() != sensorCheckSeq && analogPass()) {
+            enter(SafeState::UNLOCKED, now, "UNLOCK");
+          } else if ((now - stateSinceMs) >= SENSOR_TIMEOUT_MS) {
+            recordFailure(now, "SENSOR_TIMEOUT");
+          }
+          break;
+
+        case SafeState::UNLOCKED:
+          if (key >= 0) {
+            enter(SafeState::LOCKED, now, "MANUAL_RELOCK");
+          } else if ((now - stateSinceMs) >= AUTO_RELOCK_MS) {
+            enter(SafeState::LOCKED, now, "AUTO_RELOCK");
+          }
+          break;
+
+        case SafeState::LOCKOUT:
+        case SafeState::TAMPER_ALARM:
+          // Surprise Challenge B:
+          // - Immediately locked at 0 deg, alternating siren active, ALL keypad buttons IGNORED
+          // - Mandatory 30-second lockout; auto-clears only after 30 s AND all wires are healthy
+          (void)key;
+          if ((now - stateSinceMs) >= TAMPER_LOCKOUT_MS && !wireFault()) {
+            Serial.println("[TAMPER] 30 s lockout complete & sensors healthy -> LOCKED");
+            sensorsClearMotion();
+            failedAttempts = 0;
+            enter(SafeState::LOCKED, now, "TAMPER_EXPIRED");
+          }
+          break;
+      }
+
+      surpriseUpdate(now);
+    }
+
+    // 6. Update OLED HMI & RGB LED module
+    uint32_t cd = 0;
+    if (otaMaintActive)                        cd = remainingSec(now, otaMaintSinceMs, OTA_MAINT_TIMEOUT_MS);
+    else if (state == SafeState::TAMPER_ALARM) cd = remainingSec(now, stateSinceMs, TAMPER_LOCKOUT_MS);
+    else if (state == SafeState::UNLOCKED)     cd = remainingSec(now, stateSinceMs, AUTO_RELOCK_MS);
+
+    UiScreen uiScr = currentUiScreen(ns);
+    UiView view = {
+      uiScr, enteredLen, failedAttempts, ambientValue(), analogPass(),
+      servoTargetAngle(), currentFaultStr(), ns.ipStr, ns.wifiUp, ns.mqttUp, cd, ns.otaPercent
+    };
+    oledUpdate(now, view, oledOnline());
+    digitalWrite(PIN_LED, state == SafeState::UNLOCKED ? HIGH : LOW);
+
+    switch (uiScr) {
+      case UiScreen::LOCKED:
+      case UiScreen::PIN_ENTRY:        rgbSet(RgbColor::BLUE);      break;
+      case UiScreen::VERIFYING_SENSOR: rgbSet(RgbColor::YELLOW);    break;
+      case UiScreen::ACCESS_GRANTED:   rgbSet(RgbColor::GREEN);     break;
+      case UiScreen::WRONG_PIN:
+      case UiScreen::LOCKOUT:          rgbSet(RgbColor::RED);       break;
+      case UiScreen::TAMPER_ALARM:     rgbSet(RgbColor::RED_BLINK); break;
+      case UiScreen::OTA_MAINT:
+      case UiScreen::OTA_UPDATE:       rgbSet(RgbColor::PURPLE);    break;
+    }
+
+    // 7. Periodic snapshot refresh to Core 0
+    if ((now - lastSnapMs) >= 250) {
+      lastSnapMs = now;
+      iotOtaSendSnapshot(makePacket(false, "TICK"));
+    }
+
+    // 8. Concise Serial diagnostics (every 10 s; never prints PINs or passwords)
+    if ((now - lastDiagMs) >= DIAG_HEARTBEAT_MS) {
+      lastDiagMs = now;
+      uint32_t secHw = uxTaskGetStackHighWaterMark(NULL);
+      Serial.printf(
+        "[DIAG] boot=%lu up=%lus heap=%lu stk=%lu/%lu st=%s fails=%u/%u adc=%d/%d oled=%s mpu=%s "
+        "wifi=%d(rc=%u) mqtt=%d(rc=%u) off=%u(buf=%u/%u,ovf=%u) fault=%s lat=%luus ota=%s\n",
+        (unsigned long)bootCount, (unsigned long)(now / 1000), (unsigned long)ESP.getFreeHeap(),
+        (unsigned long)secHw, (unsigned long)ns.netStackHighWater,
+        stateName(state), failedAttempts, MAX_ATTEMPTS,
+        ambientRawValue(), ambientValue(), oledOnline() ? "OK" : "ERR", mpuOnline() ? "OK" : "ERR",
+        ns.wifiUp ? 1 : 0, (unsigned)ns.wifiReconnects, ns.mqttUp ? 1 : 0, (unsigned)ns.mqttReconnects,
+        (unsigned)ns.offlineTotal, (unsigned)ns.offlineUsed, (unsigned)OFFLINE_BUF_CAPACITY,
+        (unsigned)ns.offlineOverflows, currentFaultStr(), (unsigned long)lastFaultLatUs,
+        ns.otaFlashing ? "FLASH" : (ns.otaRunning ? "MAINT" : "OFF"));
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(5)); // 200 Hz non-blocking tick
+  }
+}
+
+// ---------------------------------------------------------------- setup & loop
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, LOW);
+
+  // 1. Safe initial servo lock (0 deg) while hardware & NVS initialize
+  actuatorsBegin();
+  Serial.printf("\n[BOOT] %s (Team %s) | reset=%s\n",
+                TEAM_NAME, TEAM_NUMBER, resetReasonStr(esp_reset_reason()));
+
+  // 2. Configure application Task Watchdog (10 s)
+  configureTaskWatchdog();
+
+  // 3. Shared I2C bus (25 ms bounded timeout) + OLED + Buttons
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setTimeOut(I2C_TIMEOUT_MS);
+  oledBegin();
+  buttonsBegin();
+
+  // 4. Hour 4 Surprise A & B: Load persisted NVS state (safe_state, failed_attempts, tamper_alert)
+  PersistedVaultState saved;
+  surpriseBegin(saved);
+  failedAttempts = saved.failedAttempts;
+  bootCount      = saved.bootCount;
+
+  // 5. Startup sensor self-test
+  bool selfTestOk = sensorsBegin();
+  oledShowStartup(selfTestOk ? "Self-test OK" : "Sensor fault!");
+
+  // 6. Restore exact NVS state BEFORE starting Core 0 network task
+  uint32_t now = millis();
+  if (saved.tamperAlert || strcmp(saved.safeState, "TAMPER_ALARM") == 0 ||
+      failedAttempts >= MAX_ATTEMPTS || wireFault()) {
+    // Surprise B Anti-Bypass: immediately restore TAMPER_ALARM (30 s lockout, servo 0 deg)
+    latchedFault = wireFault() ? activeFaultCode() : saved.faultCode;
+    enter(SafeState::TAMPER_ALARM, now, "NVS_TAMPER_RESTORE");
+  } else if (strcmp(saved.safeState, "UNLOCKED") == 0) {
+    // Surprise A Power-Loss Recovery: automatically restore UNLOCKED (servo 90 deg, OLED UNLOCKED!)
+    enter(SafeState::UNLOCKED, now, "NVS_UNLOCKED_RECOVERY");
+  } else {
+    enter(SafeState::LOCKED, now, "BOOT_OK");
+  }
+
+  // 7. Launch FreeRTOS Tasks: Core 0 (Wi-Fi/MQTT/OTA) and Core 1 (Security FSM)
+  if (!iotOtaBegin(makePacket(false, "BOOT"))) {
+    Serial.println("[BOOT] Network task failed — local security active");
+  }
+
+  BaseType_t ok = xTaskCreatePinnedToCore(
+      securityTask, "security_fsm", 8192, nullptr, 2, &securityTaskHandle, 1);
+  if (ok != pdPASS) {
+    Serial.println("[BOOT] FATAL: Failed to create security_fsm task — holding fail-secure lock");
+    servoSlamLocked();
+  }
+}
+
+void loop() {
+  vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
+
+FILE: TechQuest_SafeLock_Team20/actuators.cpp
+// actuators.cpp - Member 2 (Hardware & Faults)
+// LEDC Timer 0 = SG90 Servo (GPIO 18), LEDC Timer 1 = Passive Buzzer (GPIO 19)
+// Digital RGB LED Module = GPIO 25 (R), GPIO 26 (G), GPIO 27 (B)
+#include <ESP32Servo.h>
+#include "actuators.h"
+#include "config.h"
+
+static Servo    servo;
+static ESP32PWM buzzer;
+static int      curAngle    = SERVO_LOCKED;
+static int      targetAngle = SERVO_LOCKED;
+static uint32_t lastStepMs  = 0;
+
+struct Note { uint16_t freq; uint16_t ms; };
+static const Note* seq       = nullptr;
+static uint8_t     seqLen    = 0;
+static uint8_t     seqIdx    = 0;
+static uint32_t    noteStart = 0;
+static bool        alarmOn   = false;
+
+static RgbColor rgbMode      = RgbColor::OFF;
+static uint32_t lastBlinkMs  = 0;
+static bool     blinkOn      = false;
+
+static const Note T_CLICK[]   = {{2200, 35}};
+static const Note T_PIN_OK[]  = {{1800, 70}, {0, 30}, {2400, 90}};
+static const Note T_SUCCESS[] = {{1500, 90}, {0, 30}, {2000, 90}, {0, 30}, {2600, 160}};
+static const Note T_FAIL[]    = {{420, 220}, {0, 60}, {300, 320}};
+static const Note T_LOCKOUT[] = {{320, 250}, {0, 80}, {260, 450}};
+static const Note T_FAULT[]   = {{2600, 150}, {900, 150}};
+
+static void writeRgbPins(bool r, bool g, bool b) {
+#if RGB_COMMON_ANODE
+  digitalWrite(PIN_RGB_R, r ? LOW : HIGH);
+  digitalWrite(PIN_RGB_G, g ? LOW : HIGH);
+  digitalWrite(PIN_RGB_B, b ? LOW : HIGH);
+#else
+  digitalWrite(PIN_RGB_R, r ? HIGH : LOW);
+  digitalWrite(PIN_RGB_G, g ? HIGH : LOW);
+  digitalWrite(PIN_RGB_B, b ? HIGH : LOW);
+#endif
+}
+
+static void applyRgb(RgbColor c) {
+  switch (c) {
+    case RgbColor::OFF:       writeRgbPins(false, false, false); break;
+    case RgbColor::BLUE:      writeRgbPins(false, false, true);  break;
+    case RgbColor::YELLOW:    writeRgbPins(true,  true,  false); break;
+    case RgbColor::GREEN:     writeRgbPins(false, true,  false); break;
+    case RgbColor::RED:       writeRgbPins(true,  false, false); break;
+    case RgbColor::RED_BLINK: writeRgbPins(blinkOn, false, false); break;
+    case RgbColor::PURPLE:    writeRgbPins(true,  false, true);  break;
+  }
+}
+
+static void setFreq(uint16_t f) {
+  if (f == 0) buzzer.write(0);
+  else        buzzer.writeTone(f);
+}
+
+static void startSeq(const Note* s, uint8_t len) {
+  seq = s; seqLen = len; seqIdx = 0; noteStart = millis();
+  setFreq(seq[0].freq);
+}
+
+void actuatorsBegin() {
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+
+  servo.setPeriodHertz(50);
+  servo.attach(PIN_SERVO, 500, 2400);
+  curAngle = targetAngle = SERVO_LOCKED;
+  servo.write(SERVO_LOCKED);    // Fail-secure 0 deg immediately on boot
+
+  buzzer.attachPin(PIN_BUZZER, 2000, 10);
+  buzzer.write(0);
+
+  pinMode(PIN_RGB_R, OUTPUT);
+  pinMode(PIN_RGB_G, OUTPUT);
+  pinMode(PIN_RGB_B, OUTPUT);
+  rgbSet(RgbColor::BLUE);
+}
+
+void actuatorsUpdate(uint32_t now) {
+  if (curAngle != targetAngle && (now - lastStepMs) >= SERVO_STEP_MS) {
+    lastStepMs = now;
+    curAngle += (targetAngle > curAngle) ? 1 : -1;
+    servo.write(curAngle);
+  }
+  if (seq && (now - noteStart) >= seq[seqIdx].ms) {
+    noteStart = now;
+    if (++seqIdx >= seqLen) {
+      if (alarmOn) seqIdx = 0;
+      else { seq = nullptr; setFreq(0); return; }
+    }
+    setFreq(seq[seqIdx].freq);
+  }
+  if (rgbMode == RgbColor::RED_BLINK && (now - lastBlinkMs) >= 200) {
+    lastBlinkMs = now;
+    blinkOn = !blinkOn;
+    writeRgbPins(blinkOn, false, false);
+  }
+}
+
+void servoMoveTo(int angle) { targetAngle = constrain(angle, 0, 180); }
+
+void servoSlamLocked() {
+  if (curAngle != SERVO_LOCKED || targetAngle != SERVO_LOCKED) {
+    curAngle = targetAngle = SERVO_LOCKED;
+    servo.write(SERVO_LOCKED);
+  }
+}
+
+int servoAngle()       { return curAngle; }
+int servoTargetAngle() { return targetAngle; }
+
+#define N_ELEMS(x) (sizeof(x) / sizeof((x)[0]))
+
+void buzz(Tone t) {
+  if (alarmOn) return; // Tamper siren cannot be overridden by normal sounds
+  switch (t) {
+    case Tone::CLICK:   startSeq(T_CLICK,   N_ELEMS(T_CLICK));   break;
+    case Tone::PIN_OK:  startSeq(T_PIN_OK,  N_ELEMS(T_PIN_OK));  break;
+    case Tone::SUCCESS: startSeq(T_SUCCESS, N_ELEMS(T_SUCCESS)); break;
+    case Tone::FAIL:    startSeq(T_FAIL,    N_ELEMS(T_FAIL));    break;
+    case Tone::LOCKOUT: startSeq(T_LOCKOUT, N_ELEMS(T_LOCKOUT)); break;
+    case Tone::FAULT:   startSeq(T_FAULT,   N_ELEMS(T_FAULT));   break;
+  }
+}
+
+void buzzAlarm(bool on) {
+  if (on == alarmOn) return;
+  alarmOn = on;
+  if (on) startSeq(T_FAULT, N_ELEMS(T_FAULT));
+  else    { seq = nullptr; setFreq(0); }
+}
+
+void rgbSet(RgbColor color) {
+  if (color == rgbMode && color != RgbColor::RED_BLINK) return;
+  rgbMode = color;
+  if (color == RgbColor::RED_BLINK) {
+    blinkOn = true;
+    lastBlinkMs = millis();
+  }
+  applyRgb(color);
+}
+
+
+FILE: TechQuest_SafeLock_Team20/actuators.h
+// actuators.h - Member 2 (Hardware & Faults)
+// SG90 servo (smooth ramp + fail-secure slam), 3-pin passive buzzer, and 4-pin RGB LED module
+#pragma once
+#include <Arduino.h>
+
+enum class Tone     : uint8_t { CLICK, PIN_OK, SUCCESS, FAIL, LOCKOUT, FAULT };
+enum class RgbColor : uint8_t { OFF, BLUE, YELLOW, GREEN, RED, RED_BLINK, PURPLE };
+
+void actuatorsBegin();
+void actuatorsUpdate(uint32_t now);
+
+void servoMoveTo(int angle);
+void servoSlamLocked();
+int  servoAngle();        // Current ramp pulse angle (degrees)
+int  servoTargetAngle();  // Commanded target angle: 0 (LOCKED) or 90 (UNLOCKED)
+
+void buzz(Tone t);
+void buzzAlarm(bool on);
+
+void rgbSet(RgbColor color);
+
+
+FILE: TechQuest_SafeLock_Team20/buttons.cpp
+// buttons.cpp - Member 1 (Firmware & FSM)
+#include "buttons.h"
+#include "config.h"
+
+struct BtnState {
+  bool     stable;
+  bool     lastRaw;
+  uint32_t changedAt;
+};
+
+static BtnState btns[NUM_BTNS];
+
+void buttonsBegin() {
+  uint32_t now = millis();
+  for (uint8_t i = 0; i < NUM_BTNS; i++) {
+    pinMode(BTN_PINS[i], INPUT_PULLUP);
+    bool pressed = (digitalRead(BTN_PINS[i]) == LOW);
+    btns[i] = {pressed, pressed, now};
+  }
+}
+
+int buttonsPoll(uint32_t now) {
+  int     firstPressed = BTN_NONE;
+  uint8_t pressCount   = 0;
+
+  for (uint8_t i = 0; i < NUM_BTNS; i++) {
+    bool raw = (digitalRead(BTN_PINS[i]) == LOW);
+    if (raw != btns[i].lastRaw) {
+      btns[i].lastRaw   = raw;
+      btns[i].changedAt = now;
+    }
+    if ((now - btns[i].changedAt) >= DEBOUNCE_MS && raw != btns[i].stable) {
+      btns[i].stable = raw;
+      if (raw) { // Falling edge (HIGH -> LOW): registers exactly once per press
+        if (pressCount == 0) firstPressed = i;
+        pressCount++;
+      }
+    }
+  }
+
+  return (pressCount > 1) ? BTN_MULTI_PRESS : firstPressed;
+}
+
+bool buttonHeld(uint8_t index) {
+  return (index < NUM_BTNS) && btns[index].stable;
+}
+
+
+FILE: TechQuest_SafeLock_Team20/buttons.h
+// buttons.h - Independent non-blocking software debouncing (INPUT_PULLUP, falling edge)
+#pragma once
+#include <Arduino.h>
+
+constexpr int BTN_NONE        = -1;
+constexpr int BTN_MULTI_PRESS = -2;
+
+void buttonsBegin();
+int  buttonsPoll(uint32_t now);   // 0..2 on single press, BTN_NONE, or BTN_MULTI_PRESS
+bool buttonHeld(uint8_t index);
+
+
+FILE: TechQuest_SafeLock_Team20/config.h
+// config.h - Central Configuration for TechQuest 2026 Smart IoT Multi-Factor Safe Lock
+// Board:   FireBeetle 2 ESP32-E V1.0 (ESP32-WROOM-32E)
+// Display: 0.96" I2C OLED (SSD1306, 128x64, addr 0x3C)
+// Team:    7mada belganzabeel (Team 20)
+#pragma once
+#include <Arduino.h>
+
+// ----------------------------- TEAM & NETWORK -----------------------------
+#define TEAM_NAME      "7mada belganzabeel"
+#define TEAM_ID        "team-20"
+#define TEAM_NUMBER    "20"
+
+#define WIFI_SSID      "Giza-Creativa"
+#define WIFI_PASS      "Cer@@cce$$44"
+
+#define MQTT_HOST      "broker.hivemq.com"
+#define MQTT_PORT      1883                 // Official public competition broker (unencrypted)
+#define MQTT_TOPIC     "techquest2026/smartsafe/team-20/status"
+
+// ArduinoOTA (authorized maintenance mode only — never active while unlocked)
+#define OTA_HOSTNAME   "smartsafe-team20"
+#define OTA_PASSWORD   "team20ota"
+
+// Optional Channel B (HTTPS Fallback): keep 0 unless lab firewall blocks TCP port 1883
+#define USE_HTTP_PUSH  0
+#define HTTP_URL       "https://techquest-portal-production.up.railway.app/api/telemetry/20"
+
+// ----------------------------- PIN MAP (FireBeetle 2 ESP32-E V1.0) --------
+// Shared I2C Bus: 0.96" SSD1306 OLED (0x3C) + MPU6050 (0x68)
+constexpr uint8_t PIN_SDA      = 21;        // FireBeetle SDA
+constexpr uint8_t PIN_SCL      = 22;        // FireBeetle SCL
+
+// 3 Pushbuttons (diagonal legs to GND, internal INPUT_PULLUP)
+constexpr uint8_t NUM_BTNS = 3;
+constexpr uint8_t BTN_PINS[NUM_BTNS] = {16, 17, 13};   // FireBeetle D11, D10, D7
+
+// Analog Environmental Factor (ADC1 only — ADC2 conflicts with Wi-Fi)
+constexpr uint8_t PIN_ANALOG   = 34;        // FireBeetle A2 (ADC1_CH6, input-only)
+
+// Actuators & Indicators
+constexpr uint8_t PIN_SERVO    = 18;        // FireBeetle SCK  (LEDC Timer 0; 5V rail + 470 uF cap)
+constexpr uint8_t PIN_BUZZER   = 19;        // FireBeetle MISO (LEDC Timer 1; 3-pin passive buzzer)
+constexpr uint8_t PIN_LED      = 2;         // FireBeetle D9   (Onboard LED)
+
+// 4-Pin RGB LED Module (R, G, B + GND or VCC)
+constexpr uint8_t PIN_RGB_R    = 25;        // FireBeetle D2
+constexpr uint8_t PIN_RGB_G    = 26;        // FireBeetle D3
+constexpr uint8_t PIN_RGB_B    = 27;        // FireBeetle D4
+#define RGB_COMMON_ANODE       0            // 0 = Common Cathode (4th pin -> GND), 1 = Common Anode (4th pin -> 3.3V)
+
+// ----------------------------- I2C DEVICES --------------------------------
+constexpr uint8_t  ADDR_OLED      = 0x3C;
+constexpr uint8_t  ADDR_MPU       = 0x68;   // AD0 -> GND
+constexpr uint16_t OLED_WIDTH     = 128;
+constexpr uint16_t OLED_HEIGHT    = 64;
+constexpr uint32_t I2C_CLOCK_HZ   = 400000;
+constexpr uint16_t I2C_TIMEOUT_MS = 25;     // Bounded per-transaction timeout (<= 250 ms worst-case cut)
+
+// ----------------------------- AUTHENTICATION -----------------------------
+// Button indices: 0 = B1 (GPIO16), 1 = B2 (GPIO17), 2 = B3 (GPIO13)
+constexpr uint8_t PIN_LEN = 4;
+constexpr uint8_t PIN_CODE[PIN_LEN]   = {0, 1, 2, 0};  // Unlock PIN: 1-2-3-1
+constexpr uint8_t ADMIN_CODE[PIN_LEN] = {2, 0, 2, 1};  // Admin Code: 3-1-3-2 (tamper clear & OTA maint)
+constexpr uint8_t MAX_ATTEMPTS        = 3;
+
+// Analog Factor Hysteresis (preserve calibrated values; tune via [DIAG] on bench)
+constexpr int ANALOG_ON      = 2500;        // Upper threshold (exceed to pass Factor 2)
+constexpr int ANALOG_OFF     = 2200;        // Lower threshold (drop below to clear Factor 2)
+// Official Line Supervision Bounds (evaluated on raw ADC1 before filtering)
+constexpr int ADC_FAULT_LOW  = 10;          // Wire cut (with 100k pull-down) or short to GND
+constexpr int ADC_FAULT_HIGH = 4085;        // Short to 3.3V rail
+
+// ----------------------------- SERVO (SG90) -------------------------------
+constexpr int      SERVO_LOCKED   = 0;
+constexpr int      SERVO_UNLOCKED = 90;
+constexpr uint32_t SERVO_STEP_MS  = 8;      // Smooth 1 deg / 8 ms (~720 ms sweep, prevents brownout)
+
+// ----------------------------- TIMING & RELIABILITY (ms) ------------------
+constexpr uint32_t DEBOUNCE_MS          = 35;
+constexpr uint32_t FAULT_POLL_MS        = 60;     // 2 misses x (60+50 ms) + 25 ms <= ~250 ms (< 500 ms)
+constexpr uint8_t  I2C_FAIL_LIMIT       = 2;
+constexpr uint32_t PIN_TIMEOUT_MS       = 10000;
+constexpr uint32_t SENSOR_TIMEOUT_MS    = 10000;
+constexpr uint32_t AUTO_RELOCK_MS       = 30000;  // 30 s open window (supports Jury USB power-cut test)
+constexpr uint32_t TAMPER_LOCKOUT_MS    = 30000;  // Mandatory 30 s TAMPER_ALARM lockout (Surprise B)
+constexpr uint32_t WRONG_PIN_BANNER_MS  = 1500;
+constexpr uint32_t OLED_REFRESH_MS      = 150;
+constexpr uint32_t TELEMETRY_MS         = 3000;   // Official 3-5 s periodic heartbeat
+constexpr uint32_t DIAG_HEARTBEAT_MS    = 10000;
+constexpr uint32_t OTA_MAINT_TIMEOUT_MS = 120000; // Auto-exit maintenance mode after 2 min idle
+constexpr uint32_t WDT_TIMEOUT_MS       = 10000;  // Application Task Watchdog (> 3 s network timeout)
+constexpr uint8_t  OFFLINE_BUF_CAPACITY = 16;     // Bounded offline event ring buffer
+
+// ----------------------------- MOTION TAMPER (MPU6050) --------------------
+// Surprise Challenge B: sharp shock/tilt (> 1.85g total accel on MPU6050)
+constexpr float   MOTION_SHOCK_TOTAL_G = 1.85f;   // Official Surprise B shock threshold (|a| > 1.85 g)
+constexpr float   MOTION_TILT_DEG      = 30.0f;   // Slow orientation tilt from baseline in degrees
+constexpr float   MOTION_GYRO_DPS      = 120.0f;  // Sharp angular rotation in deg/s
+constexpr uint8_t MOTION_CONFIRM_COUNT = 2;       // Consecutive polls for tilt/gyro (shock >1.85g is instant)
+constexpr uint8_t MPU_STALE_LIMIT      = 25;      // ~1.5 s identical 6-axis data -> invalid sensor
+
+
+FILE: TechQuest_SafeLock_Team20/iot_ota.cpp
+// iot_ota.cpp - Member 3 (IoT, Telemetry & OTA)
+// - Official 5-field JSON schema (no undocumented keys)
+// - Bounded FIFO ring buffer for offline security events (never replayed as live state)
+// - Authorized maintenance-only ArduinoOTA (end() outside maintenance -> blocked while UNLOCKED)
+// - Application Task Watchdog subscribed and fed on Core 0
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include <PubSubClient.h>
+#include <esp_task_wdt.h>
+#include "iot_ota.h"
+#include "config.h"
+#if USE_HTTP_PUSH
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#endif
+
+static WiFiClient    wifiClient;
+static PubSubClient  mqtt(wifiClient);
+static QueueHandle_t telemetryQueue = nullptr;
+static TaskHandle_t  netTaskHandle  = nullptr;
+
+static portMUX_TYPE  statusMux = portMUX_INITIALIZER_UNLOCKED;
+static NetStatus     netStatus = {false, false, false, false, 0, 0, 0, 0, 0, 0, 0, "0.0.0.0"};
+static bool          otaMaintRequested = false;
+
+// Bounded FIFO ring buffer (overwrite-oldest) for offline security events (no PINs stored)
+struct OfflineEvent {
+  uint32_t seq;
+  uint32_t uptimeMs;
+  char     eventType[16];
+  char     safeState[16];
+  bool     tamper;
+  uint8_t  failedAttempts;
+  char     faultReason[20];
+};
+static OfflineEvent offlineRing[OFFLINE_BUF_CAPACITY];
+static uint8_t      ringHead = 0; // next write slot
+static uint8_t      ringUsed = 0;
+
+static void recordOfflineEvent(const TelemetryPacket& p) {
+  portENTER_CRITICAL(&statusMux);
+  OfflineEvent& slot = offlineRing[ringHead];
+  slot.seq            = p.eventSeq;
+  slot.uptimeMs       = millis();
+  slot.tamper         = p.tamper;
+  slot.failedAttempts = p.failedAttempts;
+  strncpy(slot.eventType,   p.eventType,   sizeof(slot.eventType) - 1);
+  slot.eventType[sizeof(slot.eventType) - 1] = '\0';
+  strncpy(slot.safeState,   p.safeState,   sizeof(slot.safeState) - 1);
+  slot.safeState[sizeof(slot.safeState) - 1] = '\0';
+  strncpy(slot.faultReason, p.faultReason, sizeof(slot.faultReason) - 1);
+  slot.faultReason[sizeof(slot.faultReason) - 1] = '\0';
+
+  ringHead = (ringHead + 1) % OFFLINE_BUF_CAPACITY;
+  if (ringUsed < OFFLINE_BUF_CAPACITY) {
+    ringUsed++;
+  } else if (netStatus.offlineOverflows < 65535) {
+    netStatus.offlineOverflows++;
+  }
+  if (netStatus.offlineTotal < 65535) netStatus.offlineTotal++;
+  netStatus.offlineUsed = ringUsed;
+  portEXIT_CRITICAL(&statusMux);
+}
+
+// Strict official 5-field JSON payload (topic belongs in MQTT publish, not JSON body)
+static void buildOfficialJson(char* out, size_t n, const TelemetryPacket& p) {
+  uint8_t fails   = (p.failedAttempts > MAX_ATTEMPTS) ? MAX_ATTEMPTS : p.failedAttempts;
+  int     ambient = constrain(p.ambient, 0, 4095);
+  int     servo   = (p.servoAngle >= 45) ? SERVO_UNLOCKED : SERVO_LOCKED;
+  snprintf(out, n,
+    "{\"safe_state\":\"%s\",\"tamper_alert\":%s,\"failed_attempts\":%u,"
+    "\"ambient_sensor_value\":%d,\"servo_angle\":%d}",
+    p.safeState, p.tamper ? "true" : "false", fails, ambient, servo);
+}
+
+#if USE_HTTP_PUSH
+// ISRG Root X1 CA certificate (verified HTTPS for Railway portal)
+static const char* ISRG_ROOT_X1_CA =
+"-----BEGIN CERTIFICATE-----\n"
+"MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\n"
+"TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh\n"
+"cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4\n"
+"WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu\n"
+"ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY\n"
+"MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc\n"
+"h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+\n"
+"0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U\n"
+"A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW\n"
+"T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH\n"
+"B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC\n"
+"B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv\n"
+"KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn\n"
+"OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn\n"
+"jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw\n"
+"qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI\n"
+"rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV\n"
+"HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq\n"
+"hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL\n"
+"ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ\n"
+"3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK\n"
+"NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5\n"
+"ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur\n"
+"TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC\n"
+"jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc\n"
+"oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq\n"
+"4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA\n"
+"mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d\n"
+"emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n"
+"-----END CERTIFICATE-----\n";
+
+static bool httpPush(const char* json) {
+  esp_task_wdt_reset();
+  WiFiClientSecure tls;
+  tls.setCACert(ISRG_ROOT_X1_CA);
+  HTTPClient http;
+  http.setConnectTimeout(3000);
+  http.setTimeout(3000);
+  if (!http.begin(tls, HTTP_URL)) return false;
+  http.addHeader("Content-Type", "application/json");
+  int code = http.POST((uint8_t*)json, strlen(json));
+  http.end();
+  esp_task_wdt_reset();
+  Serial.printf("[HTTP] POST -> %d\n", code);
+  return (code >= 200 && code < 300);
+}
+#endif
+
+static void configureOtaCallbacks() {
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+
+  ArduinoOTA.onStart([]() {
+    portENTER_CRITICAL(&statusMux);
+    netStatus.otaFlashing = true;
+    netStatus.otaPercent  = 0;
+    portEXIT_CRITICAL(&statusMux);
+    esp_task_wdt_reset();
+    Serial.println("[OTA] Authorized flash starting (servo locked 0 deg)");
+  });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    uint8_t pct = (total > 0) ? (uint8_t)((progress * 100U) / total) : 0;
+    portENTER_CRITICAL(&statusMux);
+    netStatus.otaPercent = pct;
+    portEXIT_CRITICAL(&statusMux);
+    esp_task_wdt_reset();
+  });
+  ArduinoOTA.onEnd([]() {
+    portENTER_CRITICAL(&statusMux);
+    netStatus.otaPercent = 100;
+    portEXIT_CRITICAL(&statusMux);
+    Serial.println("[OTA] Complete, rebooting into secure state...");
+  });
+  ArduinoOTA.onError([](ota_error_t err) {
+    portENTER_CRITICAL(&statusMux);
+    netStatus.otaFlashing = false;
+    netStatus.otaPercent  = 0;
+    portEXIT_CRITICAL(&statusMux);
+    Serial.printf("[OTA] Error %u — safe remains locked\n", (unsigned)err);
+  });
+}
+
+static void networkOtaTask(void*) {
+  esp_task_wdt_add(NULL); // Register Core 0 network task with application Task Watchdog
+  configureOtaCallbacks();
+
+  uint32_t lastWifiTry   = 0;
+  uint32_t wifiBackoffMs = 2000;
+  uint32_t lastMqttTry   = 0;
+  uint32_t mqttBackoffMs = 2000;
+  uint32_t lastSendMs    = 0;
+  uint32_t lastSentSeq   = 0;
+  uint32_t lastLoggedSeq = 0;
+
+  bool wasWifiUp         = false;
+  bool everConnectedWifi = false;
+  bool wasMqttUp         = false;
+  bool everConnectedMqtt = false;
+  bool otaRunningLoc     = false;
+
+  char json[192];
+  char clientId[48];
+  snprintf(clientId, sizeof(clientId), "tq26-%s-%04X",
+           TEAM_ID, (uint16_t)(ESP.getEfuseMac() & 0xFFFF));
+
+  for (;;) {
+    esp_task_wdt_reset();
+    uint32_t now = millis();
+
+    // 1. Non-blocking Wi-Fi management with exponential backoff
+    bool curWifi = (WiFi.status() == WL_CONNECTED);
+    if (curWifi) {
+      wifiBackoffMs = 2000;
+      if (!wasWifiUp) {
+        String ip = WiFi.localIP().toString();
+        portENTER_CRITICAL(&statusMux);
+        if (everConnectedWifi && netStatus.wifiReconnects < 65535) netStatus.wifiReconnects++;
+        strncpy(netStatus.ipStr, ip.c_str(), sizeof(netStatus.ipStr) - 1);
+        netStatus.ipStr[sizeof(netStatus.ipStr) - 1] = '\0';
+        portEXIT_CRITICAL(&statusMux);
+        everConnectedWifi = true;
+        Serial.printf("[WiFi] Connected | IP=%s\n", ip.c_str());
+      }
+    } else {
+      if (wasWifiUp) Serial.println("[WiFi] Disconnected — local security continues");
+      if ((now - lastWifiTry) >= wifiBackoffMs) {
+        lastWifiTry = now;
+        WiFi.disconnect(false, false);
+        WiFi.begin(WIFI_SSID, WIFI_PASS);
+        Serial.printf("[WiFi] Connecting to %s (backoff %lus)...\n",
+                      WIFI_SSID, (unsigned long)(wifiBackoffMs / 1000));
+        wifiBackoffMs = min<uint32_t>(wifiBackoffMs * 2, 15000);
+      }
+    }
+    wasWifiUp = curWifi;
+
+    // 2. Authorized Maintenance-Only ArduinoOTA lifecycle
+    bool maintReq = false;
+    bool flashing = false;
+    portENTER_CRITICAL(&statusMux);
+    maintReq = otaMaintRequested;
+    flashing = netStatus.otaFlashing;
+    netStatus.wifiUp = curWifi;
+    netStatus.netStackHighWater = uxTaskGetStackHighWaterMark(NULL);
+    portEXIT_CRITICAL(&statusMux);
+
+    if (curWifi && maintReq) {
+      if (!otaRunningLoc) {
+        ArduinoOTA.begin();
+        otaRunningLoc = true;
+        portENTER_CRITICAL(&statusMux);
+        netStatus.otaRunning = true;
+        portEXIT_CRITICAL(&statusMux);
+        Serial.printf("[OTA] Maintenance enabled: host=%s.local ip=%s\n",
+                      OTA_HOSTNAME, WiFi.localIP().toString().c_str());
+      }
+      ArduinoOTA.handle();
+    } else if (otaRunningLoc && !flashing) {
+      ArduinoOTA.end();
+      otaRunningLoc = false;
+      portENTER_CRITICAL(&statusMux);
+      netStatus.otaRunning = false;
+      portEXIT_CRITICAL(&statusMux);
+      Serial.println("[OTA] Maintenance disabled");
+    }
+
+    if (flashing) {
+      vTaskDelay(pdMS_TO_TICKS(10));
+      continue;
+    }
+
+    // 3. MQTT connection with exponential backoff
+    if (curWifi && !mqtt.connected() && (now - lastMqttTry) >= mqttBackoffMs) {
+      lastMqttTry = now;
+      esp_task_wdt_reset();
+      bool ok = mqtt.connect(clientId);
+      esp_task_wdt_reset();
+      Serial.printf("[MQTT] Connect %s -> %s\n", clientId, ok ? "OK" : "FAIL");
+      mqttBackoffMs = ok ? 2000 : min<uint32_t>(mqttBackoffMs * 2, 15000);
+      if (ok) {
+        portENTER_CRITICAL(&statusMux);
+        if (everConnectedMqtt && netStatus.mqttReconnects < 65535) netStatus.mqttReconnects++;
+        portEXIT_CRITICAL(&statusMux);
+        everConnectedMqtt = true;
+      }
+    }
+
+    bool curMqtt = curWifi && mqtt.connected();
+    portENTER_CRITICAL(&statusMux);
+    netStatus.mqttUp = curMqtt;
+    portEXIT_CRITICAL(&statusMux);
+
+    if (curMqtt) {
+      mqtt.loop();
+      if (!wasMqttUp) {
+        // Force immediate latest-state sync on reconnect (never replay stale UNLOCKED)
+        lastSentSeq = 0;
+        portENTER_CRITICAL(&statusMux);
+        uint16_t offTot = netStatus.offlineTotal;
+        portEXIT_CRITICAL(&statusMux);
+        if (offTot > 0) {
+          Serial.printf("[MQTT] Reconnected — syncing latest state (%u offline events preserved)\n",
+                        (unsigned)offTot);
+        }
+      }
+    } else if (wasMqttUp) {
+      Serial.println("[MQTT] Disconnected");
+    }
+    wasMqttUp = curMqtt;
+
+    // 4. Peek latest state from Core 1 Queue & publish official 5-field JSON
+    TelemetryPacket pkt;
+    if (xQueuePeek(telemetryQueue, &pkt, 0) == pdTRUE) {
+      bool urgent      = (pkt.eventSeq != lastSentSeq);
+      bool duePeriodic = (now - lastSendMs) >= TELEMETRY_MS;
+
+      if (urgent || duePeriodic) {
+        if (curMqtt) {
+          buildOfficialJson(json, sizeof(json), pkt);
+          if (mqtt.publish(MQTT_TOPIC, json)) {
+            lastSendMs  = now;
+            lastSentSeq = pkt.eventSeq;
+          } else {
+            Serial.println("[MQTT] Publish failed");
+          }
+        }
+#if USE_HTTP_PUSH
+        else if (curWifi) {
+          buildOfficialJson(json, sizeof(json), pkt);
+          if (httpPush(json)) {
+            lastSendMs  = now;
+            lastSentSeq = pkt.eventSeq;
+          }
+        }
+#endif
+        else if (urgent && pkt.eventSeq != lastLoggedSeq) {
+          lastLoggedSeq = pkt.eventSeq;
+          recordOfflineEvent(pkt);
+        }
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+bool iotOtaBegin(const TelemetryPacket& initialPacket) {
+  telemetryQueue = xQueueCreate(1, sizeof(TelemetryPacket));
+  if (telemetryQueue == nullptr) {
+    Serial.println("[RTOS] FATAL: Failed to allocate telemetry queue");
+    return false;
+  }
+  xQueueOverwrite(telemetryQueue, &initialPacket);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(OTA_HOSTNAME);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(256);
+  mqtt.setSocketTimeout(3);
+
+  BaseType_t ok = xTaskCreatePinnedToCore(networkOtaTask, "net_ota", 8192, nullptr, 1, &netTaskHandle, 0);
+  if (ok != pdPASS) {
+    Serial.println("[RTOS] FATAL: Failed to create Core 0 net_ota task");
+    return false;
+  }
+  return true;
+}
+
+void iotOtaSendSnapshot(const TelemetryPacket& pkt) {
+  if (telemetryQueue != nullptr) {
+    xQueueOverwrite(telemetryQueue, &pkt);
+  }
+}
+
+void iotOtaSetMaintenanceMode(bool enable) {
+  portENTER_CRITICAL(&statusMux);
+  otaMaintRequested = enable;
+  portEXIT_CRITICAL(&statusMux);
+}
+
+void iotOtaGetStatus(NetStatus& out) {
+  portENTER_CRITICAL(&statusMux);
+  out = netStatus;
+  portEXIT_CRITICAL(&statusMux);
+}
+
+void iotOtaDumpOfflineLog() {
+  portENTER_CRITICAL(&statusMux);
+  uint8_t count = ringUsed;
+  uint8_t start = (ringHead + OFFLINE_BUF_CAPACITY - count) % OFFLINE_BUF_CAPACITY;
+  OfflineEvent copy[OFFLINE_BUF_CAPACITY];
+  for (uint8_t i = 0; i < count; i++) {
+    copy[i] = offlineRing[(start + i) % OFFLINE_BUF_CAPACITY];
+  }
+  portEXIT_CRITICAL(&statusMux);
+
+  Serial.printf("[OFFLINE LOG] %u/%u entries:\n", (unsigned)count, (unsigned)OFFLINE_BUF_CAPACITY);
+  for (uint8_t i = 0; i < count; i++) {
+    Serial.printf("  #%lu t=%lus ev=%s st=%s tamp=%d fails=%u fault=%s\n",
+                  (unsigned long)copy[i].seq, (unsigned long)(copy[i].uptimeMs / 1000),
+                  copy[i].eventType, copy[i].safeState, copy[i].tamper ? 1 : 0,
+                  copy[i].failedAttempts, copy[i].faultReason);
+  }
+}
+
+
+FILE: TechQuest_SafeLock_Team20/iot_ota.h
+// iot_ota.h - Member 3 (IoT, Telemetry & OTA)
+// FreeRTOS Core 0 Task: Wi-Fi + HiveMQ MQTT + Authorized Maintenance ArduinoOTA + Offline Ring Buffer
+// Official 5-field JSON schema; strict thread-safe cross-core synchronization via Queue + portMUX.
+#pragma once
+#include <Arduino.h>
+
+struct TelemetryPacket {
+  char     safeState[16];    // LOCKED | KEY_ENTRY | ANALOG_REQ | UNLOCKED | ACCESS_DENIED | TAMPER_ALARM
+  char     eventType[16];    // e.g. BOOT, PIN, WRONG_PIN, UNLOCK, RELOCK, LOCKOUT, TAMPER, RECOVERY
+  char     faultReason[20];  // Diagnostic fault reason (kept out of official 5-field JSON)
+  bool     tamper;
+  uint8_t  failedAttempts;   // 0..3
+  int      ambient;          // 0..4095
+  int      servoAngle;       // Commanded target: 0 or 90
+  uint32_t eventSeq;         // Incremented on urgent events for guaranteed publish / offline log
+};
+
+struct NetStatus {
+  bool     wifiUp;
+  bool     mqttUp;
+  bool     otaRunning;       // ArduinoOTA listener active (authorized maintenance only)
+  bool     otaFlashing;      // Active flash write in progress
+  uint8_t  otaPercent;
+  uint16_t wifiReconnects;
+  uint16_t mqttReconnects;
+  uint16_t offlineTotal;     // Total security events recorded while disconnected
+  uint8_t  offlineUsed;      // Current entries in ring buffer (0..OFFLINE_BUF_CAPACITY)
+  uint16_t offlineOverflows; // Overwrite-oldest drops when buffer full
+  uint32_t netStackHighWater;
+  char     ipStr[16];
+};
+
+bool iotOtaBegin(const TelemetryPacket& initialPacket);
+void iotOtaSendSnapshot(const TelemetryPacket& pkt);
+void iotOtaSetMaintenanceMode(bool enable);
+void iotOtaGetStatus(NetStatus& out);
+void iotOtaDumpOfflineLog();
+
+
+FILE: TechQuest_SafeLock_Team20/oled_ui.cpp
+// oled_ui.cpp - Member 3 (IoT & Local HMI)
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include "oled_ui.h"
+#include "config.h"
+
+static Adafruit_SSD1306 oled(OLED_WIDTH, OLED_HEIGHT, &Wire, -1);
+
+static uint32_t lastDrawMs    = 0;
+static bool     wasOnline     = false;
+static bool     forceRedraw   = true;
+
+static UiScreen prevScreen    = (UiScreen)255;
+static uint8_t  prevPin       = 255;
+static uint8_t  prevAttempts  = 255;
+static int      prevAmbient   = -9999;
+static bool     prevAnalogOk  = false;
+static int      prevServo     = -1;
+static bool     prevWifi      = false;
+static bool     prevMqtt      = false;
+static uint32_t prevCountdown = 999999;
+static uint8_t  prevOtaPct    = 255;
+static char     prevFault[24] = "";
+static char     prevIp[16]    = "";
+
+static const char* titleFor(UiScreen s) {
+  switch (s) {
+    case UiScreen::LOCKED:           return "LOCKED";
+    case UiScreen::PIN_ENTRY:        return "PIN ENTRY";
+    case UiScreen::VERIFYING_SENSOR: return "SENSOR";
+    case UiScreen::ACCESS_GRANTED:   return "UNLOCKED!";
+    case UiScreen::WRONG_PIN:        return "WRONG PIN";
+    case UiScreen::LOCKOUT:          return "LOCKOUT";
+    case UiScreen::TAMPER_ALARM:     return "TAMPER!";
+    case UiScreen::OTA_MAINT:        return "OTA MAINT";
+    case UiScreen::OTA_UPDATE:       return "OTA FLASH";
+  }
+  return "SAFE";
+}
+
+void oledBegin() {
+  wasOnline = oled.begin(SSD1306_SWITCHCAPVCC, ADDR_OLED);
+  if (wasOnline) {
+    oled.setTextColor(SSD1306_WHITE);
+    oled.setTextWrap(false);
+    oledShowStartup("Booting...");
+  }
+}
+
+void oledShowStartup(const char* statusLine) {
+  if (!wasOnline) return;
+  oled.clearDisplay();
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  oled.print(TEAM_NAME);
+  oled.drawFastHLine(0, 10, OLED_WIDTH, SSD1306_WHITE);
+
+  oled.setTextSize(2);
+  oled.setCursor(4, 18);
+  oled.print("SMART SAFE");
+
+  oled.setTextSize(1);
+  oled.setCursor(0, 42);
+  oled.print("Team 20 | FreeRTOS+OTA");
+  oled.setCursor(0, 54);
+  oled.print(statusLine ? statusLine : "Starting...");
+  oled.display();
+  forceRedraw = true;
+}
+
+void oledUpdate(uint32_t now, const UiView& v, bool online) {
+  if (!online) { wasOnline = false; return; }
+  if (!wasOnline) {
+    wasOnline = oled.begin(SSD1306_SWITCHCAPVCC, ADDR_OLED);
+    if (!wasOnline) return;
+    oled.setTextColor(SSD1306_WHITE);
+    oled.setTextWrap(false);
+    forceRedraw = true;
+  }
+
+  if ((now - lastDrawMs) < OLED_REFRESH_MS) return;
+  lastDrawMs = now;
+
+  const char* fTxt  = v.faultText ? v.faultText : "OK";
+  const char* ipTxt = v.ipText    ? v.ipText    : "0.0.0.0";
+  bool changed = forceRedraw ||
+                 (v.screen != prevScreen) || (v.pinEntered != prevPin) ||
+                 (v.failedAttempts != prevAttempts) || (abs(v.ambient - prevAmbient) >= 4) ||
+                 (v.analogOk != prevAnalogOk) || (v.servoCmd != prevServo) ||
+                 (v.wifiUp != prevWifi) || (v.mqttUp != prevMqtt) ||
+                 (v.countdownS != prevCountdown) || (v.otaPercent != prevOtaPct) ||
+                 (strncmp(prevFault, fTxt, sizeof(prevFault) - 1) != 0) ||
+                 (strncmp(prevIp, ipTxt, sizeof(prevIp) - 1) != 0);
+  if (!changed) return;
+
+  oled.clearDisplay();
+
+  // Permanent header: 7mada belganzabeel (18 chars = 108 px) + W (114) + M (122)
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  oled.print(TEAM_NAME);
+  oled.setCursor(114, 0);
+  oled.print(v.wifiUp ? "W" : "-");
+  oled.setCursor(122, 0);
+  oled.print(v.mqttUp ? "M" : "-");
+  oled.drawFastHLine(0, 10, OLED_WIDTH, SSD1306_WHITE);
+
+  // Main state title (max 9 chars * 12 px = 108 px <= 128 px)
+  oled.setTextSize(2);
+  oled.setCursor(0, 14);
+  oled.print(titleFor(v.screen));
+
+  // Middle region
+  oled.setCursor(0, 34);
+  if (v.screen == UiScreen::OTA_UPDATE) {
+    oled.printf("%u%%", (unsigned)v.otaPercent);
+  } else if (v.screen == UiScreen::OTA_MAINT) {
+    oled.setTextSize(1);
+    oled.printf("IP: %.16s", ipTxt);
+    oled.setCursor(0, 44);
+    oled.printf("Key=Exit  T:%lus", (unsigned long)v.countdownS);
+  } else if (v.screen == UiScreen::TAMPER_ALARM) {
+    // Surprise B: keypad buttons ignored during mandatory 30s lockout -> show countdown
+    if (v.countdownS > 0) oled.printf("LOCK %lus", (unsigned long)v.countdownS);
+    else                  oled.print("FIX WIRE!");
+  } else if (v.screen == UiScreen::LOCKED || v.screen == UiScreen::PIN_ENTRY) {
+    for (uint8_t i = 0; i < PIN_LEN; i++) oled.print(i < v.pinEntered ? "* " : "_ ");
+  } else if (v.screen == UiScreen::VERIFYING_SENSOR) {
+    oled.setTextSize(1);
+    oled.printf("LDR: %4d  %s", v.ambient, v.analogOk ? "PASS" : "WAIT");
+    oled.setCursor(0, 44);
+    oled.print("Trigger light now");
+  } else if (v.countdownS > 0) {
+    oled.printf("%lus", (unsigned long)v.countdownS);
+  } else if (v.screen == UiScreen::WRONG_PIN) {
+    oled.setTextSize(1);
+    oled.printf("Attempts: %u/%u", v.failedAttempts, MAX_ATTEMPTS);
+  }
+
+  // Footer
+  oled.setTextSize(1);
+  oled.setCursor(0, 55);
+  if (v.screen == UiScreen::TAMPER_ALARM) {
+    oled.printf("! %.19s", fTxt);
+  } else if (v.screen == UiScreen::ACCESS_GRANTED && strcmp(fTxt, "NVS RECOVERED") == 0) {
+    oled.print("NVS POWER-CUT OK!");
+  } else if (v.screen == UiScreen::OTA_MAINT || v.screen == UiScreen::OTA_UPDATE) {
+    oled.print("SAFE LOCKED (0 deg)");
+  } else {
+    oled.printf("F:%u/%u ADC:%4d S:%d", v.failedAttempts, MAX_ATTEMPTS, v.ambient, v.servoCmd);
+  }
+
+  oled.display();
+
+  forceRedraw   = false;
+  prevScreen    = v.screen;
+  prevPin       = v.pinEntered;
+  prevAttempts  = v.failedAttempts;
+  prevAmbient   = v.ambient;
+  prevAnalogOk  = v.analogOk;
+  prevServo     = v.servoCmd;
+  prevWifi      = v.wifiUp;
+  prevMqtt      = v.mqttUp;
+  prevCountdown = v.countdownS;
+  prevOtaPct    = v.otaPercent;
+  strncpy(prevFault, fTxt, sizeof(prevFault) - 1);
+  prevFault[sizeof(prevFault) - 1] = '\0';
+  strncpy(prevIp, ipTxt, sizeof(prevIp) - 1);
+  prevIp[sizeof(prevIp) - 1] = '\0';
+}
+
+
+FILE: TechQuest_SafeLock_Team20/oled_ui.h
+// oled_ui.h - Member 3 (IoT & Local HMI)
+// 0.96" SSD1306 128x64 I2C OLED display with permanent team header & auto-reconnect
+#pragma once
+#include <Arduino.h>
+
+enum class UiScreen : uint8_t {
+  LOCKED,
+  PIN_ENTRY,
+  VERIFYING_SENSOR,
+  ACCESS_GRANTED,
+  WRONG_PIN,
+  LOCKOUT,
+  TAMPER_ALARM,
+  OTA_MAINT,
+  OTA_UPDATE
+};
+
+struct UiView {
+  UiScreen    screen;
+  uint8_t     pinEntered;
+  uint8_t     failedAttempts;
+  int         ambient;
+  bool        analogOk;
+  int         servoCmd;
+  const char* faultText;
+  const char* ipText;
+  bool        wifiUp;
+  bool        mqttUp;
+  uint32_t    countdownS;
+  uint8_t     otaPercent;
+};
+
+void oledBegin();
+void oledShowStartup(const char* statusLine);
+void oledUpdate(uint32_t now, const UiView& v, bool online);
+
+
+FILE: TechQuest_SafeLock_Team20/sensors.cpp
+// sensors.cpp - Member 2 (Hardware & Faults)
+// Non-blocking runtime recalibration, stale-data detection, smoothed tilt + raw shock/gyro,
+// shared I2C watchdog for OLED (0x3C) + MPU6050 (0x68), dual-path ADC1 supervision.
+#include <Wire.h>
+#include <math.h>
+#include "sensors.h"
+#include "config.h"
+
+static uint32_t  lastPollMs     = 0;
+static uint32_t  sampleSeq      = 0;
+static uint8_t   oledMissCount  = 0;
+static uint8_t   mpuMissCount   = 0;
+static bool      oledOk         = false;
+static bool      mpuOk          = false;
+static bool      mpuInvalidData = false;
+static bool      adcOk          = true;
+
+static int       adcRaw         = 0;
+static int       adcFiltered    = 0;
+static bool      passLatch      = false;
+
+static bool      motionLatched  = false;
+static FaultCode motionCode     = FaultCode::NONE;
+static uint8_t   motionConfirm  = 0;
+static uint32_t  faultDetectUs  = 0;
+
+// Baseline gravity vector (g), EMA-smoothed accel for slow tilt, gyro bias (deg/s)
+static float baseAx = 0.0f, baseAy = 0.0f, baseAz = 1.0f, baseMag = 1.0f;
+static float filtAx = 0.0f, filtAy = 0.0f, filtAz = 1.0f;
+static float biasGx = 0.0f, biasGy = 0.0f, biasGz = 0.0f;
+
+// Stale/frozen MPU6050 detection
+static int16_t prevRaw[6] = {0, 0, 0, 0, 0, 0};
+static uint8_t staleCount = 0;
+
+// Non-blocking runtime baseline re-calibration after authorized recovery
+static bool    recalActive = false;
+static uint8_t recalCount  = 0;
+static float   recalSumA[3] = {0, 0, 0};
+static float   recalSumG[3] = {0, 0, 0};
+
+static bool i2cProbe(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+static bool mpuWriteReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(ADDR_MPU);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+static bool mpuConfigure() {
+  if (!mpuWriteReg(0x6B, 0x00)) return false; // Wake up
+  if (!mpuWriteReg(0x1A, 0x03)) return false; // DLPF ~44 Hz
+  if (!mpuWriteReg(0x1B, 0x00)) return false; // Gyro +/-250 deg/s
+  if (!mpuWriteReg(0x1C, 0x00)) return false; // Accel +/-2 g
+  return true;
+}
+
+static bool mpuReadAll(float &ax, float &ay, float &az,
+                       float &gx, float &gy, float &gz,
+                       int16_t rawOut[6]) {
+  Wire.beginTransmission(ADDR_MPU);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)ADDR_MPU, 14) != 14) return false;
+
+  rawOut[0] = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawOut[1] = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawOut[2] = (int16_t)((Wire.read() << 8) | Wire.read());
+  (void)Wire.read(); (void)Wire.read();
+  rawOut[3] = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawOut[4] = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawOut[5] = (int16_t)((Wire.read() << 8) | Wire.read());
+
+  if ((rawOut[0] == 0 && rawOut[1] == 0 && rawOut[2] == 0) ||
+      (rawOut[0] == -1 && rawOut[1] == -1 && rawOut[2] == -1)) {
+    return false;
+  }
+
+  ax = rawOut[0] / 16384.0f; ay = rawOut[1] / 16384.0f; az = rawOut[2] / 16384.0f;
+  gx = rawOut[3] / 131.0f;   gy = rawOut[4] / 131.0f;   gz = rawOut[5] / 131.0f;
+  return true;
+}
+
+static bool mpuCalibrateStartup() {
+  float sumAx = 0, sumAy = 0, sumAz = 0;
+  float sumGx = 0, sumGy = 0, sumGz = 0;
+  uint8_t valid = 0;
+  int16_t raw[6];
+
+  for (uint8_t i = 0; i < 16; i++) {
+    float ax, ay, az, gx, gy, gz;
+    if (mpuReadAll(ax, ay, az, gx, gy, gz, raw)) {
+      sumAx += ax; sumAy += ay; sumAz += az;
+      sumGx += gx; sumGy += gy; sumGz += gz;
+      valid++;
+    }
+    vTaskDelay(pdMS_TO_TICKS(5)); // Setup only
+  }
+  if (valid < 8) return false;
+
+  baseAx = filtAx = sumAx / valid;
+  baseAy = filtAy = sumAy / valid;
+  baseAz = filtAz = sumAz / valid;
+  baseMag = sqrtf(baseAx * baseAx + baseAy * baseAy + baseAz * baseAz);
+  if (baseMag < 0.2f) baseMag = 1.0f;
+
+  biasGx = sumGx / valid;
+  biasGy = sumGy / valid;
+  biasGz = sumGz / valid;
+  return true;
+}
+
+bool sensorsBegin() {
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_ANALOG, ADC_11db);
+
+  adcRaw      = analogRead(PIN_ANALOG);
+  adcFiltered = adcRaw;
+  adcOk       = (adcRaw >= ADC_FAULT_LOW && adcRaw <= ADC_FAULT_HIGH);
+  passLatch   = adcOk && (adcFiltered > ANALOG_ON);
+
+  oledOk = i2cProbe(ADDR_OLED);
+  Serial.printf("[SELF-TEST] OLED(0x%02X): %s\n", ADDR_OLED, oledOk ? "OK" : "MISSING");
+
+  mpuOk = i2cProbe(ADDR_MPU);
+  if (mpuOk) {
+    Wire.beginTransmission(ADDR_MPU);
+    Wire.write(0x75);
+    if (Wire.endTransmission(false) == 0 && Wire.requestFrom((int)ADDR_MPU, 1) == 1) {
+      Serial.printf("[SELF-TEST] MPU6050(0x%02X): OK (WHO_AM_I=0x%02X)\n", ADDR_MPU, Wire.read());
+    }
+    if (mpuConfigure()) {
+      vTaskDelay(pdMS_TO_TICKS(30));
+      if (!mpuCalibrateStartup()) { mpuInvalidData = true; mpuOk = false; }
+    } else {
+      mpuOk = false;
+    }
+  } else {
+    Serial.printf("[SELF-TEST] MPU6050(0x%02X): MISSING\n", ADDR_MPU);
+  }
+
+  Serial.printf("[SELF-TEST] ADC1(GPIO%u): raw=%d (%s)\n", PIN_ANALOG, adcRaw, adcOk ? "OK" : "FAULT");
+  return oledOk && mpuOk && adcOk;
+}
+
+void sensorsUpdate(uint32_t now) {
+  if ((now - lastPollMs) < FAULT_POLL_MS) return;
+  lastPollMs = now;
+  sampleSeq++;
+
+  bool prevWireFault = wireFault();
+
+  // 1. ADC1 Dual-Path: Raw for instant line fault, EMA for stable hysteresis
+  adcRaw = analogRead(PIN_ANALOG);
+  adcOk  = (adcRaw >= ADC_FAULT_LOW && adcRaw <= ADC_FAULT_HIGH);
+  if (adcOk) {
+    adcFiltered = (adcFiltered * 3 + adcRaw) / 4;
+    if (!passLatch && adcFiltered > ANALOG_ON)  passLatch = true;
+    if ( passLatch && adcFiltered < ANALOG_OFF) passLatch = false;
+  } else {
+    passLatch = false;
+  }
+
+  // 2. OLED I2C Wire-Cut Watchdog
+  if (i2cProbe(ADDR_OLED)) {
+    oledMissCount = 0;
+    oledOk        = true;
+  } else {
+    if (oledMissCount < 250) oledMissCount++;
+    if (oledMissCount >= I2C_FAIL_LIMIT) oledOk = false;
+  }
+
+  // 3. MPU6050 I2C Watchdog + Stale-Data Check + 6-Axis Motion Tamper
+  bool ack = i2cProbe(ADDR_MPU);
+  float ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0;
+  int16_t raw[6] = {0, 0, 0, 0, 0, 0};
+  bool readOk = ack && mpuReadAll(ax, ay, az, gx, gy, gz, raw);
+
+  if (readOk) {
+    // Check if all 6 raw registers are bit-for-bit frozen
+    bool identical = true;
+    for (int i = 0; i < 6; i++) {
+      if (raw[i] != prevRaw[i]) identical = false;
+      prevRaw[i] = raw[i];
+    }
+    if (identical) {
+      if (staleCount < 250) staleCount++;
+      if (staleCount >= MPU_STALE_LIMIT) readOk = false;
+    } else {
+      staleCount = 0;
+    }
+  }
+
+  if (readOk) {
+    bool wasDown   = !mpuOk;
+    mpuMissCount   = 0;
+    mpuInvalidData = false;
+    mpuOk          = true;
+    if (wasDown) mpuConfigure();
+
+    // Non-blocking runtime baseline re-calibration after authorized recovery
+    if (recalActive) {
+      recalSumA[0] += ax; recalSumA[1] += ay; recalSumA[2] += az;
+      recalSumG[0] += gx; recalSumG[1] += gy; recalSumG[2] += gz;
+      if (++recalCount >= 8) {
+        baseAx = filtAx = recalSumA[0] / 8.0f;
+        baseAy = filtAy = recalSumA[1] / 8.0f;
+        baseAz = filtAz = recalSumA[2] / 8.0f;
+        baseMag = sqrtf(baseAx * baseAx + baseAy * baseAy + baseAz * baseAz);
+        if (baseMag < 0.2f) baseMag = 1.0f;
+        biasGx = recalSumG[0] / 8.0f;
+        biasGy = recalSumG[1] / 8.0f;
+        biasGz = recalSumG[2] / 8.0f;
+        recalActive = false;
+      }
+      return;
+    }
+
+    // Surprise B: sharp shock (|a| > 1.85 g instant), slow tilt (> 30 deg), or sharp gyro
+    float aMag = sqrtf(ax * ax + ay * ay + az * az);
+
+    filtAx = 0.7f * filtAx + 0.3f * ax;
+    filtAy = 0.7f * filtAy + 0.3f * ay;
+    filtAz = 0.7f * filtAz + 0.3f * az;
+    float fMag = sqrtf(filtAx * filtAx + filtAy * filtAy + filtAz * filtAz);
+
+    float tiltDeg = 0.0f;
+    if (fMag > 0.2f && baseMag > 0.2f) {
+      float cosT = constrain((filtAx * baseAx + filtAy * baseAy + filtAz * baseAz) / (fMag * baseMag), -1.0f, 1.0f);
+      tiltDeg = acosf(cosT) * (180.0f / (float)M_PI);
+    }
+
+    float gxc = gx - biasGx, gyc = gy - biasGy, gzc = gz - biasGz;
+    float gMag = sqrtf(gxc * gxc + gyc * gyc + gzc * gzc);
+
+    if (aMag > MOTION_SHOCK_TOTAL_G) {
+      if (!motionLatched) {
+        motionLatched = true;
+        motionCode    = FaultCode::MOTION_SHOCK;
+        faultDetectUs = micros();
+      }
+    } else if (tiltDeg > MOTION_TILT_DEG || gMag > MOTION_GYRO_DPS) {
+      FaultCode f = (tiltDeg > MOTION_TILT_DEG) ? FaultCode::MOTION_TILT : FaultCode::MOTION_GYRO;
+      motionConfirm++;
+      if (motionConfirm >= MOTION_CONFIRM_COUNT) {
+        if (!motionLatched) {
+          motionLatched = true;
+          motionCode    = f;
+          faultDetectUs = micros();
+        }
+      }
+    } else {
+      motionConfirm = 0;
+    }
+  } else {
+    if (mpuMissCount < 250) mpuMissCount++;
+    if (mpuMissCount >= I2C_FAIL_LIMIT) {
+      mpuOk          = false;
+      mpuInvalidData = ack;
+    }
+  }
+
+  if (!prevWireFault && wireFault()) faultDetectUs = micros();
+}
+
+bool     wireFault()         { return !oledOk || !mpuOk || !adcOk; }
+bool     motionDetected()    { return motionLatched; }
+bool     oledOnline()        { return oledOk; }
+bool     mpuOnline()         { return mpuOk; }
+int      ambientValue()      { return adcFiltered; }
+int      ambientRawValue()   { return adcRaw; }
+bool     analogPass()        { return passLatch && adcOk; }
+uint32_t sensorsSampleSeq()  { return sampleSeq; }
+uint32_t lastFaultDetectUs() { return faultDetectUs; }
+
+void sensorsClearMotion() {
+  motionLatched = false;
+  motionCode    = FaultCode::NONE;
+  motionConfirm = 0;
+  staleCount    = 0;
+  // Schedule non-blocking 8-sample baseline re-anchor (no delay() in security task)
+  recalActive   = mpuOk;
+  recalCount    = 0;
+  recalSumA[0] = recalSumA[1] = recalSumA[2] = 0.0f;
+  recalSumG[0] = recalSumG[1] = recalSumG[2] = 0.0f;
+}
+
+FaultCode activeFaultCode() {
+  if (!mpuOk)        return mpuInvalidData ? FaultCode::MPU_INVALID_DATA : FaultCode::MPU_I2C_CUT;
+  if (!oledOk)       return FaultCode::OLED_I2C_CUT;
+  if (!adcOk)        return (adcRaw < ADC_FAULT_LOW) ? FaultCode::ADC_LINE_LOW : FaultCode::ADC_LINE_HIGH;
+  if (motionLatched) return motionCode;
+  return FaultCode::NONE;
+}
+
+const char* faultCodeToStr(FaultCode c) {
+  switch (c) {
+    case FaultCode::NONE:             return "OK";
+    case FaultCode::OLED_I2C_CUT:     return "OLED I2C CUT";
+    case FaultCode::MPU_I2C_CUT:      return "MPU I2C CUT";
+    case FaultCode::MPU_INVALID_DATA: return "MPU BAD DATA";
+    case FaultCode::ADC_LINE_LOW:     return "ADC WIRE CUT";
+    case FaultCode::ADC_LINE_HIGH:    return "ADC VCC SHORT";
+    case FaultCode::MOTION_SHOCK:     return "SHOCK >1.85G";
+    case FaultCode::MOTION_TILT:      return "TILT TAMPER";
+    case FaultCode::MOTION_GYRO:      return "GYRO TAMPER";
+    case FaultCode::BRUTE_FORCE_3X:   return "3X BRUTE FORCE";
+    case FaultCode::PERSISTED_TAMPER: return "NVS TAMPER LOCK";
+  }
+  return "FAULT";
+}
+
+const char* faultReason() { return faultCodeToStr(activeFaultCode()); }
+
+
+FILE: TechQuest_SafeLock_Team20/sensors.h
+// sensors.h - Member 2 (Hardware & Faults)
+// Live wire-cut watchdog (OLED 0x3C + MPU6050 0x68 I2C + ADC1 GPIO34) & MPU6050 motion tamper
+#pragma once
+#include <Arduino.h>
+
+enum class FaultCode : uint8_t {
+  NONE = 0,
+  OLED_I2C_CUT,
+  MPU_I2C_CUT,
+  MPU_INVALID_DATA,
+  ADC_LINE_LOW,
+  ADC_LINE_HIGH,
+  MOTION_SHOCK,
+  MOTION_TILT,
+  MOTION_GYRO,
+  BRUTE_FORCE_3X,
+  PERSISTED_TAMPER
+};
+
+bool        sensorsBegin();              // startup self-test & baseline calibration
+void        sensorsUpdate(uint32_t now); // non-blocking periodic watchdog & sensing
+
+bool        wireFault();
+bool        motionDetected();
+void        sensorsClearMotion();        // non-blocking motion clear + baseline re-anchor
+FaultCode   activeFaultCode();
+const char* faultCodeToStr(FaultCode c);
+const char* faultReason();
+
+int         ambientValue();              // EMA-filtered ADC1 value (auth & telemetry)
+int         ambientRawValue();           // Raw ADC1 value (instant line supervision)
+bool        analogPass();                // Hysteresis-filtered Factor 2 status
+bool        oledOnline();
+bool        mpuOnline();
+uint32_t    sensorsSampleSeq();          // Increments every poll (prevents stale Factor 2 unlock)
+uint32_t    lastFaultDetectUs();
+
+
+FILE: TechQuest_SafeLock_Team20/surprise.cpp
+// surprise.cpp - Hour 4 Surprise Challenge A & B Implementation (Preferences.h NVS Persistence)
+// Only writes NVS keys when values actually change to minimize flash wear.
+#include <Preferences.h>
+#include "surprise.h"
+#include "config.h"
+
+static Preferences prefs;
+static bool        nvsOk              = false;
+static bool        unlockedRecovered  = false;
+static bool        tamperRecovered    = false;
+
+// Last-written cache to avoid redundant NVS flash writes
+static char        cachedState[16]    = "";
+static uint8_t     cachedFails        = 255;
+static bool        cachedTamper       = false;
+static uint8_t     cachedFault        = 255;
+static bool        cacheValid         = false;
+
+void surpriseBegin(PersistedVaultState& out) {
+  strncpy(out.safeState, "LOCKED", sizeof(out.safeState) - 1);
+  out.safeState[sizeof(out.safeState) - 1] = '\0';
+  out.failedAttempts = 0;
+  out.tamperAlert    = false;
+  out.faultCode      = FaultCode::NONE;
+  out.bootCount      = 0;
+  out.nvsReady       = false;
+
+  nvsOk = prefs.begin("safelock20", false);
+  out.nvsReady = nvsOk;
+  if (!nvsOk) {
+    Serial.println("[SURPRISE-NVS] ERROR: Preferences.begin() failed — using fail-secure defaults");
+    return;
+  }
+
+  String savedState  = prefs.getString("safe_state", "LOCKED");
+  uint8_t savedFails = min<uint8_t>(prefs.getUChar("failed_attempts", 0), MAX_ATTEMPTS);
+  bool savedTamper   = prefs.getBool("tamper_alert", false);
+  uint8_t savedCode  = prefs.getUChar("fault_code", (uint8_t)FaultCode::NONE);
+  uint32_t boots     = prefs.getUInt("boots", 0) + 1;
+  prefs.putUInt("boots", boots);
+
+  strncpy(out.safeState, savedState.c_str(), sizeof(out.safeState) - 1);
+  out.safeState[sizeof(out.safeState) - 1] = '\0';
+  out.failedAttempts = savedFails;
+  out.tamperAlert    = savedTamper;
+  out.faultCode      = (FaultCode)savedCode;
+  out.bootCount      = boots;
+
+  // Prime write-cache with loaded values
+  strncpy(cachedState, out.safeState, sizeof(cachedState) - 1);
+  cachedState[sizeof(cachedState) - 1] = '\0';
+  cachedFails  = savedFails;
+  cachedTamper = savedTamper;
+  cachedFault  = savedCode;
+  cacheValid   = true;
+
+  // Detect Challenge A (UNLOCKED power-cut recovery) or Challenge B (TAMPER_ALARM anti-bypass)
+  if (savedTamper || strcmp(out.safeState, "TAMPER_ALARM") == 0 || savedFails >= MAX_ATTEMPTS) {
+    tamperRecovered = true;
+    if (out.faultCode == FaultCode::NONE) out.faultCode = FaultCode::PERSISTED_TAMPER;
+    Serial.printf("[SURPRISE-B] Anti-bypass NVS restore: TAMPER_ALARM (fails=%u, fault=%s, boot #%lu)\n",
+                  savedFails, faultCodeToStr(out.faultCode), (unsigned long)boots);
+  } else if (strcmp(out.safeState, "UNLOCKED") == 0) {
+    unlockedRecovered = true;
+    Serial.printf("[SURPRISE-A] Power-loss NVS restore: UNLOCKED (servo->90 deg, boot #%lu)\n",
+                  (unsigned long)boots);
+  } else {
+    Serial.printf("[SURPRISE-NVS] Boot #%lu | state=%s | fails=%u/%u | tamper=false\n",
+                  (unsigned long)boots, out.safeState, savedFails, MAX_ATTEMPTS);
+  }
+}
+
+void surprisePersist(const char* safeState, uint8_t failedAttempts, bool tamperAlert, FaultCode faultCode) {
+  if (!nvsOk || !safeState) return;
+
+  uint8_t clampedFails = min<uint8_t>(failedAttempts, MAX_ATTEMPTS);
+  uint8_t fCode        = (uint8_t)faultCode;
+
+  if (!cacheValid || strncmp(cachedState, safeState, sizeof(cachedState) - 1) != 0) {
+    if (prefs.putString("safe_state", safeState) == 0) {
+      Serial.println("[SURPRISE-NVS] ERROR writing safe_state");
+    } else {
+      strncpy(cachedState, safeState, sizeof(cachedState) - 1);
+      cachedState[sizeof(cachedState) - 1] = '\0';
+    }
+  }
+  if (!cacheValid || cachedFails != clampedFails) {
+    if (prefs.putUChar("failed_attempts", clampedFails) == 0) {
+      Serial.println("[SURPRISE-NVS] ERROR writing failed_attempts");
+    } else {
+      cachedFails = clampedFails;
+    }
+  }
+  if (!cacheValid || cachedTamper != tamperAlert) {
+    if (prefs.putBool("tamper_alert", tamperAlert) == 0) {
+      Serial.println("[SURPRISE-NVS] ERROR writing tamper_alert");
+    } else {
+      cachedTamper = tamperAlert;
+    }
+  }
+  if (!cacheValid || cachedFault != fCode) {
+    prefs.putUChar("fault_code", fCode);
+    cachedFault = fCode;
+  }
+  cacheValid = true;
+}
+
+void surpriseUpdate(uint32_t now) {
+  (void)now;
+}
+
+bool surpriseWasUnlockedRecovered() { return unlockedRecovered; }
+bool surpriseWasTamperRecovered()   { return tamperRecovered; }
+void surpriseClearRecoveryBanner()  { unlockedRecovered = false; tamperRecovered = false; }
+
+
+FILE: TechQuest_SafeLock_Team20/surprise.h
+// surprise.h - Hour 4 Surprise Challenge A & B
+// Challenge A: Mid-Operation USB Power-Cut & NVS Flash Recovery (Preferences.h)
+//              Persists safe_state, failed_attempts, and tamper_alert; restores UNLOCKED (90 deg) on reboot.
+// Challenge B: 3x Brute-Force Lockout, >1.85g Shock/Tilt, Wire-Cut 30s TAMPER_ALARM
+//              & Anti-Bypass NVS Persistence (restores TAMPER_ALARM on power cut).
+#pragma once
+#include <Arduino.h>
+#include "sensors.h"
+
+struct PersistedVaultState {
+  char      safeState[16];    // "LOCKED" | "UNLOCKED" | "TAMPER_ALARM"
+  uint8_t   failedAttempts;   // 0..MAX_ATTEMPTS
+  bool      tamperAlert;      // true if TAMPER_ALARM active
+  FaultCode faultCode;        // specific fault reason
+  uint32_t  bootCount;
+  bool      nvsReady;
+};
+
+void surpriseBegin(PersistedVaultState& outLoaded);
+void surprisePersist(const char* safeState, uint8_t failedAttempts, bool tamperAlert, FaultCode faultCode);
+void surpriseUpdate(uint32_t now);
+bool surpriseWasUnlockedRecovered();
+bool surpriseWasTamperRecovered();
+void surpriseClearRecoveryBanner();

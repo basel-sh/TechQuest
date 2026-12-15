@@ -1,0 +1,179 @@
+PAGE 1
+EMBEDDED SYSTEMS & IOT ENGINEERING DOCUMENTATION
+SmartSafe ESP32 Firmware & System Architecture
+Technical Design Report: Modular Access Control, Non-Volatile State Recovery, and MQTT Telemetry
+Platform: ESP32 (Arduino Core 3.3.8) Team Identifier: team-04
+Telemetry Protocol: MQTT v3.1.1 over TCP/IPFirmware Architecture: Modular C++ (.ino / .h / .cpp)
+1. Executive Summary
+SmartSafe is an embedded electronic safe controller built on the Espressif ESP32 microcontroller.
+The firmware implements multi-factor physical authentication, persistent non-volatile storage (NVS)
+across power cycles, active tamper lockout enforcement, and real-time cloud telemetry over MQTT.
+Local user interaction is supported through a three-button tactile keypad, an I2C OLED status screen,
+a piezo-electric buzzer, and a PWM-driven servo latch.
+To ensure maintainability and clean separation of concerns, the firmware is structured into five
+modular subsystems paired with a centralized configuration header. All inertial sensor (MPU6050)
+dependencies have been removed from the baseline build, streamlining the I2C bus exclusively for
+display operations while retaining full software-driven brute-force tamper protection and NVS fault
+recovery.
+2. Hardware Architecture & Pin Allocation
+The hardware interface relies on standard ESP32 digital GPIO pins, hardware PWM generation via
+the ESP32Servo library, and a 100 kHz I2C bus shared on GPIO21 and GPIO22. All keypad inputs
+utilize internal pull-up resistors (INPUT_PULLUP) and are active-low.
+Peripheral /
+Component
+ESP32
+GPIO Electrical / Bus Interface Functional Role
+Keypad Button 1 GPIO 32 Digital Input (INPUT_PULLUP,
+Active LOW)
+Enters digit '1' during PIN entry
+Keypad Button 2 GPIO 33 Digital Input (INPUT_PULLUP,
+Active LOW)
+Enters digit '2' during PIN entry
+Keypad Button 3
+/ ENTER
+GPIO 25 Digital Input (INPUT_PULLUP,
+Active LOW)
+Enters digit '3'; acts as secondary
+physical ENTER confirmation
+Latch Servo
+Actuator
+GPIO 18 50 Hz PWM (500 μs – 2400 μs
+pulse width)
+Positions deadbolt latch at 0° (Locked)
+or 90° (Unlocked)
+Piezo Buzzer GPIO 26 Digital Output / LEDC Tone
+Generator
+Audible key feedback, success/error
+chimes, and dual-tone tamper siren
+SSD1306 OLED
+Display
+GPIO 21
+/ 22
+I2C Bus (SDA: 21, SCL: 22,
+Address: 0x3C, 100 kHz)
+128×64 monochrome UI displaying lock
+state, PIN progress, and alerts
+SmartSafe ESP32 Technical Report — Team 04 Page 1 of 4
+PAGE 2
+3. Modular Software Architecture
+The codebase is organized as an Arduino sketch package (SmartSafe/) where each subsystem
+encapsulates its own state transitions and hardware bindings while sharing synchronized runtime
+variables through SystemState.
+Module File(s) Primary Responsibilities & Key Functions
+SmartSafe.ino System entry point. Executes deterministic boot sequence in setup() (NVS
+restoration prior to actuator energizing) and runs the non-blocking cooperative
+scheduler in loop().
+Config.h Compile-time constants for Wi-Fi credentials, MQTT broker parameters, team ID,
+default PIN (32123), GPIO assignments, servo angles, and debounce/timeout
+thresholds.
+SystemState.h /
+.cpp
+Global state definitions (safeUnlocked, tamperAlert, failedAttempts,
+lastUnlockMethod), dynamic MQTT topic construction, and Preferences NVS
+read/write wrappers.
+Hardware.h /
+.cpp
+Initializes GPIO, I2C, OLED, and PWM servo; executes 50 ms non-blocking switch
+debouncing (scanButtons()); drives servo locking/unlocking and buzzer tone
+primitives.
+Security.h /
+.cpp
+Implements 5-digit PIN state machine, two-factor physical confirmation on GPIO25, 3-
+strike brute-force detection, and the 30-second tamper lockout and siren service loop.
+NetworkMQTT.h /
+.cpp
+Manages non-blocking Wi-Fi station reconnection, NTP time synchronization, MQTT
+client session recovery, command parsing (LOCK, UNLOCK:<token>, STATUS),
+and JSON publishing.
+4. Authentication & Security State Machine
+Access control is governed by a deterministic finite state machine designed to prevent unauthorized
+entry, accidental unlocks, and power-loss bypasses.
+4.1 Two-Step Physical Authentication
+When the safe is in the LOCKED state and no tamper alarm is active, the user enters a 5-digit
+sequence using Buttons 1, 2, and 3 (configured PIN: 32123). Each keypress triggers a 1000 Hz
+confirmation beep (100 ms) and increments the on-screen digit counter. Upon matching the 5-digit
+PIN, the system transitions to waitingForConfirmation = true rather than immediately actuating
+the latch. The user must press Button 3 (GPIO25) a second time to confirm physical presence;
+pressing any other button cancels the session, resets the buffer, and sounds a 400 Hz error tone.
+4.2 Brute-Force Lockout & Tamper Enforcement
+Each incorrect 5-digit PIN increments failedAttempts, persists the counter immediately to NVS,
+and publishes a failed_pin event. Reaching MAX_FAILED_ATTEMPTS (3 consecutive failures)
+invokes activateTamper():
+SmartSafe ESP32 Technical Report — Team 04 Page 2 of 4
+PAGE 3
+Immediate Actuator Lockdown: Sets tamperAlert = true, clears safeUnlocked, saves state
+to NVS, and drives the servo to 0° (SERVO_LOCKED).
+Keypad Isolation & Siren: scanButtons() is bypassed for 30,000 ms (TAMPER_DURATION) while
+serviceTamperAlarm() alternates buzzer frequencies between 1900 Hz and 850 Hz every 350
+ms and continuously reinforces the locked servo position.
+Automatic Recovery: After 30 seconds, the siren silences, tamperAlert and failedAttempts
+reset to zero in NVS, and a tamper_cleared event is broadcast.
+Power-Loss Recovery Priority: During setup(), loadState() reads NVS before the servo is
+positioned. If tamperAlert was active prior to power loss, the firmware enforces a conservative
+security policy: the latch remains locked at 0° and a full 30-second lockout timer restarts from boot,
+preventing attackers from clearing an active alarm by cycling power.
+5. Non-Volatile Storage (NVS) Schema
+Persistent variables are stored in the ESP32 flash NVS partition under the namespace "smartsafe"
+via the Preferences library. State updates are committed prior to mechanical servo movement so
+power interruption mid-actuation never desynchronizes stored state from physical latch position.
+NVS Key Data Type Default Description & Persistence Trigger
+unlocked bool false Tracks whether the safe latch is unlocked (true) or locked
+(false); saved on lock/unlock/tamper.
+tamper bool false Indicates an active 30-second tamper lockout; persisted immediately
+upon tamper trigger and clearance.
+failed uint8_t 0 Stores cumulative consecutive failed PIN attempts across reboots;
+cleared on valid unlock or alarm expiry.
+method String "NONE" Records the most recent authorization source ("MULTI_FACTOR" or
+"REMOTE_MQTT").
+6. Network & MQTT Telemetry Specification
+The firmware connects to the configured Wi-Fi access point in station mode (WIFI_STA) with a 10-
+second non-blocking retry interval and synchronizes system time via NTP (UTC+2 offset). MQTT
+communication operates against broker.hivemq.com:1883 using a unique client ID derived from the
+ESP32 eFuse MAC address (SmartSafe-<CHIP_ID>).
+SmartSafe ESP32 Technical Report — Team 04 Page 3 of 4
+PAGE 4
+6.1 Topic Hierarchy & Remote Commands
+Topic Path Direction Retained Payload / Command Specification
+techquest2026/smartsafe/team-
+04/status
+Publish Yes 8-field JSON telemetry snapshot
+published every 5,000 ms and
+immediately on any state transition.
+techquest2026/smartsafe/team-
+04/events
+Publish Yes Asynchronous JSON alert stream
+(safe_unlocked, failed_pin,
+tamper_alert, tamper_cleared,
+device_online, power_recovery).
+techquest2026/smartsafe/team-
+04/command
+Subscribe No Accepts plain-text directives: LOCK,
+UNLOCK:<REMOTE_UNLOCK_TOKEN>,
+and STATUS.
+6.2 Required 8-Field Status JSON Schema
+Every periodic heartbeat and state-change update publishes a strictly formatted 8-field JSON object.
+Because no ambient environmental sensor is attached in the current hardware configuration,
+ambient_sensor_value is explicitly serialized as JSON null.
+{
+  "safe_state": "LOCKED",
+  "tamper_alert": false,
+  "failed_attempts": 0,
+  "ambient_sensor_value": null,
+  "servo_angle": 0,
+  "last_unlock_method": "NONE",
+  "broker": "mqtt://broker.hivemq.com:1883",
+  "topic": "techquest2026/smartsafe/team-04/status"
+}
+7. Timing & Operational Summary
+All runtime tasks execute cooperatively within loop() without blocking delay() calls, ensuring
+deterministic switch scanning and responsive network handling:
+Switch Debounce Window: 50 ms per GPIO input before registering a falling-edge keypress.
+Periodic Status Heartbeat: 5,000 ms interval when MQTT is connected, supplemented by
+immediate forced publications on state changes.
+Network Reconnection Intervals: 10,000 ms for Wi-Fi station recovery and 4,000 ms for
+MQTT broker reconnection.
+Security Recommendations for Production: Before field deployment, replace the placeholder
+REMOTE_UNLOCK_TOKEN in Config.h, migrate from public unencrypted TCP port 1883 to TLS-
+encrypted MQTTS (port 8883) with broker authentication, and provision credentials outside
+source control.
+SmartSafe ESP32 Technical Report — Team 04 Page 4 of 4

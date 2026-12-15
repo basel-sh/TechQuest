@@ -1,0 +1,808 @@
+
+FILE: TechQuestVault/VaultStorage.h
+#pragma once
+#include <Arduino.h>
+#include <Preferences.h>
+#include "Types.h"
+
+struct Persisted {
+  SafeState state;
+  uint8_t fails;
+  bool tamper;
+};
+
+class VaultStorage {
+public:
+  void begin();
+  Persisted load();
+  void save(const Persisted &p);
+private:
+  Preferences _p;
+  Persisted _last{SafeState::LOCKED, 0, false};
+  bool _has = false;
+};
+
+
+FILE: TechQuestVault/Telemetry.cpp
+#include "Telemetry.h"
+#include "Config.h"
+
+void Telemetry::begin() {
+  snprintf(_topic, sizeof(_topic), "techquest2026/smartsafe/team-%02d/status", Cfg::TEAM_NUMBER);
+  _q = xQueueCreate(8, sizeof(Snapshot));
+  xTaskCreatePinnedToCore(taskEntry, "telemetry", 6144, this, 1, nullptr, 0);
+}
+
+void Telemetry::publish(const Snapshot &s) {
+  if (_q) xQueueSend(_q, &s, 0);
+}
+
+void Telemetry::taskEntry(void *arg) { static_cast<Telemetry *>(arg)->run(); }
+
+void Telemetry::send(PubSubClient &c, const Snapshot &s) {
+  char buf[256];
+  int n = snprintf(buf, sizeof(buf),
+    "{\"safe_state\":\"%s\",\"tamper_alert\":%s,\"failed_attempts\":%u,"
+    "\"ambient_sensor_value\":%d,\"servo_angle\":%d",
+    stateName(s.state), s.tamper ? "true" : "false", s.fails, s.ldr, s.servo);
+  if (s.event[0]) n += snprintf(buf + n, sizeof(buf) - n, ",\"event\":\"%s\"", s.event);
+  snprintf(buf + n, sizeof(buf) - n, "}");
+  c.publish(_topic, buf);
+}
+
+void Telemetry::run() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(Cfg::WIFI_SSID, Cfg::WIFI_PASS);
+
+  WiFiClient net;
+  PubSubClient mqtt(net);
+  mqtt.setServer(Cfg::MQTT_HOST, Cfg::MQTT_PORT);
+  mqtt.setSocketTimeout(2);
+
+  uint32_t lastWifi = millis(), lastMqtt = 0;
+  Snapshot s;
+  for (;;) {
+    _wifiOk = (WiFi.status() == WL_CONNECTED);
+    if (!_wifiOk) {
+      _mqttOk = false;
+      if (millis() - lastWifi > 10000) { WiFi.disconnect(); WiFi.begin(Cfg::WIFI_SSID, Cfg::WIFI_PASS); lastWifi = millis(); }
+    } else if (!mqtt.connected()) {
+      _mqttOk = false;
+      if (millis() - lastMqtt > 5000) {
+        lastMqtt = millis();
+        char id[40];
+        snprintf(id, sizeof(id), "TechQuest-Team%02d-%04X", Cfg::TEAM_NUMBER, (unsigned)(esp_random() & 0xFFFF));
+        if (mqtt.connect(id)) {
+          _mqttOk = true;
+          if (_have) { send(mqtt, _last); _last.event[0] = 0; }
+        }
+      }
+    } else {
+      mqtt.loop();
+      _mqttOk = true;
+    }
+
+    if (xQueueReceive(_q, &s, pdMS_TO_TICKS(20)) == pdTRUE) {
+      _last = s; _have = true;
+      if (mqtt.connected()) { send(mqtt, s); _last.event[0] = 0; }
+    }
+  }
+}
+
+
+FILE: TechQuestVault/ServoLatch.h
+#pragma once
+#include <Arduino.h>
+#include <ESP32Servo.h>
+
+class ServoLatch {
+public:
+  void begin(int initial);
+  void moveTo(int a);
+  void snapTo(int a);
+  void update();
+  int  target() const { return _tgt; }
+  int  angle()  const { return _cur; }
+private:
+  Servo _s;
+  int _cur = 0, _tgt = 0;
+  uint32_t _t = 0;
+};
+
+
+FILE: TechQuestVault/OledUi.h
+#pragma once
+#include <Arduino.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include "Types.h"
+
+struct UiModel {
+  SafeState state;
+  char pinMask[10];
+  uint8_t fails;
+  int ldr;
+  int servo;
+  bool wifi, mqtt;
+  uint32_t alarmLeftS;
+};
+
+class OledUi {
+public:
+  OledUi() : _d(128, 64, &Wire, -1, 400000, 400000) {}
+  bool begin();
+  void render(const UiModel &m);
+private:
+  Adafruit_SSD1306 _d;
+  bool _ok = false;
+};
+
+
+FILE: TechQuestVault/Mpu6050.h
+#pragma once
+#include <Arduino.h>
+
+class Mpu6050 {
+public:
+  bool begin();
+  bool readG(float &g);
+};
+
+
+FILE: TechQuestVault/Mpu6050.cpp
+#include "Mpu6050.h"
+#include "Config.h"
+#include <Wire.h>
+
+bool Mpu6050::begin() {
+  Wire.beginTransmission(Cfg::MPU_ADDR);
+  Wire.write(0x6B); Wire.write(0x00);
+  if (Wire.endTransmission() != 0) return false;
+  Wire.beginTransmission(Cfg::MPU_ADDR);
+  Wire.write(0x1C); Wire.write(0x00);
+  return Wire.endTransmission() == 0;
+}
+
+bool Mpu6050::readG(float &g) {
+  Wire.beginTransmission(Cfg::MPU_ADDR);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)Cfg::MPU_ADDR, 6) != 6) return false;
+  int16_t ax = (Wire.read() << 8) | Wire.read();
+  int16_t ay = (Wire.read() << 8) | Wire.read();
+  int16_t az = (Wire.read() << 8) | Wire.read();
+  float x = ax / 16384.0f, y = ay / 16384.0f, z = az / 16384.0f;
+  g = sqrtf(x * x + y * y + z * z);
+  return true;
+}
+
+
+FILE: TechQuestVault/SafeFSM.h
+#pragma once
+#include <Arduino.h>
+#include "Types.h"
+#include "Button.h"
+#include "LdrSensor.h"
+#include "Mpu6050.h"
+#include "ServoLatch.h"
+#include "Buzzer.h"
+#include "OledUi.h"
+#include "VaultStorage.h"
+#include "Telemetry.h"
+
+class SafeFSM {
+public:
+  SafeFSM();
+  void begin();
+  void update();
+
+private:
+  void supervise(uint32_t now);
+  void handleButtons(uint32_t now);
+  void runState(uint32_t now);
+  void checkPin();
+  void unlock();
+  void lockNow();
+  void startTamper(const char *reason, bool fault);
+  void endTamper();
+  void setState(SafeState s, const char *ev = "");
+  void persist();
+  void pushTelemetry(const char *ev);
+  void render(uint32_t now);
+  void clearPin() { _pinLen = 0; _pin[0] = 0; }
+
+  Button _up, _down, _enter;
+  LdrSensor _ldr;
+  Mpu6050 _mpu;
+  ServoLatch _servo;
+  Buzzer _buzz;
+  OledUi _ui;
+  VaultStorage _store;
+  Telemetry _tel;
+
+  SafeState _state = SafeState::LOCKED;
+  uint8_t _fails = 0;
+  bool _tamper = false;
+  char _pin[9] = {0};
+  uint8_t _pinLen = 0;
+
+  uint32_t _stateSince = 0, _alarmUntil = 0, _condSince = 0, _lastInput = 0;
+  uint32_t _lastFast = 0, _lastProbe = 0, _lastUi = 0, _lastBeat = 0;
+  int _ldrVal = 0;
+  bool _cond = false, _oledUp = true;
+  uint8_t _ldrBad = 0, _mpuBad = 0, _oledBad = 0;
+};
+
+
+FILE: TechQuestVault/Button.cpp
+#include "Button.h"
+#include "Config.h"
+
+void Button::begin() { pinMode(_pin, INPUT_PULLUP); }
+
+bool Button::update() {
+  bool r = digitalRead(_pin);
+  uint32_t now = millis();
+  if (r != _last) { _last = r; _t = now; }
+  if ((now - _t) >= Cfg::DEBOUNCE_MS && r != _stable) {
+    _stable = r;
+    if (_stable == LOW) return true;
+  }
+  return false;
+}
+
+
+FILE: TechQuestVault/Types.h
+#pragma once
+#include <Arduino.h>
+
+enum class SafeState : uint8_t { LOCKED, KEY_ENTRY, ANALOG_REQ, UNLOCKED, ACCESS_DENIED, TAMPER_ALARM };
+
+inline const char* stateName(SafeState s) {
+  switch (s) {
+    case SafeState::LOCKED:        return "LOCKED";
+    case SafeState::KEY_ENTRY:     return "KEY_ENTRY";
+    case SafeState::ANALOG_REQ:    return "ANALOG_REQ";
+    case SafeState::UNLOCKED:      return "UNLOCKED";
+    case SafeState::ACCESS_DENIED: return "ACCESS_DENIED";
+    case SafeState::TAMPER_ALARM:  return "TAMPER_ALARM";
+  }
+  return "LOCKED";
+}
+
+struct Snapshot {
+  SafeState state;
+  bool tamper;
+  uint8_t fails;
+  int ldr;
+  int servo;
+  char event[24];
+};
+
+
+FILE: TechQuestVault/Button.h
+#pragma once
+#include <Arduino.h>
+
+class Button {
+public:
+  explicit Button(uint8_t pin) : _pin(pin) {}
+  void begin();
+  bool update();
+private:
+  uint8_t _pin;
+  bool _stable = HIGH, _last = HIGH;
+  uint32_t _t = 0;
+};
+
+
+FILE: TechQuestVault/SafeFSM.cpp
+#include "SafeFSM.h"
+#include "Config.h"
+#include <Wire.h>
+
+SafeFSM::SafeFSM() : _up(Cfg::PIN_UP), _down(Cfg::PIN_DOWN), _enter(Cfg::PIN_ENTER) {}
+
+void SafeFSM::begin() {
+  Serial.begin(115200);
+  Wire.begin(Cfg::PIN_SDA, Cfg::PIN_SCL);
+  Wire.setClock(400000);
+  Wire.setTimeOut(20);
+
+  _up.begin(); _down.begin(); _enter.begin();
+  _ldr.begin();
+  _mpu.begin();
+  _oledUp = _ui.begin();
+  _buzz.begin();
+  _store.begin();
+  _tel.begin();
+
+  Persisted p = _store.load();
+  _fails = p.fails;
+  _lastInput = millis();
+
+  if (p.tamper || p.state == SafeState::TAMPER_ALARM) {
+
+    _servo.begin(Cfg::SERVO_LOCKED);
+    startTamper("RESTORED_TAMPER", false);
+  } else if (p.state == SafeState::UNLOCKED) {
+    _servo.begin(Cfg::SERVO_UNLOCKED);
+    _state = SafeState::UNLOCKED;
+    _fails = 0;
+    _stateSince = millis();
+    pushTelemetry("RESTORED_UNLOCKED");
+  } else {
+    _servo.begin(Cfg::SERVO_LOCKED);
+    _state = SafeState::LOCKED;
+    pushTelemetry("BOOT");
+  }
+}
+
+void SafeFSM::update() {
+  uint32_t now = millis();
+  if (now - _lastFast >= 20) { _lastFast = now; supervise(now); }
+  handleButtons(now);
+  runState(now);
+  _servo.update();
+  _buzz.update();
+  if (now - _lastUi >= 250) { _lastUi = now; render(now); }
+  if (now - _lastBeat >= 3000) { _lastBeat = now; pushTelemetry(""); }
+}
+
+void SafeFSM::supervise(uint32_t now) {
+  bool alarm = (_state == SafeState::TAMPER_ALARM);
+
+  _ldrVal = _ldr.read();
+  if (_ldr.isFault(_ldrVal)) { if (_ldrBad < 250) _ldrBad++; } else _ldrBad = 0;
+  if (_ldrBad >= 3 && !alarm) { startTamper("ADC_FAULT", true); return; }
+
+  float g;
+  if (_mpu.readG(g)) {
+    _mpuBad = 0;
+    if (g > Cfg::SHOCK_G && !alarm) { startTamper("SHOCK", false); return; }
+  } else {
+    if (_mpuBad < 250) _mpuBad++;
+    if (_mpuBad >= 3 && !alarm) { startTamper("I2C_MPU_FAULT", true); return; }
+  }
+
+  if (now - _lastProbe >= 100) {
+    _lastProbe = now;
+    Wire.beginTransmission(Cfg::OLED_ADDR);
+    bool ok = (Wire.endTransmission() == 0);
+    if (ok) {
+      _oledBad = 0;
+      if (!_oledUp) _oledUp = _ui.begin();
+    } else {
+      if (_oledBad < 250) _oledBad++;
+      if (_oledBad >= 2) {
+        _oledUp = false;
+        if (!alarm) { startTamper("I2C_OLED_FAULT", true); return; }
+      }
+    }
+  }
+}
+
+void SafeFSM::handleButtons(uint32_t now) {
+  bool u = _up.update(), d = _down.update(), e = _enter.update();
+  if (_state == SafeState::TAMPER_ALARM) return;
+  if (!(u || d || e)) return;
+  _lastInput = now;
+  _buzz.beep(2400, 40);
+
+  switch (_state) {
+    case SafeState::UNLOCKED:
+      if (e) lockNow();
+      break;
+    case SafeState::ACCESS_DENIED:
+    case SafeState::ANALOG_REQ:
+      break;
+    default:
+      if (u || d) {
+        if (_pinLen < 8) { _pin[_pinLen++] = u ? 'U' : 'D'; _pin[_pinLen] = 0; }
+        if (_state != SafeState::KEY_ENTRY) setState(SafeState::KEY_ENTRY);
+      } else if (e) {
+        checkPin();
+      }
+  }
+}
+
+void SafeFSM::checkPin() {
+  bool ok = (strcmp(_pin, Cfg::PIN_CODE) == 0);
+  clearPin();
+  if (ok) {
+    _ldr.reset(); _cond = false;
+    setState(SafeState::ANALOG_REQ);
+    _buzz.beep(3000, 120);
+  } else {
+    _fails++;
+    persist();
+    if (_fails >= Cfg::MAX_FAILS) {
+      startTamper("3_FAILS", false);
+    } else {
+      setState(SafeState::ACCESS_DENIED, "WRONG_PIN");
+      _buzz.beep(400, 400);
+    }
+  }
+}
+
+void SafeFSM::runState(uint32_t now) {
+  switch (_state) {
+    case SafeState::KEY_ENTRY:
+      if (now - _lastInput > Cfg::ENTRY_TIMEOUT_MS) { clearPin(); setState(SafeState::LOCKED); }
+      break;
+    case SafeState::ACCESS_DENIED:
+      if (now - _stateSince > Cfg::DENIED_MS) setState(SafeState::LOCKED);
+      break;
+    case SafeState::ANALOG_REQ: {
+      if (_ldr.update(_ldrVal)) {
+        if (!_cond) { _cond = true; _condSince = now; }
+        else if (now - _condSince >= Cfg::LDR_HOLD_MS) { unlock(); break; }
+      } else _cond = false;
+      if (now - _stateSince > Cfg::ANALOG_TIMEOUT_MS) setState(SafeState::LOCKED);
+      break;
+    }
+    case SafeState::TAMPER_ALARM:
+      if ((int32_t)(now - _alarmUntil) >= 0) endTamper();
+      break;
+    default: break;
+  }
+}
+
+void SafeFSM::unlock() {
+  _fails = 0;
+  _servo.moveTo(Cfg::SERVO_UNLOCKED);
+  setState(SafeState::UNLOCKED, "UNLOCKED");
+  _buzz.beep(3500, 200);
+}
+
+void SafeFSM::lockNow() {
+  _servo.moveTo(Cfg::SERVO_LOCKED);
+  setState(SafeState::LOCKED, "LOCKED_MANUAL");
+  _buzz.beep(1500, 150);
+}
+
+void SafeFSM::startTamper(const char *reason, bool fault) {
+  _servo.snapTo(Cfg::SERVO_LOCKED);
+  _state = SafeState::TAMPER_ALARM;
+  _stateSince = millis();
+  _tamper = true;
+  clearPin();
+  _alarmUntil = millis() + Cfg::ALARM_MS;
+  persist();
+  _buzz.setAlarm(fault ? 2 : 1);
+  pushTelemetry(reason);
+}
+
+void SafeFSM::endTamper() {
+  _tamper = false;
+  _fails = 0;
+  _buzz.setAlarm(0);
+  setState(SafeState::LOCKED, "ALARM_CLEARED");
+}
+
+void SafeFSM::setState(SafeState s, const char *ev) {
+  _state = s;
+  _stateSince = millis();
+  persist();
+  pushTelemetry(ev);
+}
+
+void SafeFSM::persist() {
+  Persisted p;
+  p.state = (_state == SafeState::UNLOCKED || _state == SafeState::TAMPER_ALARM) ? _state : SafeState::LOCKED;
+  p.fails = _fails;
+  p.tamper = _tamper;
+  _store.save(p);
+}
+
+void SafeFSM::pushTelemetry(const char *ev) {
+  Snapshot s{};
+  s.state = _state; s.tamper = _tamper; s.fails = _fails;
+  s.ldr = _ldrVal; s.servo = _servo.target();
+  strlcpy(s.event, ev, sizeof(s.event));
+  _tel.publish(s);
+}
+
+void SafeFSM::render(uint32_t now) {
+  if (!_oledUp) return;
+  UiModel m{};
+  m.state = _state;
+  for (uint8_t i = 0; i < _pinLen && i < 8; i++) m.pinMask[i] = '*';
+  m.fails = _fails; m.ldr = _ldrVal; m.servo = _servo.angle();
+  m.wifi = _tel.wifiOk(); m.mqtt = _tel.mqttOk();
+  m.alarmLeftS = (_state == SafeState::TAMPER_ALARM && (int32_t)(_alarmUntil - now) > 0) ? (_alarmUntil - now) / 1000 : 0;
+  _ui.render(m);
+}
+
+
+FILE: TechQuestVault/Buzzer.h
+#pragma once
+#include <Arduino.h>
+
+class Buzzer {
+public:
+  void begin();
+  void beep(uint32_t freq, uint32_t ms);
+  void setAlarm(uint8_t mode);
+  void update();
+private:
+  void tone_(uint32_t f);
+  uint32_t _until = 0, _last = 0;
+  uint8_t _mode = 0;
+  bool _flip = false;
+};
+
+
+FILE: TechQuestVault/Telemetry.h
+#pragma once
+#include <Arduino.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include "Types.h"
+
+class Telemetry {
+public:
+  void begin();
+  void publish(const Snapshot &s);
+  bool wifiOk() const { return _wifiOk; }
+  bool mqttOk() const { return _mqttOk; }
+private:
+  static void taskEntry(void *arg);
+  void run();
+  void send(PubSubClient &c, const Snapshot &s);
+  QueueHandle_t _q = nullptr;
+  char _topic[64];
+  Snapshot _last{};
+  bool _have = false;
+  volatile bool _wifiOk = false, _mqttOk = false;
+};
+
+
+FILE: TechQuestVault/Buzzer.cpp
+#include "Buzzer.h"
+#include "Config.h"
+
+#if !(defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3)
+static constexpr uint8_t BUZ_CH = 4;
+#endif
+
+void Buzzer::begin() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(Cfg::PIN_BUZZER, 2000, 8);
+#else
+  ledcSetup(BUZ_CH, 2000, 8);
+  ledcAttachPin(Cfg::PIN_BUZZER, BUZ_CH);
+#endif
+  tone_(0);
+}
+
+void Buzzer::tone_(uint32_t f) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWriteTone(Cfg::PIN_BUZZER, f);
+#else
+  ledcWriteTone(BUZ_CH, f);
+#endif
+}
+
+void Buzzer::beep(uint32_t freq, uint32_t ms) {
+  if (_mode) return;
+  tone_(freq);
+  _until = millis() + ms;
+}
+
+void Buzzer::setAlarm(uint8_t mode) {
+  _mode = mode;
+  _last = 0;
+  if (!mode) { tone_(0); _until = 0; }
+}
+
+void Buzzer::update() {
+  uint32_t now = millis();
+  if (_mode) {
+    uint32_t period = (_mode == 1) ? 120 : 80;
+    if (now - _last >= period) {
+      _last = now; _flip = !_flip;
+      if (_mode == 1) tone_(_flip ? 1800 : 1100);
+      else            tone_(_flip ? 3200 : 0);
+    }
+    return;
+  }
+  if (_until && (int32_t)(now - _until) >= 0) { tone_(0); _until = 0; }
+}
+
+
+FILE: TechQuestVault/LdrSensor.cpp
+#include "LdrSensor.h"
+#include "Config.h"
+
+void LdrSensor::begin() {
+  analogReadResolution(12);
+  analogSetPinAttenuation(Cfg::PIN_LDR, ADC_11db);
+  pinMode(Cfg::PIN_LDR, INPUT);
+}
+
+int LdrSensor::read() {
+  int sum = 0;
+  for (int i = 0; i < 4; i++) sum += analogRead(Cfg::PIN_LDR);
+  return sum / 4;
+}
+
+bool LdrSensor::isFault(int v) const {
+  return v < Cfg::ADC_FAULT_LOW || v > Cfg::ADC_FAULT_HIGH;
+}
+
+bool LdrSensor::update(int v) {
+  int x = Cfg::LDR_BRIGHT_UNLOCKS ? v : (4095 - v);
+  if (!_on && x >= Cfg::LDR_HIGH) _on = true;
+  else if (_on && x <= Cfg::LDR_LOW) _on = false;
+  return _on;
+}
+
+
+FILE: TechQuestVault/TechQuestVault.ino
+#include "SafeFSM.h"
+
+static SafeFSM vault;
+
+void setup() { vault.begin(); }
+void loop()  { vault.update(); }
+
+
+FILE: TechQuestVault/OledUi.cpp
+#include "OledUi.h"
+#include "Config.h"
+
+bool OledUi::begin() {
+  _ok = _d.begin(SSD1306_SWITCHCAPVCC, Cfg::OLED_ADDR, true, false);
+  if (_ok) { _d.clearDisplay(); _d.setTextColor(SSD1306_WHITE); _d.display(); }
+  return _ok;
+}
+
+void OledUi::render(const UiModel &m) {
+  if (!_ok) return;
+  _d.clearDisplay();
+  _d.setTextSize(1);
+  _d.setCursor(0, 0);
+  _d.print("TechQuest Vault ");
+  _d.print(m.wifi ? "W" : "-");
+  _d.print(m.mqtt ? "M" : "-");
+
+  _d.setTextSize(2);
+  _d.setCursor(0, 14);
+  _d.print(m.state == SafeState::ANALOG_REQ ? "LIGHT" :
+           m.state == SafeState::KEY_ENTRY ? "PIN" :
+           m.state == SafeState::ACCESS_DENIED ? "DENIED" :
+           m.state == SafeState::TAMPER_ALARM ? "ALARM!" :
+           stateName(m.state));
+
+  _d.setTextSize(1);
+  _d.setCursor(0, 34);
+  switch (m.state) {
+    case SafeState::LOCKED:        _d.print("UP, DOWN, ENTER"); break;
+    case SafeState::KEY_ENTRY:     _d.print("PIN: "); _d.print(m.pinMask); break;
+    case SafeState::ANALOG_REQ:    _d.print("Hold LDR to light"); break;
+    case SafeState::ACCESS_DENIED: _d.print("Wrong PIN"); break;
+    case SafeState::UNLOCKED:      _d.print("ENTER = lock"); break;
+    case SafeState::TAMPER_ALARM:  _d.print("Locked for "); _d.print(m.alarmLeftS); _d.print("s"); break;
+  }
+  _d.setCursor(0, 48);
+  _d.print("F:"); _d.print(m.fails);
+  _d.print(" LDR:"); _d.print(m.ldr);
+  _d.print(" S:"); _d.print(m.servo);
+  _d.display();
+}
+
+
+FILE: TechQuestVault/ServoLatch.cpp
+#include "ServoLatch.h"
+#include "Config.h"
+
+void ServoLatch::begin(int initial) {
+  ESP32PWM::allocateTimer(0);
+  _s.setPeriodHertz(50);
+  _s.attach(Cfg::PIN_SERVO, 500, 2400);
+  _cur = _tgt = initial;
+  _s.write(initial);
+}
+
+void ServoLatch::moveTo(int a) { _tgt = a; }
+
+void ServoLatch::snapTo(int a) { _tgt = _cur = a; _s.write(a); }
+
+void ServoLatch::update() {
+  if (_cur == _tgt) return;
+  uint32_t now = millis();
+  if (now - _t < 15) return;
+  _t = now;
+  int step = 3;
+  if (abs(_tgt - _cur) <= step) _cur = _tgt;
+  else _cur += (_tgt > _cur) ? step : -step;
+  _s.write(_cur);
+}
+
+
+FILE: TechQuestVault/LdrSensor.h
+#pragma once
+#include <Arduino.h>
+
+class LdrSensor {
+public:
+  void begin();
+  int  read();
+  bool isFault(int v) const;
+  bool update(int v);
+  void reset() { _on = false; }
+private:
+  bool _on = false;
+};
+
+
+FILE: TechQuestVault/Config.h
+#pragma once
+#include <Arduino.h>
+
+namespace Cfg {
+
+constexpr int TEAM_NUMBER = 6;
+
+constexpr char WIFI_SSID[] = "Giza-Creativa";
+constexpr char WIFI_PASS[] = "Cer@@cce$$44";
+
+constexpr char     MQTT_HOST[] = "broker.hivemq.com";
+constexpr uint16_t MQTT_PORT   = 1883;
+
+constexpr uint8_t PIN_UP = 25, PIN_DOWN = 26, PIN_ENTER = 27;
+constexpr uint8_t PIN_SDA = 21, PIN_SCL = 22;
+constexpr uint8_t PIN_LDR = 34;
+constexpr uint8_t PIN_SERVO = 18;
+constexpr uint8_t PIN_BUZZER = 19;
+
+constexpr uint8_t OLED_ADDR = 0x3C;
+constexpr uint8_t MPU_ADDR  = 0x68;
+
+constexpr int SERVO_LOCKED = 0, SERVO_UNLOCKED = 90;
+
+constexpr char PIN_CODE[] = "UD";
+constexpr uint8_t MAX_FAILS = 3;
+constexpr uint32_t ENTRY_TIMEOUT_MS  = 10000;
+constexpr uint32_t DENIED_MS         = 1500;
+constexpr uint32_t ANALOG_TIMEOUT_MS = 20000;
+
+constexpr bool LDR_BRIGHT_UNLOCKS = true;
+constexpr int  LDR_HIGH = 2200;
+constexpr int  LDR_LOW  = 1800;
+constexpr uint32_t LDR_HOLD_MS = 500;
+constexpr int  ADC_FAULT_LOW = 10, ADC_FAULT_HIGH = 4085;
+
+constexpr float    SHOCK_G  = 1.85f;
+constexpr uint32_t ALARM_MS = 30000;
+
+constexpr uint32_t DEBOUNCE_MS = 30;
+}
+
+
+FILE: TechQuestVault/VaultStorage.cpp
+#include "VaultStorage.h"
+
+static constexpr char NS[] = "vault";
+
+void VaultStorage::begin() { _p.begin(NS, false); }
+
+Persisted VaultStorage::load() {
+  Persisted p;
+  uint8_t s = _p.getUChar("safe_state", (uint8_t)SafeState::LOCKED);
+  p.state  = (s <= (uint8_t)SafeState::TAMPER_ALARM) ? (SafeState)s : SafeState::LOCKED;
+  p.fails  = _p.getUChar("failed_attempts", 0);
+  p.tamper = _p.getBool("tamper_alert", false);
+  _last = p; _has = true;
+  return p;
+}
+
+void VaultStorage::save(const Persisted &p) {
+  if (_has && p.state == _last.state && p.fails == _last.fails && p.tamper == _last.tamper) return;
+  _p.putUChar("safe_state", (uint8_t)p.state);
+  _p.putUChar("failed_attempts", p.fails);
+  _p.putBool("tamper_alert", p.tamper);
+  _last = p; _has = true;
+}

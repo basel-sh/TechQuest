@@ -1,0 +1,252 @@
+PAGE 1
+TECHQUEST 2026 HACKATHON
+Smart IoT Multi-Factor Safe
+Lock
+Project report
+Team Team 02 · Frankenstein
+Members Adel Hany Saeed
+Dina Gamal Eldin
+Date 10 December 2026
+ESP32 · PIN + light key · Tamper alarm · NVS recovery · MQTT
+PAGE 2
+Page 2Smart IoT Multi-Factor Safe Lock · Team 02 · Frankenstein
+Contents
+1. Summary
+2. How the safe works
+3. Hardware
+4. Software
+5. State machine
+6. Screen and status LED
+7. Tamper protection and power-cut recovery
+8. Cloud telemetry
+9. Testing
+10. Problems and fixes
+11. Limits and future work
+PAGE 3
+Page 3Smart IoT Multi-Factor Safe Lock · Team 02 · Frankenstein
+1. Summary
+We built a safe lock on an ESP32 that needs two things before it opens: a 4-digit PIN typed on push
+buttons, and a strong light held on a light sensor (LDR). If someone tries to force it, by typing wrong PINs,
+moving the safe or cutting a wire, it locks down for 30 seconds and sounds an alarm. The safe keeps its
+state through a power cut and reports everything live to the TechQuest portal over MQTT.
+Item Our choice
+Controller ESP32 DevKit (Arduino core 3.x)
+Factor 1 4-digit PIN on three number keys and an OK key
+Factor 2 Flashlight held on an LDR for 2 seconds
+Tamper triggers 3 wrong PINs, tilt sensor, cut OLED or LDR wire
+Feedback OLED screen with icons, RGB status LED, buzzer
+Memory State saved in ESP32 flash (NVS) on every change
+Cloud MQTT to broker.hivemq.com, topic techquest2026/smartsafe/team-02/status
+2. How the safe works
+Opening the safe takes four steps. The screen and the RGB LED show which step you are on.
+1. At power-on the screen plays a short start-up animation with the team name. Then the safe is locked:
+servo at 0°, LED blue.
+2. Press any number key. The screen shows four PIN boxes and the LED turns cyan. Type the 4 digits, then
+press OK.
+3. If the PIN is right, the screen shows PIN OK for 1.5 seconds, then asks for light and the LED turns
+yellow. Shine a phone flashlight on the LDR and hold it for 2 seconds. You have 20 seconds.
+4. The servo turns to 90° and the LED turns green. The safe locks again after 10 seconds, or at once if you
+press OK.
+A wrong PIN, or no light in time, shows ACCESS DENIED for 2 seconds and adds one failed attempt. The
+third wrong PIN in a row starts the tamper alarm.
+3. Hardware
+Everything runs from one ESP32 DevKit. Figure 1 shows how the parts connect and Table 1 gives the pins.
+PAGE 4
+Page 4Smart IoT Multi-Factor Safe Lock · Team 02 · Frankenstein
+INPUTS OUTPUTS
+3 number keys + OK
+GPIO 25, 26, 27, 13
+LDR light sensor
+GPIO 34 (ADC1)
+Tilt sensor
+GPIO 23
+ESP32 DevKit
+State machine
+Wire watchdog
+NVS flash storage
+Screen and LED drivers
+Wi-Fi + MQTT client
+Servo SG90
+GPIO 18, powered from 5 V
+OLED 128x64
+I2C, GPIO 21 / 22
+Passive buzzer
+GPIO 19
+RGB LED
+GPIO 32 / 33 / 4
+MQTT broker
+broker.hivemq.com
+Wi-Fi
+TechQuest portal
+live status by team
+Figure 1. System block diagram
+Part Job in the safe ESP32 pin
+OLED SSD1306, 128x64, I2C Shows the state and prompts SDA 21, SCL 22
+3 number keys + OK key PIN entry (factor 1) 25, 26, 27, OK 13
+LDR + 10 kΩ resistor Light key (factor 2) 34 (ADC1)
+Tilt sensor module Detects someone moving the safe 23
+SG90 servo The bolt: 0° locked, 90° open 18
+Passive buzzer Key beeps and the alarm siren 19
+RGB LED + 3 × 220 Ω Shows the safe state as a color R 32, G 33, B 4
+On-board LED Wi-Fi and MQTT status 2
+Table 1. Parts and pin map
+Wiring notes:
+PAGE 5
+Page 5Smart IoT Multi-Factor Safe Lock · Team 02 · Frankenstein
+The keys connect between the pin and GND. The code turns on the internal pull-ups, so no extra
+resistors are needed.
+The LDR is a voltage divider: 3V3 to the LDR, the LDR to pin 34, and 10 kΩ from pin 34 to GND. More
+light gives a higher reading (0 to 4095).
+The servo is powered from the 5 V (VIN) pin with a 470 µF capacitor across 5 V and GND, so the ESP32
+does not reset when it moves.
+The tilt module runs from 3V3 because its output goes straight into an ESP32 pin.
+The RGB LED is common cathode: the long leg to GND, and each color leg through its own 220 Ω
+resistor.
+All parts share one GND.
+4. Software
+The firmware is Arduino C++ written in a plain C style: small functions that call each other, one folder per
+module. Each layer only calls the layer below it (Figure 2). The Wi-Fi name, password and team number sit
+at the top of SmartSafe.ino.
+App SmartSafe.ino: setup() and loop()
+Net Telemetry: Wi-Fi, MQTT, JSON
+Logic SafeFSM, Watchdog, Storage
+HAL Buttons, LightSensor, ShockSensor, Display, Lock, Buzzer, RgbLed, StatusLed
+Config Config.h: pins, timings, thresholds
+Figure 2. Code layers, top calls down
+We used ready-made libraries instead of writing drivers ourselves:
+PAGE 6
+Page 6Smart IoT Multi-Factor Safe Lock · Team 02 · Frankenstein
+Library Used for
+Bounce2 Debouncing the four keys
+ESP32Servo Driving the SG90 servo
+Adafruit SSD1306 + Adafruit GFX The OLED screen, its shapes and icons
+PubSubClient MQTT connection and publishing
+ArduinoJson 7 Building the JSON status message
+Preferences (ESP32 core) Saving state in flash (NVS)
+The main loop never waits with delay(). Each pass reads the sensors, checks the wires, runs the state
+machine, redraws the screen (10 frames a second), updates the LEDs and buzzer, and sends telemetry
+when it is due.
+5. State machine
+The safe is always in one of six states, the same names the portal expects in safe_state. The top row in
+Figure 3 is the normal way in; both failure states return to LOCKED on their own.
+LOCKED
+servo 0°, blue
+KEY_ENTRY
+typing PIN, cyan
+ANALOG_REQ
+light key, yellow
+UNLOCKED
+servo 90°, green
+ACCESS_DENIED
+2 s, red
+TAMPER_ALARM
+from any state
+30 s alarm, red/blue
+key pressed PIN correct light held 2 s
+OK or after 10 s
+wrong PIN no light in 20 s
+after 2 s
+after 30 s
+Figure 3. Safe state machine and RGB LED color for each state
+6. Screen and status LED
+Each state has its own screen, drawn with simple icons: a padlock, PIN boxes, a sun with a light meter, a
+check mark, a cross and a warning triangle. A top bar shows the Wi-Fi and MQTT connection at all times.
+Figure 4 shows the screens as drawn by the firmware.
+PAGE 7
+Page 7Smart IoT Multi-Factor Safe Lock · Team 02 · Frankenstein
+Boot: team name
+ LOCKED
+ KEY_ENTRY
+ PIN accepted
+ANALOG_REQ
+ UNLOCKED
+ ACCESS_DENIED
+ TAMPER_ALARM
+Figure 4. OLED screens (128 × 64 pixels)
+During the alarm the whole screen flashes and the RGB LED switches between red and blue.
+7. Tamper protection and power-cut recovery
+The safe goes into TAMPER_ALARM for 30 seconds when any of these happens:
+3 wrong PINs in a row
+The tilt sensor moves while the safe is locked
+The OLED wire is cut (the screen stops answering on I2C)
+The LDR wire is cut (the reading falls under 10 or goes over 4085)
+A watchdog checks the wires every 100 ms. Two bad checks in a row count as a fault, so a cut wire is
+caught in under half a second.
+During the alarm the servo returns to 0° at once, the keys are ignored, the buzzer plays a siren and the
+safe sends tamper_alert: true over MQTT. After 30 seconds it returns to LOCKED, unless a wire is still cut, in
+which case the alarm runs another 30 seconds.
+The state, the failed attempts and the tamper flag are saved in flash (NVS) every time they change. After a
+power cut:
+Unplugged while What happens when power returns
+Open The safe opens again (servo at 90°) and sends the event STATE_RESTORED
+In the alarm The alarm comes back and the 30 seconds start again
+Any other state The safe comes back locked
+8. Cloud telemetry
+The safe publishes a JSON message on every state change and every 3 seconds as a heartbeat.
+PAGE 8
+Page 8Smart IoT Multi-Factor Safe Lock · Team 02 · Frankenstein
+Setting Value
+Broker broker.hivemq.com, port 1883
+Topic techquest2026/smartsafe/team-02/status
+Libraries PubSubClient + ArduinoJson
+Example message, sent right after a power cut while the safe was open (the light value is an example):
+{
+  "safe_state": "UNLOCKED",
+  "tamper_alert": false,
+  "failed_attempts": 0,
+  "ambient_sensor_value": 2950,
+  "servo_angle": 90,
+  "event": "STATE_RESTORED"
+}
+The event key appears only in that one message. We watch the messages on the HiveMQ web client and
+on the portal’s live dashboard. The on-board LED is solid when MQTT is connected, blinks slowly with Wi-
+Fi only, and blinks fast with no Wi-Fi.
+9. Testing
+We test on the bench with the Serial Monitor open at 115200 baud and the HiveMQ web client subscribed
+to our topic. A [TEST] line prints every sensor once a second, and a [KEY] line prints each key press.
+Test Expected result Result
+Correct PIN, then flashlight for 2 s Opens, servo 90°, LED green, relocks after 10 s
+Correct PIN, room light only Does not open; denied after 20 s
+3 wrong PINs TAMPER_ALARM 30 s, siren, tamper_alert true
+Tilt the locked safe TAMPER_ALARM
+Pull the OLED SDA wire TAMPER_ALARM in under 0.5 s
+Pull the LDR wire TAMPER_ALARM
+Unplug USB while open, replug after 3 s Opens again, STATE_RESTORED on MQTT
+Unplug USB during the alarm Alarm returns and restarts at 30 s
+PAGE 9
+Page 9Smart IoT Multi-Factor Safe Lock · Team 02 · Frankenstein
+10. Problems and fixes
+Problem Cause Fix
+Compile errors: Bounce2.h and
+ArduinoJson.h not found
+Libraries not installed Installed both from the Library
+Manager (ArduinoJson by Benoit
+Blanchon, v7)
+Safe stuck in TAMPER with the siren
+right after boot
+The shock sensor input read as
+active all the time
+Replaced it with a tilt module and
+printed the pin level at boot
+Tilt module LED glowed dimly and
+the pin always read LOW
+The module only pulls its
+output LOW; our pull-down
+fought it
+Used the internal pull-up: HIGH is
+normal, LOW means it moved
+Room light alone read about 2290,
+above the 2200 open level
+Threshold set before measuring
+our room
+Measure room light and flashlight,
+then set the level between them
+11. Limits and future work
+The tilt module gives a yes/no signal, not a force, so the 1.85 g limit from the MPU6050 task cannot be
+applied. An MPU6050 would bring it back.
+With the pull-up, a cut wire on the tilt signal line reads as normal, so that one wire is not watched. The
+OLED and LDR wires are.
+The light levels (open 2200, close 1800) still need tuning from our real room and flashlight readings.
+The public broker has no password or encryption. A real product would use TLS and a private broker.
+If Wi-Fi drops, the MQTT reconnect can hold the loop for about 2 seconds. A separate FreeRTOS task
+for the network would fix it.

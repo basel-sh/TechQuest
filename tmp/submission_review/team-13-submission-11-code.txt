@@ -1,0 +1,657 @@
+
+FILE: Team13_SmartSafe/Config.h
+#ifndef CONFIG_H
+#define CONFIG_H
+
+#include <Arduino.h>
+
+#define WIFI_SSID_STR "Giza-Creativa"
+#define WIFI_PASS_STR "Cer@@cce$$44"
+#define TEAM_ID_NUM   13
+#define MQTT_HOST_STR "broker.hivemq.com"
+#define MQTT_PORT_NUM 1883
+
+#define PIN_BTN_1  25
+#define PIN_BTN_2  26
+#define PIN_BTN_3  27
+#define PIN_LDR    34
+#define PIN_BUZZER 19
+#define PIN_SERVO  18
+#define PIN_SDA    21
+#define PIN_SCL    22
+
+#define OLED_I2C_ADDR 0x3C
+#define MPU_I2C_ADDR  0x68
+
+#define LDR_DARK_LIMIT   1500
+#define SHOCK_G_LIMIT    1.85f
+#define TAMPER_DUR_MS    30000UL
+#define SERVO_CLOSED_DEG 5
+#define SERVO_OPEN_DEG   125
+
+const int PASSCODE[4] = {1, 3, 2, 1};
+
+struct SafeContext {
+  String boxState;
+  String tamperReason;
+  bool tamperFlag;
+  bool recoveryBoot;
+  int wrongCount;
+  int currentAngle;
+  int enteredDigits[4];
+  int digitIndex;
+  unsigned long stateTimer;
+  unsigned long delayedSendAt;
+  unsigned long tamperLeftMs;
+  unsigned long lastTamperTick;
+  unsigned long lastNvsTick;
+};
+
+extern SafeContext gSafe;
+
+#endif
+
+
+FILE: Team13_SmartSafe/MCAL_Layer.h
+#ifndef MCAL_LAYER_H
+#define MCAL_LAYER_H
+
+#include "Config.h"
+
+void MCAL_Init(void);
+uint8_t MCAL_ReadPin(uint8_t pin);
+uint16_t MCAL_ReadADC(uint8_t pin);
+
+bool MCAL_I2C_Ping(uint8_t addr);
+bool MCAL_I2C_WriteReg(uint8_t addr, uint8_t reg, uint8_t val);
+bool MCAL_I2C_ReadBytes(uint8_t addr, uint8_t startReg, uint8_t count, uint8_t *buf);
+
+void MCAL_NVS_SaveAll(void);
+void MCAL_NVS_SaveRemaining(unsigned long remMs);
+void MCAL_NVS_LoadAll(void);
+
+#endif
+
+
+FILE: Team13_SmartSafe/MCAL_Layer.cpp
+#include "MCAL_Layer.h"
+#include <Wire.h>
+#include <Preferences.h>
+#include <ESP32Servo.h>
+
+static Preferences nvsHandle;
+
+void MCAL_Init(void) {
+  pinMode(PIN_BTN_1, INPUT_PULLUP);
+  pinMode(PIN_BTN_2, INPUT_PULLUP);
+  pinMode(PIN_BTN_3, INPUT_PULLUP);
+  pinMode(PIN_BUZZER, OUTPUT);
+
+  ESP32PWM::allocateTimer(1);
+
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setTimeOut(25);
+
+  nvsHandle.begin("safe_mem", false);
+}
+
+uint8_t MCAL_ReadPin(uint8_t pin) {
+  return digitalRead(pin);
+}
+
+uint16_t MCAL_ReadADC(uint8_t pin) {
+  return analogRead(pin);
+}
+
+bool MCAL_I2C_Ping(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return (Wire.endTransmission() == 0);
+}
+
+bool MCAL_I2C_WriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  return (Wire.endTransmission() == 0);
+}
+
+bool MCAL_I2C_ReadBytes(uint8_t addr, uint8_t startReg, uint8_t count, uint8_t *buf) {
+  Wire.beginTransmission(addr);
+  Wire.write(startReg);
+  if (Wire.endTransmission(false) != 0) return false;
+
+  if (Wire.requestFrom(addr, count) != count) return false;
+  for (uint8_t i = 0; i < count; i++) {
+    buf[i] = Wire.read();
+  }
+  return true;
+}
+
+void MCAL_NVS_SaveAll(void) {
+  nvsHandle.putString("state", gSafe.boxState);
+  nvsHandle.putInt("fails", gSafe.wrongCount);
+  nvsHandle.putBool("tamper", gSafe.tamperFlag);
+  nvsHandle.putString("reason", gSafe.tamperReason);
+  nvsHandle.putULong("rem_ms", gSafe.tamperLeftMs);
+}
+
+void MCAL_NVS_SaveRemaining(unsigned long remMs) {
+  nvsHandle.putULong("rem_ms", remMs);
+}
+
+void MCAL_NVS_LoadAll(void) {
+  String savedState   = nvsHandle.getString("state", "LOCKED");
+  gSafe.wrongCount    = nvsHandle.getInt("fails", 0);
+  gSafe.tamperFlag    = nvsHandle.getBool("tamper", false);
+  gSafe.tamperReason  = nvsHandle.getString("reason", "");
+  gSafe.tamperLeftMs  = nvsHandle.getULong("rem_ms", 0);
+
+  if (gSafe.tamperFlag || savedState == "TAMPER_ALARM") {
+    gSafe.tamperFlag = true;
+    gSafe.boxState   = "TAMPER_ALARM";
+    if (gSafe.tamperReason.length() == 0) gSafe.tamperReason = "TAMPER LOCK";
+    if (gSafe.tamperLeftMs == 0 || gSafe.tamperLeftMs > TAMPER_DUR_MS) {
+      gSafe.tamperLeftMs = TAMPER_DUR_MS;
+    }
+    gSafe.currentAngle = 0;
+    gSafe.recoveryBoot = true;
+  } else if (savedState == "UNLOCKED") {
+    gSafe.boxState     = "UNLOCKED";
+    gSafe.currentAngle = 90;
+    gSafe.recoveryBoot = true;
+  } else {
+    gSafe.boxState     = "LOCKED";
+    gSafe.currentAngle = 0;
+    gSafe.tamperFlag   = false;
+    gSafe.tamperLeftMs = 0;
+  }
+}
+
+
+FILE: Team13_SmartSafe/HAL_Layer.h
+#ifndef HAL_LAYER_H
+#define HAL_LAYER_H
+
+#include "Config.h"
+
+void HAL_Init(void);
+
+void HAL_Servo_Move(int logicalAngle, bool forceMove = false);
+void HAL_Servo_Task(void);
+void HAL_Buzzer_Beep(int freq, int durationMs);
+void HAL_Buzzer_AlarmTask(void);
+void HAL_Buzzer_Stop(void);
+
+bool HAL_MPU_Init(void);
+bool HAL_MPU_CheckShock(bool &shocked);
+uint16_t HAL_LDR_Read(void);
+int HAL_Keypad_GetKey(void);
+
+bool HAL_OLED_IsAlive(void);
+void HAL_OLED_RenderTask(bool wifiOnline);
+
+#endif
+
+
+FILE: Team13_SmartSafe/HAL_Layer.cpp
+#include "HAL_Layer.h"
+#include "MCAL_Layer.h"
+#include <ESP32Servo.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <math.h>
+
+static Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+static Servo lockServo;
+
+static unsigned long servoIgnoreUntil = 0;
+static unsigned long servoDetachAt    = 0;
+static unsigned long oledTimer        = 0;
+static unsigned long buzzerTimer      = 0;
+static bool buzzerToggle              = false;
+static bool oledReady                 = false;
+
+static int lastBtnState[3]            = {HIGH, HIGH, HIGH};
+static unsigned long lastDebounce[3]  = {0, 0, 0};
+
+void HAL_Init(void) {
+  oledReady = oled.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR);
+  HAL_MPU_Init();
+  HAL_Servo_Move(gSafe.currentAngle, true);
+}
+
+void HAL_Servo_Move(int logicalAngle, bool forceMove) {
+  if (gSafe.currentAngle != logicalAngle || forceMove) {
+    gSafe.currentAngle = logicalAngle;
+    int physDeg = (logicalAngle == 90) ? SERVO_OPEN_DEG : SERVO_CLOSED_DEG;
+
+    noTone(PIN_BUZZER);
+    if (!lockServo.attached()) {
+      lockServo.setPeriodHertz(50);
+      lockServo.attach(PIN_SERVO, 600, 2400);
+    }
+    lockServo.write(physDeg);
+    servoDetachAt       = millis() + 900;
+    servoIgnoreUntil    = millis() + 1000;
+    gSafe.delayedSendAt = millis() + 200;
+  }
+}
+
+void HAL_Servo_Task(void) {
+  if (servoDetachAt > 0 && millis() >= servoDetachAt) {
+    servoDetachAt = 0;
+    if (lockServo.attached()) {
+      lockServo.detach();
+    }
+  }
+}
+
+void HAL_Buzzer_Beep(int freq, int durationMs) {
+  if (servoDetachAt > 0) return;
+  tone(PIN_BUZZER, freq, durationMs);
+}
+
+void HAL_Buzzer_Stop(void) {
+  noTone(PIN_BUZZER);
+}
+
+void HAL_Buzzer_AlarmTask(void) {
+  if (!gSafe.tamperFlag || servoDetachAt > 0) return;
+  if (millis() - buzzerTimer > 200) {
+    buzzerTimer = millis();
+    buzzerToggle = !buzzerToggle;
+    if (buzzerToggle) tone(PIN_BUZZER, 2300);
+    else tone(PIN_BUZZER, 1450);
+  }
+}
+
+bool HAL_MPU_Init(void) {
+  if (!MCAL_I2C_WriteReg(MPU_I2C_ADDR, 0x6B, 0x00)) return false;
+  delay(15);
+  return MCAL_I2C_WriteReg(MPU_I2C_ADDR, 0x1C, 0x00);
+}
+
+bool HAL_MPU_CheckShock(bool &shocked) {
+  shocked = false;
+  uint8_t raw[6];
+  if (!MCAL_I2C_ReadBytes(MPU_I2C_ADDR, 0x3B, 6, raw)) return false;
+
+  int16_t ax = (raw[0] << 8) | raw[1];
+  int16_t ay = (raw[2] << 8) | raw[3];
+  int16_t az = (raw[4] << 8) | raw[5];
+
+  if (millis() > servoIgnoreUntil) {
+    float gx = ax / 16384.0f;
+    float gy = ay / 16384.0f;
+    float gz = az / 16384.0f;
+    float totalG = sqrt(gx * gx + gy * gy + gz * gz);
+    if (totalG > SHOCK_G_LIMIT) {
+      shocked = true;
+    }
+  }
+  return true;
+}
+
+uint16_t HAL_LDR_Read(void) {
+  return MCAL_ReadADC(PIN_LDR);
+}
+
+int HAL_Keypad_GetKey(void) {
+  uint8_t pins[3] = {PIN_BTN_1, PIN_BTN_2, PIN_BTN_3};
+  unsigned long now = millis();
+
+  for (int i = 0; i < 3; i++) {
+    int reading = MCAL_ReadPin(pins[i]);
+    if (reading != lastBtnState[i] && (now - lastDebounce[i]) > 50) {
+      lastDebounce[i] = now;
+      lastBtnState[i] = reading;
+      if (reading == LOW) {
+        return (i + 1);
+      }
+    }
+  }
+  return 0;
+}
+
+bool HAL_OLED_IsAlive(void) {
+  return MCAL_I2C_Ping(OLED_I2C_ADDR);
+}
+
+void HAL_OLED_RenderTask(bool wifiOnline) {
+  if (!oledReady || millis() - oledTimer < 250) return;
+  oledTimer = millis();
+
+  if (!HAL_OLED_IsAlive()) return;
+
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  oled.print("SAFE #");
+  oled.print(TEAM_ID_NUM);
+  oled.print(wifiOnline ? "   [ONLINE]" : "  [OFFLINE]");
+
+  oled.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+  oled.setCursor(0, 16);
+  oled.print("STATE: ");
+  oled.println(gSafe.boxState);
+
+  oled.setCursor(0, 30);
+  if (gSafe.tamperFlag) {
+    oled.println("ALERT: " + gSafe.tamperReason);
+    oled.setCursor(0, 44);
+    oled.print("LOCKOUT: ");
+    oled.print((gSafe.tamperLeftMs + 999) / 1000);
+    oled.println("s");
+  } else if (gSafe.boxState == "KEY_ENTRY") {
+    oled.print("PIN: ");
+    for (int i = 0; i < 4; i++) {
+      oled.print(i < gSafe.digitIndex ? "* " : "_ ");
+    }
+  } else if (gSafe.boxState == "ANALOG_REQ") {
+    oled.println("Cover LDR to unlock");
+    oled.setCursor(0, 44);
+    oled.print("LDR: ");
+    oled.print(HAL_LDR_Read());
+  } else if (gSafe.boxState == "UNLOCKED") {
+    oled.println("Press any key to lock");
+  } else {
+    oled.print("Tries: ");
+    oled.print(gSafe.wrongCount);
+    oled.print("/3  LDR:");
+    oled.print(HAL_LDR_Read());
+  }
+
+  oled.display();
+}
+
+
+FILE: Team13_SmartSafe/NetService.h
+#ifndef NET_SERVICE_H
+#define NET_SERVICE_H
+
+#include "Config.h"
+
+void NET_Init(void);
+void NET_Task(void);
+bool NET_IsWiFiConnected(void);
+
+#endif
+
+
+FILE: Team13_SmartSafe/NetService.cpp
+#include "NetService.h"
+#include "HAL_Layer.h"
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+
+static WiFiClient netClient;
+static PubSubClient mqttClient(netClient);
+
+static char mqttTopic[64];
+static unsigned long wifiTimer      = 0;
+static unsigned long mqttTimer      = 0;
+static unsigned long telemetryTimer = 0;
+
+static bool publishTelemetry(void) {
+  if (WiFi.status() != WL_CONNECTED || !mqttClient.connected()) return false;
+
+  JsonDocument doc;
+  doc["safe_state"]           = gSafe.boxState;
+  doc["tamper_alert"]         = gSafe.tamperFlag;
+  doc["failed_attempts"]      = gSafe.wrongCount;
+  doc["ambient_sensor_value"] = HAL_LDR_Read();
+  doc["servo_angle"]          = gSafe.currentAngle;
+  if (gSafe.recoveryBoot) {
+    doc["event"] = "NVS_RECOVERY";
+  }
+
+  char jsonBuf[256];
+  serializeJson(doc, jsonBuf, sizeof(jsonBuf));
+
+  bool sent = mqttClient.publish(mqttTopic, jsonBuf);
+  if (sent && gSafe.recoveryBoot) {
+    gSafe.recoveryBoot = false;
+  }
+  return sent;
+}
+
+void NET_Init(void) {
+  snprintf(mqttTopic, sizeof(mqttTopic), "techquest2026/smartsafe/team-%02d/status", TEAM_ID_NUM);
+  netClient.setTimeout(1);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID_STR, WIFI_PASS_STR);
+  mqttClient.setServer(MQTT_HOST_STR, MQTT_PORT_NUM);
+}
+
+bool NET_IsWiFiConnected(void) {
+  return (WiFi.status() == WL_CONNECTED);
+}
+
+void NET_Task(void) {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (millis() - wifiTimer > 5000) {
+      wifiTimer = millis();
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID_STR, WIFI_PASS_STR);
+    }
+    return;
+  }
+
+  if (!mqttClient.connected()) {
+    if (millis() - mqttTimer > 2500) {
+      mqttTimer = millis();
+      String clientId = "safe13_" + String(random(1000, 9999));
+      if (mqttClient.connect(clientId.c_str())) {
+        publishTelemetry();
+      }
+    }
+  } else {
+    mqttClient.loop();
+  }
+
+  if (gSafe.delayedSendAt > 0 && millis() >= gSafe.delayedSendAt) {
+    gSafe.delayedSendAt = 0;
+    telemetryTimer = millis();
+    publishTelemetry();
+  } else if (millis() - telemetryTimer > 3000) {
+    telemetryTimer = millis();
+    publishTelemetry();
+  }
+}
+
+
+FILE: Team13_SmartSafe/Team13_SmartSafe.ino
+#include "Config.h"
+#include "MCAL_Layer.h"
+#include "HAL_Layer.h"
+#include "NetService.h"
+
+SafeContext gSafe;
+static unsigned long sensorTimer = 0;
+
+static void changeState(String nextState, bool sendNow = true) {
+  gSafe.boxState   = nextState;
+  gSafe.stateTimer = millis();
+  MCAL_NVS_SaveAll();
+  if (sendNow) {
+    gSafe.delayedSendAt = millis() + 50;
+  }
+}
+
+static void raiseTamperAlarm(String reason) {
+  if (gSafe.tamperFlag) return;
+  gSafe.tamperFlag     = true;
+  gSafe.tamperReason   = reason;
+  gSafe.tamperLeftMs   = TAMPER_DUR_MS;
+  gSafe.lastTamperTick = millis();
+  gSafe.lastNvsTick    = millis();
+  gSafe.digitIndex     = 0;
+
+  HAL_Servo_Move(0, true);
+  gSafe.boxState = "TAMPER_ALARM";
+  MCAL_NVS_SaveAll();
+  gSafe.delayedSendAt = millis() + 120;
+}
+
+static void APP_TamperLockoutTask(void) {
+  if (!gSafe.tamperFlag) return;
+
+  unsigned long now = millis();
+  unsigned long dt  = now - gSafe.lastTamperTick;
+  gSafe.lastTamperTick = now;
+
+  if (gSafe.tamperLeftMs > dt) {
+    gSafe.tamperLeftMs -= dt;
+  } else {
+    gSafe.tamperLeftMs = 0;
+  }
+
+  if (now - gSafe.lastNvsTick >= 1000) {
+    gSafe.lastNvsTick = now;
+    MCAL_NVS_SaveRemaining(gSafe.tamperLeftMs);
+  }
+
+  if (gSafe.tamperLeftMs == 0) {
+    HAL_MPU_Init();
+    bool dummyShock = false;
+    bool mpuOk      = HAL_MPU_CheckShock(dummyShock);
+    bool oledOk     = HAL_OLED_IsAlive();
+    uint16_t ldrVal = HAL_LDR_Read();
+    bool ldrOk      = (ldrVal >= 5 && ldrVal <= 4090);
+
+    if (mpuOk && oledOk && ldrOk) {
+      gSafe.tamperFlag   = false;
+      gSafe.tamperReason = "";
+      gSafe.wrongCount   = 0;
+      gSafe.digitIndex   = 0;
+      HAL_Buzzer_Stop();
+      HAL_Buzzer_Beep(1600, 150);
+      changeState("LOCKED");
+    } else {
+      gSafe.tamperLeftMs = 1000;
+    }
+  }
+}
+
+static void APP_SensorsTask(void) {
+  if (millis() - sensorTimer < 70) return;
+  sensorTimer = millis();
+
+  bool shocked = false;
+  bool mpuOk   = HAL_MPU_CheckShock(shocked);
+  bool oledOk  = HAL_OLED_IsAlive();
+
+  if (!mpuOk || !oledOk) {
+    raiseTamperAlarm("I2C WIRE CUT");
+    return;
+  }
+
+  uint16_t ldrVal = HAL_LDR_Read();
+  if (ldrVal < 5 || ldrVal > 4090) {
+    raiseTamperAlarm("LDR WIRE CUT");
+    return;
+  }
+
+  if (shocked) {
+    raiseTamperAlarm("SHOCK > 1.85G");
+    return;
+  }
+
+  if (gSafe.boxState == "ANALOG_REQ") {
+    if (ldrVal > LDR_DARK_LIMIT) {
+      gSafe.wrongCount = 0;
+      HAL_Servo_Move(90, true);
+      changeState("UNLOCKED");
+    } else if (millis() - gSafe.stateTimer > 15000) {
+      gSafe.digitIndex = 0;
+      HAL_Buzzer_Beep(400, 200);
+      changeState("LOCKED");
+    }
+  }
+}
+
+static void APP_KeypadTask(void) {
+  int keyNum = HAL_Keypad_GetKey();
+  unsigned long now = millis();
+
+  if (keyNum > 0 && !gSafe.tamperFlag) {
+    if (gSafe.boxState == "UNLOCKED") {
+      HAL_Servo_Move(0, true);
+      gSafe.digitIndex = 0;
+      changeState("LOCKED");
+      return;
+    }
+
+    if (gSafe.boxState == "LOCKED") {
+      gSafe.digitIndex = 0;
+      gSafe.boxState   = "KEY_ENTRY";
+      gSafe.stateTimer = now;
+    }
+
+    if (gSafe.boxState == "KEY_ENTRY") {
+      HAL_Buzzer_Beep(1200, 60);
+      gSafe.enteredDigits[gSafe.digitIndex++] = keyNum;
+      gSafe.stateTimer = now;
+
+      if (gSafe.digitIndex == 4) {
+        bool match = true;
+        for (int i = 0; i < 4; i++) {
+          if (gSafe.enteredDigits[i] != PASSCODE[i]) match = false;
+        }
+        gSafe.digitIndex = 0;
+
+        if (match) {
+          gSafe.wrongCount = 0;
+          MCAL_NVS_SaveAll();
+          HAL_Buzzer_Beep(1500, 150);
+          changeState("ANALOG_REQ");
+        } else {
+          gSafe.wrongCount++;
+          MCAL_NVS_SaveAll();
+          if (gSafe.wrongCount >= 3) {
+            raiseTamperAlarm("3 WRONG TRIES");
+          } else {
+            HAL_Buzzer_Beep(450, 250);
+            changeState("LOCKED");
+          }
+        }
+      }
+    }
+  }
+
+  if (gSafe.boxState == "KEY_ENTRY" && (now - gSafe.stateTimer > 15000)) {
+    gSafe.digitIndex = 0;
+    changeState("LOCKED");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  MCAL_Init();
+  MCAL_NVS_LoadAll();
+  HAL_Init();
+
+  if (gSafe.tamperFlag) {
+    gSafe.lastTamperTick = millis();
+    gSafe.lastNvsTick    = millis();
+  }
+
+  NET_Init();
+
+  if (!gSafe.tamperFlag) {
+    HAL_Buzzer_Beep(1400, 120);
+  }
+}
+
+void loop() {
+  APP_KeypadTask();
+  APP_SensorsTask();
+  APP_TamperLockoutTask();
+  HAL_Servo_Task();
+  HAL_Buzzer_AlarmTask();
+  HAL_OLED_RenderTask(NET_IsWiFiConnected());
+  NET_Task();
+}

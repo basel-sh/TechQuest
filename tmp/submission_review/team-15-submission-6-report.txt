@@ -1,0 +1,227 @@
+PAGE 1
+TECHQUEST 2026 • CREATIVA GIZA EME INNOVATION LABS OIS × ITIDA
+Smart Industrial Safety & Machine Guard
+Technical Report, System Architecture, Hardware Pinout Schematic & Hour 4 Verification
+Team Name: Team Orbit Team Number: Team 15 (team-15)
+Target Platform: ESP32 DevKit V1 (30-Pin, ESP32-
+D0WD-V3)
+MQTT Topic: techquest2026/smartsafe/team-
+15/status
+1. Executive Summary & System Architecture
+The Smart Industrial Safety & Machine Guard is a fail-secure, multi-factor access control and hazard
+supervision controller built on the dual-core ESP32 platform. It protects industrial machinery by
+combining two-factor operator authentication (4-step PIN entry plus optical LDR verification) with real-
+time physical tamper detection, wire-cut supervision (≤ 500 ms), non-volatile flash recovery, and live
+cloud telemetry.
+To prevent network latency from blocking safety-critical actuation, the firmware enforces strict dual-
+core FreeRTOS isolation synchronized through a mutex-protected shared state (StateLock):
+Core 1 (Safety & Control Loop): Executes the Multi-Factor Finite State Machine
+(AutoSmartApp, ManualOverrideApp, HardwareTestApp), polls all safety sensors, runs the 100
+ms I2C/ADC wire-cut watchdog, drives the native LEDC servo and passive buzzer, updates the
+local OLED HMI, and persists critical state to NVS flash.
+Core 0 (networkTask): Manages Wi-Fi STA connectivity (Giza-Creativa) with SoftAP fallback
+(OrbitGuard_T15 at 192.168.4.1), serves the live local web dashboard and REST API, and
+publishes JSON telemetry to HiveMQ MQTT (broker.hivemq.com:1883) with HTTPS portal
+fallback.
+2. Hardware Wiring Schematic & Pinout Specification
+Power rails are strictly isolated to prevent brownout resets and protect 3.3V logic inputs: high-current
+5V actuators (SG90 Servo and HC-SR501 PIR) draw power from VIN (5V), while all I2C, ADC1,
+and digital logic sensors operate on 3V3 with a shared Common GND.
+Component Module Pin ESP32
+GPIO Power Rail Industrial Role & Electrical Notes
+0.96" OLED
+(SSD1306)
+SDA /
+SCL
+D21 /
+D22
+3V3 +
+GND
+I2C address 0x3C. Local HMI for state,
+masked PIN (****), IP, and fault
+diagnosis; monitored by I2C wire-cut
+watchdog.
+MPU6050 IMU SDA /
+SCL
+D21 /
+D22
+3V3 +
+GND
+I2C address 0x68 (AD0 to GND). Raw
+I2C wake (0x6B=0x00), ±4g range
+(0x1C=0x08, 8192 LSB/g). Triggers
+TAMPER_ALARM on shock > 1.85g.
+TechQuest 2026 — Team Orbit (Team 15) Technical Report & Schematic Page 1 of 5
+PAGE 2
+Component Module Pin ESP32
+GPIO Power Rail Industrial Role & Electrical Notes
+Photoresistor (LDR) S (Analog) D32
+(ADC1)
+3V3 +
+GND
+Factor 2 optical authentication with
+configurable hysteresis. Includes 100kΩ
+pull-down to GND at ESP32 pin for ADC
+wire-cut detection (< 10 or > 4085).
+Flame Sensor (KY-
+026)
+AO D33
+(ADC1)
+3V3 +
+GND
+Continuous analog fire detection; drops
+below calibrated threshold to trigger
+immediate FIRE_HAZARD fail-secure
+shutdown.
+DHT11 Temp
+Sensor
+DATA D23 3V3 +
+GND
+Polled every 2500 ms. Triggers
+OVERHEAT_FLT when temperature
+exceeds NVS-configurable limit (default
+38.0°C).
+IR Obstacle (Avoid) OUT (DO) D26 3V3 +
+GND
+INPUT_PULLUP. Active-LOW danger-
+zone breach detection; forces immediate
+guard lock (0°).
+Reed Switch S / DO D14 3V3 +
+GND
+INPUT_PULLUP. Safety door interlock;
+magnet present = LOW (Closed), door
+opened = DOOR_OPEN fault.
+HC-SR501 PIR OUT D27 VIN
+(5V)
+3.3V-safe logic output. Non-locking worker
+approach warning (yellow stack light and
+dashboard alert).
+SG90 Micro Servo Orange D13 VIN
+(5V)
+Native ESP32 LEDC Channel 0 (Timer 0,
+14-bit @ 50Hz). Smooth stepping between
+0° (Locked) and 90° (Unlocked).
+Passive Buzzer
+(KY-006)
+S / - D25 /
+GND
+GPIO DriveLEDC Channel 4 (Timer 2). Distinct tones
+for keystrokes, unlock, error, and dual-
+tone alarm siren (1650/2700 Hz).
+RGB Stack Light R / G /
+B
+D16/D17/
+D4
+GND Visual status indicator: Blue (Locked),
+Yellow (Approach/Entry), Green
+(Unlocked), Flashing Red (Tamper Alarm).
+Pushbuttons A & BDiagonal
+pins
+D18 /
+D19
+GND INPUT_PULLUP with 30 ms debounce.
+BtnA = 0 / Manual Lock; BtnB = 1 /
+Reset; hold A+B (2.5 s) clears alarm
+when unlocked from lockout.
+Component Selection & Decoy Avoidance
+Two hardware decoys were intentionally excluded to maintain electrical stability and comply with
+hackathon rules: (1) the Passive Buzzer (KY-006) was selected over the Active Buzzer so multi-
+frequency tones and alternating sirens are generated cleanly via LEDC Timer 2 without timer conflict
+with the servo on Timer 0; and (2) the 5V Relay Module (D5, ENABLE_RELAY 0) remains disabled to
+prevent 5V USB rail brownouts during simultaneous Wi-Fi transmission and servo actuation.
+TechQuest 2026 — Team Orbit (Team 15) Technical Report & Schematic Page 2 of 5
+PAGE 3
+3. Multi-Factor Finite State Machine (FSM)
+The primary controller (AutoSmartApp) governs access through deterministic state transitions. Any
+critical safety fault or tamper event overrides all states immediately and forces the servo to 0°.
+State Servo / RGBEntry Condition System Behavior & Next
+Transition
+LOCKED 0° / Blue Clean boot, manual lock, or 30 s
+alarm expiry with all faults cleared.
+Machine interlock SHUTDOWN.
+Pressing BtnA or BtnB enters
+KEY_ENTRY.
+KEY_ENTRY 0° / YellowFirst button press from LOCKED. Collects 4-step PIN (A-B-A-B /
+0-1-0-1), masked as **** on
+OLED. Valid PIN → ANALOG_REQ;
+wrong PIN increments
+failed_attempts (3 fails → 30
+s TAMPER_ALARM).
+ANALOG_REQ 0° / YellowCorrect 4-step PIN verified. Awaits Factor 2 optical trigger
+(covering LDR below NVS
+hysteresis low threshold). Satisfied
+→ UNLOCKED; timeout →
+LOCKED.
+UNLOCKED 90° /
+Green
+Factor 1 + Factor 2 verified, or
+restored from NVS on boot.
+Machine interlock ENABLED. State
+persisted to NVS flash. Manual lock
+→ LOCKED; any hazard/tamper →
+TAMPER_ALARM.
+TAMPER_ALARM 0° / Flash
+Red
+3 wrong PINs, MPU6050 shock >
+1.85g, I2C/ADC wire-cut (< 500
+ms), or critical sensor hazard.
+Immediate fail-secure lock,
+alternating siren, tamper_alert:
+true via MQTT. Buttons and
+dashboard Clear Alarm blocked
+during 30 s lockout.
+4. Hour 4 Surprise Challenge Implementation
+Power-Loss Resilience & Anti-Bypass Architecture: Both Part A (NVS Flash Recovery) and Part
+B (30-Second Tamper Lockout) are integrated directly into AutoSmartApp using ESP32
+Preferences.h (namespace orbit_safe) and synchronized with Core 0 MQTT telemetry.
+Part A: NVS Flash Recovery (Preferences.h)
+Change-Driven Persistence: The controller writes safe_state, failed_attempts,
+tamper_alert, and alarm_rem_ms to NVS flash only when values change, refreshing
+alarm_rem_ms every 2 seconds during an active tamper countdown to minimize flash wear.
+TechQuest 2026 — Team Orbit (Team 15) Technical Report & Schematic Page 3 of 5
+PAGE 4
+UNLOCKED Power-Cycle Recovery: When USB power is disconnected while UNLOCKED (90°)
+and reconnected after 3 seconds, AutoSmartApp::begin() reads orbit_safe, immediately
+restores UNLOCKED, commands the servo to 90°, enables the machine interlock, and sets
+urgentTelemetry = true. A 1-second MPU6050 boot-settle window prevents false shock
+triggers during initial power-on while preserving < 500 ms wire-cut detection.
+Part B: 30-Second TAMPER_ALARM & Anti-Bypass
+Triple Trigger Coverage: A 30-second TAMPER_ALARM is latched on (1) 3 consecutive wrong PIN
+attempts, (2) an MPU6050 shock exceeding 1.85g computed as √(ax2 + ay2 + az2) at 8192
+LSB/g, or (3) an I2C bus failure or ADC line wire-cut detected by the 100 ms watchdog.
+Strict Lockout Enforcement: Throughout the 30-second window, the servo is forced to 0°, the
+passive buzzer sounds an alternating siren, and all local buttons (BtnA, BtnB, A+B) as well as
+dashboard Clear Alarm and Servo commands are blocked.
+USB Power-Cycle Anti-Bypass: If power is cut during the 30-second alarm, rebooting restores
+TAMPER_ALARM from NVS for the remaining duration (minimum 10 s), keeping the servo at 0°
+and inputs disabled until the timer expires and all physical faults are cleared.
+5. Cloud Telemetry, MQTT Schema & Local Dashboard
+Upon every MQTT broker connection (including immediately after USB power-loss recovery), Core 0
+clears its publish timer and sets urgentTelemetry under StateLock so the restored state is
+transmitted instantaneously to the TechQuest 2026 Portal.
+Parameter Configuration Value
+MQTT Broker & Port broker.hivemq.com — TCP Port 1883 (WebSocket SSL Port 8884)
+Team Status Topic techquest2026/smartsafe/team-15/status
+Local Web Dashboard Wi-Fi STA (Giza-Creativa) + SoftAP Fallback OrbitGuard_T15
+(http://192.168.4.1)
+Socket Watchdog Safety 2-second non-blocking socket timeout on Core 0 to prevent IDLE0 Task WDT
+resets
+Published JSON Telemetry Payload
+{
+  "safe_state": "UNLOCKED",
+  "tamper_alert": false,
+  "failed_attempts": 0,
+  "ambient_sensor_value": 1117,
+  "servo_angle": 90
+}
+TechQuest 2026 — Team Orbit (Team 15) Technical Report & Schematic Page 4 of 5
+PAGE 5
+6. Verification & Test Summary
+Hardware & Power Stability: Native LEDC servo drive on D13 eliminated PWM channel
+conflicts; Free Heap remains stable (~178 KB) with zero Task Watchdog resets.
+Multi-Factor & Watchdog Verification: Confirmed PIN A-B-A-B + LDR Factor 2 unlock to 90°,
+3-attempt lockout persistence, and < 500 ms fail-secure shutdown upon I2C/ADC wire-cut or
+MPU6050 > 1.85g shock.
+Portal Integration: Verified live CONNECTED telemetry on the TechQuest 2026 Portal and HiveMQ
+Web Client for team-15 across LOCKED, UNLOCKED, and TAMPER_ALARM transitions.
+TechQuest 2026 — Team Orbit (Team 15) Technical Report & Schematic Page 5 of 5

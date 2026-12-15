@@ -1,0 +1,813 @@
+
+FILE: SmartSafe/ui.cpp
+#include "ui.h"
+#include "safe_state.h"
+#include "devices.h"
+#include "sensors.h"
+
+uint32_t lastDisp = 0;
+
+void drawDisplay() {
+  if (millis() - lastDisp < 200) return;
+  lastDisp = millis();
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print("SAFE: ");
+  display.print(stateName());
+
+  display.setTextSize(2);
+  display.setCursor(0, 18);
+  switch (state) {
+    case ST_LOCKED:
+    case ST_ENTER_PIN:
+      for (uint8_t i = 0; i < PIN_LEN; i++) display.print(i < enteredCount ? '*' : '_');
+      break;
+    case ST_WAIT_ENV:  display.print("LIGHT?");  break;
+    case ST_UNLOCKED:  display.print("OPEN");    break;
+    case ST_TAMPER:    display.print("TAMPER!"); break;
+  }
+
+  display.setTextSize(1);
+  display.setCursor(0, 44);
+  if (state == ST_TAMPER) {
+    uint32_t remSec = (getTamperRemainingMs() + 999) / 1000;
+    display.print(faultReason);
+    display.print(" ");
+    display.print(remSec);
+    display.print("s");
+    if (faultNow) display.print(" FIX");
+  } else {
+    display.print("fails:");
+    display.print(failedAttempts);
+    display.print("  lux:");
+    display.print(ambientValue);
+  }
+  display.setCursor(0, 56);
+  display.print(WiFi.status() == WL_CONNECTED ? "WiFi OK" : "WiFi --");
+  display.print(mqtt.connected() ? "  MQTT OK" : "  MQTT --");
+  display.display();
+}
+
+
+FILE: SmartSafe/devices.cpp
+#include "devices.h"
+
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+Servo lockServo;
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+Preferences prefs;
+
+
+FILE: SmartSafe/fsm.cpp
+#include "fsm.h"
+#include "safe_state.h"
+#include "devices.h"
+#include "buttons.h"
+#include "actuators.h"
+#include "sensors.h"
+
+void enterTamper(const char* reason) {
+  servoForceLock();
+  tamperAlert = true;
+  tamperMuted = false;
+  tamperRemMs = TAMPER_DURATION_MS;
+  lastTamperTone = 0;
+  lastTamperNvsSave = millis();
+  strncpy(faultReason, reason, sizeof(faultReason) - 1);
+  faultReason[sizeof(faultReason) - 1] = '\0';
+  Serial.printf("TAMPER_ALARM (30s)! reason=%s adc=%d fails=%u\n",
+                faultReason, ambientValue, failedAttempts);
+  setState(ST_TAMPER, true);
+}
+
+void registerFail() {
+  failedAttempts++;
+  beep(300, 400);
+  if (failedAttempts >= MAX_ATTEMPTS) {
+    enterTamper("3_FAILS");
+  } else {
+    setState(ST_LOCKED, true);
+  }
+}
+
+bool envCondition = false;
+uint32_t envSince = 0;
+
+bool envMet() {
+  if (!envCondition && ambientValue < ENV_LOW_TH) { envCondition = true; envSince = millis(); }
+  else if (envCondition && ambientValue > ENV_HIGH_TH) envCondition = false;
+  return envCondition && (millis() - envSince >= ENV_HOLD_MS);
+}
+
+void runFSM() {
+  if (faultNow && state != ST_TAMPER) {
+    enterTamper(liveFaultReason);
+  }
+
+  uint32_t now = millis();
+
+  switch (state) {
+    case ST_LOCKED:
+    case ST_ENTER_PIN:
+      for (uint8_t i = 0; i < 3; i++) {
+        if (btn[i].pressedEvent) {
+          btn[i].pressedEvent = false;
+          if (enteredCount < PIN_LEN) entered[enteredCount++] = i + 1;
+          beep(1200, 60);
+          state = ST_ENTER_PIN;
+          stateSince = now;
+        }
+      }
+      if (state == ST_ENTER_PIN && now - stateSince > 8000) {
+        setState(ST_LOCKED, false);
+      }
+      if (enteredCount == PIN_LEN) {
+        bool ok = true;
+        for (uint8_t i = 0; i < PIN_LEN; i++) if (entered[i] != SECRET_PIN[i]) ok = false;
+        if (ok) {
+          envCondition = false;
+          setState(ST_WAIT_ENV, false);
+          beep(1500, 120);
+        } else {
+          registerFail();
+        }
+      }
+      break;
+
+    case ST_WAIT_ENV:
+      if (envMet()) {
+        failedAttempts = 0;
+        servoSetTarget(90);
+        setState(ST_UNLOCKED, true);
+        beep(2000, 200);
+      } else if (now - stateSince > ENV_TIMEOUT_MS) {
+        registerFail();
+      }
+      break;
+
+    case ST_UNLOCKED:
+      if (now - stateSince > UNLOCK_HOLD_MS) {
+        servoSetTarget(0);
+        setState(ST_LOCKED, true);
+        beep(800, 150);
+      }
+      break;
+
+    case ST_TAMPER: {
+      if (resetBtn.pressedEvent) {
+        resetBtn.pressedEvent = false;
+        BUZ_TONE(0);
+        lastTamperTone = 0;
+        tamperMuted = true;
+      }
+
+      uint32_t remMs = getTamperRemainingMs();
+
+      if (now - lastTamperNvsSave >= 1000) {
+        lastTamperNvsSave = now;
+        prefs.putULong("tamper_rem", remMs);
+      }
+
+      if (now >= BOOT_GRACE_MS && !faultNow && remMs == 0) {
+        tamperAlert = false;
+        tamperMuted = false;
+        tamperRemMs = 0;
+        failedAttempts = 0;
+        i2cFailCount = 0;
+        adcFailCount = 0;
+        faultReason[0] = '\0';
+        BUZ_TONE(0);
+        lastTamperTone = 0;
+        setState(ST_LOCKED, true);
+        beep(1000, 120);
+      }
+      break;
+    }
+  }
+
+  for (uint8_t i = 0; i < 3; i++) btn[i].pressedEvent = false;
+  resetBtn.pressedEvent = false;
+}
+
+
+FILE: SmartSafe/sensors.cpp
+#include <math.h>
+#include "sensors.h"
+#include "devices.h"
+
+int ambientValue = 0;
+
+bool i2cAlive(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+bool mpuReadAccel(int16_t &ax, int16_t &ay, int16_t &az) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)MPU_ADDR, 6) != 6) return false;
+  ax = (Wire.read() << 8) | Wire.read();
+  ay = (Wire.read() << 8) | Wire.read();
+  az = (Wire.read() << 8) | Wire.read();
+  return true;
+}
+
+int readAmbient() {
+  long s = 0;
+  for (int i = 0; i < 4; i++) s += analogRead(PIN_LDR);
+  return s / 4;
+}
+
+uint32_t lastFaultPoll = 0;
+uint8_t i2cFailCount = 0, adcFailCount = 0;
+bool faultNow = false;
+char liveFaultReason[16] = "";
+
+void checkFaults() {
+  if (millis() - lastFaultPoll < FAULT_POLL_MS) return;
+  lastFaultPoll = millis();
+
+  ambientValue = readAmbient();
+
+  if (millis() < BOOT_GRACE_MS) {
+    i2cFailCount = adcFailCount = 0;
+    faultNow = false;
+    liveFaultReason[0] = '\0';
+    return;
+  }
+
+  bool fault = false;
+  const char* reason = "";
+
+  if (!i2cAlive(OLED_ADDR) || !i2cAlive(MPU_ADDR)) {
+    if (i2cFailCount < 250) i2cFailCount++;
+  } else {
+    i2cFailCount = 0;
+  }
+  if (i2cFailCount >= 2) { fault = true; reason = "I2C"; }
+
+  if (ambientValue < ADC_FAULT_LOW || ambientValue > ADC_FAULT_HIGH) {
+    if (adcFailCount < 250) adcFailCount++;
+  } else {
+    adcFailCount = 0;
+  }
+  if (adcFailCount >= 2) { fault = true; reason = "ADC"; }
+
+  int16_t ax, ay, az;
+  if (i2cFailCount == 0 && mpuReadAccel(ax, ay, az)) {
+    float gForce = sqrtf((float)ax * ax + (float)ay * ay + (float)az * az) / 16384.0f;
+    if (gForce > SHOCK_G_THRESH) {
+      fault = true;
+      reason = "SHOCK>1.85g";
+    }
+  }
+
+  faultNow = fault;
+  strncpy(liveFaultReason, reason, sizeof(liveFaultReason) - 1);
+  liveFaultReason[sizeof(liveFaultReason) - 1] = '\0';
+}
+
+void initSensors() {
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(100000);
+  Wire.setTimeOut(20);
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0);
+  Wire.endTransmission();
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1C);
+  Wire.write(0x00);
+  Wire.endTransmission();
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1A);
+  Wire.write(0x04);
+  Wire.endTransmission();
+  delay(150);
+}
+
+
+FILE: SmartSafe/secrets.h
+#pragma once
+
+// WiFi credentials - do not share or commit this file
+
+#define WIFI_SSID     "Giza-Creativa"
+#define WIFI_PASS     "Cer@@cce$$44"
+
+
+FILE: SmartSafe/buttons.h
+#pragma once
+
+// Debounced push buttons
+
+#include "config.h"
+
+struct Button {
+  uint8_t pin;
+  bool    rawLast = HIGH;
+  bool    stable  = HIGH;
+  uint32_t lastChange = 0;
+  bool    pressedEvent = false;
+};
+
+extern Button btn[3];
+extern Button resetBtn;
+
+void initButtons();
+void updateButtons();
+
+
+FILE: SmartSafe/actuators.cpp
+#include "actuators.h"
+#include "devices.h"
+#include "safe_state.h"
+
+int servoPos = 0, servoTarget = 0;
+uint32_t servoLast = 0;
+
+void servoSetTarget(int a) { servoTarget = a; }
+
+void servoForceLock() {
+  servoPos = servoTarget = 0;
+  lockServo.write(0);
+}
+
+void servoForceUnlock() {
+  servoPos = servoTarget = 90;
+  lockServo.write(90);
+}
+
+void servoUpdate() {
+  if (servoPos == servoTarget) return;
+  if (millis() - servoLast < 15) return;
+  servoLast = millis();
+  servoPos += (servoTarget > servoPos) ? 2 : -2;
+  if (abs(servoTarget - servoPos) < 2) servoPos = servoTarget;
+  lockServo.write(servoPos);
+}
+
+uint32_t beepEnd = 0;
+bool beepOn = false;
+uint16_t lastTamperTone = 0;
+
+void beep(uint16_t freq, uint16_t ms) {
+  BUZ_TONE(freq);
+  beepEnd = millis() + ms;
+  beepOn = true;
+}
+
+void buzzerUpdate() {
+  if (state == ST_TAMPER) {
+    if (tamperMuted || getTamperRemainingMs() == 0) {
+      if (lastTamperTone != 0) { BUZ_TONE(0); lastTamperTone = 0; }
+      beepOn = false;
+      return;
+    }
+    uint16_t f = ((millis() / 250) % 2) ? 1800 : 900;
+    if (f != lastTamperTone) {
+      lastTamperTone = f;
+      BUZ_TONE(f);
+    }
+    beepOn = false;
+    return;
+  }
+  if (beepOn && millis() >= beepEnd) {
+    BUZ_TONE(0);
+    beepOn = false;
+  }
+}
+
+void initActuators(bool unlocked) {
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  lockServo.setPeriodHertz(50);
+  lockServo.attach(PIN_SERVO, 500, 2400);
+  if (unlocked) {
+    servoForceUnlock();
+  } else {
+    servoForceLock();
+  }
+
+  BUZ_INIT();
+  BUZ_TONE(0);
+}
+
+
+FILE: SmartSafe/mqtt_link.h
+#pragma once
+
+// WiFi and MQTT telemetry
+
+void initNetwork();
+void netUpdate();
+
+
+FILE: SmartSafe/ui.h
+#pragma once
+
+// OLED rendering
+
+void drawDisplay();
+
+
+FILE: SmartSafe/devices.h
+#pragma once
+
+// Shared hardware and library objects
+
+#include <Wire.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <ESP32Servo.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Preferences.h>
+
+extern Adafruit_SSD1306 display;
+extern Servo lockServo;
+extern WiFiClient wifiClient;
+extern PubSubClient mqtt;
+extern Preferences prefs;
+
+
+FILE: SmartSafe/fsm.h
+#pragma once
+
+// Safe state machine
+
+void runFSM();
+
+
+FILE: SmartSafe/safe_state.cpp
+#include "safe_state.h"
+#include "devices.h"
+
+State state = ST_LOCKED;
+
+const char* stateName() {
+  switch (state) {
+    case ST_UNLOCKED: return "UNLOCKED";
+    case ST_TAMPER:   return "TAMPER_ALARM";
+    default:          return "LOCKED";
+  }
+}
+
+const char* portalState() {
+  switch (state) {
+    case ST_LOCKED:    return "LOCKED";
+    case ST_ENTER_PIN: return "KEY_ENTRY";
+    case ST_WAIT_ENV:  return "ANALOG_REQ";
+    case ST_UNLOCKED:  return "UNLOCKED";
+    case ST_TAMPER:    return "TAMPER_ALARM";
+  }
+  return "LOCKED";
+}
+
+uint8_t  entered[PIN_LEN];
+uint8_t  enteredCount = 0;
+uint8_t  failedAttempts = 0;
+bool     tamperAlert = false;
+bool     tamperMuted = false;
+bool     recoveryEventPending = false;
+uint32_t stateSince = 0;
+uint32_t tamperRemMs = TAMPER_DURATION_MS;
+uint32_t lastTamperNvsSave = 0;
+char     faultReason[16] = "";
+
+uint32_t getTamperRemainingMs() {
+  if (state != ST_TAMPER) return 0;
+  uint32_t elapsed = millis() - stateSince;
+  return (elapsed < tamperRemMs) ? (tamperRemMs - elapsed) : 0;
+}
+
+void saveStateToNVS() {
+  uint8_t persistState = (uint8_t)state;
+  if (state == ST_ENTER_PIN || state == ST_WAIT_ENV) {
+    persistState = (uint8_t)ST_LOCKED;
+  }
+  prefs.putUChar("state", persistState);
+  prefs.putUChar("fails", failedAttempts);
+  prefs.putBool("tamper", tamperAlert);
+  prefs.putString("reason", faultReason);
+  prefs.putULong("tamper_rem", (state == ST_TAMPER) ? getTamperRemainingMs() : 0);
+}
+
+void loadStateFromNVS() {
+  uint8_t savedState = prefs.getUChar("state", (uint8_t)ST_LOCKED);
+  failedAttempts     = prefs.getUChar("fails", 0);
+  tamperAlert        = prefs.getBool("tamper", false);
+  tamperRemMs        = prefs.getULong("tamper_rem", TAMPER_DURATION_MS);
+  String savedReason = prefs.getString("reason", "");
+  strncpy(faultReason, savedReason.c_str(), sizeof(faultReason) - 1);
+  faultReason[sizeof(faultReason) - 1] = '\0';
+
+  if (tamperAlert || savedState == (uint8_t)ST_TAMPER) {
+    state = ST_TAMPER;
+    tamperAlert = true;
+    tamperMuted = false;
+    if (tamperRemMs > TAMPER_DURATION_MS) tamperRemMs = TAMPER_DURATION_MS;
+    recoveryEventPending = true;
+  } else if (savedState == (uint8_t)ST_UNLOCKED) {
+    state = ST_UNLOCKED;
+    tamperAlert = false;
+    tamperRemMs = 0;
+    recoveryEventPending = true;
+  } else {
+    state = ST_LOCKED;
+    tamperAlert = false;
+    tamperRemMs = 0;
+  }
+  stateSince = millis();
+  lastTamperNvsSave = stateSince;
+  enteredCount = 0;
+}
+
+void setState(State s, bool persist) {
+  state = s;
+  stateSince = millis();
+  enteredCount = 0;
+  if (persist) saveStateToNVS();
+}
+
+
+FILE: SmartSafe/actuators.h
+#pragma once
+
+// Servo lock and buzzer
+
+#include "config.h"
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  #define BUZ_INIT()  ledcAttach(PIN_BUZZER, 2000, 8)
+  #define BUZ_TONE(f) ledcWriteTone(PIN_BUZZER, (f))
+#else
+  #define BUZ_INIT()  do { ledcSetup(4, 2000, 8); ledcAttachPin(PIN_BUZZER, 4); } while (0)
+  #define BUZ_TONE(f) ledcWriteTone(4, (f))
+#endif
+
+extern int servoPos, servoTarget;
+extern uint16_t lastTamperTone;
+
+void initActuators(bool unlocked);
+void servoSetTarget(int a);
+void servoForceLock();
+void servoForceUnlock();
+void servoUpdate();
+void beep(uint16_t freq, uint16_t ms);
+void buzzerUpdate();
+
+
+FILE: SmartSafe/buttons.cpp
+#include "buttons.h"
+
+Button btn[3];
+Button resetBtn;
+
+void updateButton(struct Button &b, uint32_t now) {
+  bool raw = digitalRead(b.pin);
+  if (raw != b.rawLast) {
+    b.rawLast = raw;
+    b.lastChange = now;
+  }
+  if ((now - b.lastChange) > DEBOUNCE_MS && raw != b.stable) {
+    b.stable = raw;
+    if (raw == LOW) b.pressedEvent = true;
+  }
+}
+
+void updateButtons() {
+  uint32_t now = millis();
+  for (uint8_t i = 0; i < 3; i++) updateButton(btn[i], now);
+  updateButton(resetBtn, now);
+}
+
+void initButtons() {
+  for (uint8_t i = 0; i < 3; i++) {
+    btn[i].pin = PIN_BTN[i];
+    pinMode(PIN_BTN[i], INPUT_PULLUP);
+  }
+  resetBtn.pin = PIN_RESET_BTN;
+  pinMode(PIN_RESET_BTN, INPUT_PULLUP);
+}
+
+
+FILE: SmartSafe/SmartSafe.ino
+// Smart Safe - ESP32 entry point
+
+#include "config.h"
+#include "devices.h"
+#include "safe_state.h"
+#include "buttons.h"
+#include "actuators.h"
+#include "sensors.h"
+#include "fsm.h"
+#include "ui.h"
+#include "mqtt_link.h"
+
+void setup() {
+  Serial.begin(115200);
+  initButtons();
+  analogReadResolution(12);
+
+  prefs.begin("smartsafe", false);
+  loadStateFromNVS();
+
+  initActuators(state == ST_UNLOCKED);
+  initSensors();
+
+  display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  display.clearDisplay();
+  display.display();
+
+  Serial.printf("BOOT NVS -> state=%s tamper=%d rem=%lums fails=%u recovery=%d\n",
+                portalState(), tamperAlert, tamperRemMs, failedAttempts, recoveryEventPending);
+
+  initNetwork();
+}
+
+void loop() {
+  updateButtons();
+  checkFaults();
+  runFSM();
+  servoUpdate();
+  buzzerUpdate();
+  drawDisplay();
+  netUpdate();
+}
+
+
+FILE: SmartSafe/sensors.h
+#pragma once
+
+// LDR, MPU6050 and fault detection
+
+#include "config.h"
+
+extern int     ambientValue;
+extern uint8_t i2cFailCount, adcFailCount;
+extern bool    faultNow;
+extern char    liveFaultReason[16];
+
+void initSensors();
+void checkFaults();
+
+
+FILE: SmartSafe/mqtt_link.cpp
+#include "mqtt_link.h"
+#include "secrets.h"
+#include "safe_state.h"
+#include "devices.h"
+#include "actuators.h"
+#include "sensors.h"
+
+uint32_t lastWifiTry = 0, lastMqttTry = 0, lastPub = 0;
+State   lastPubState = ST_LOCKED;
+uint8_t lastPubFails = 0;
+bool    lastPubTamper = false;
+int     lastPubServo = 0;
+
+void netUpdate() {
+  uint32_t now = millis();
+  if (WiFi.status() != WL_CONNECTED) {
+    if (now - lastWifiTry > 8000) {
+      lastWifiTry = now;
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+    return;
+  }
+  if (!mqtt.connected()) {
+    if (now - lastMqttTry > 5000) {
+      lastMqttTry = now;
+      if (mqtt.connect(MQTT_CLIENT_ID)) lastPub = 0;
+    }
+    return;
+  }
+  mqtt.loop();
+
+  bool changed = (state != lastPubState) || (failedAttempts != lastPubFails) ||
+                 (tamperAlert != lastPubTamper) || (servoTarget != lastPubServo) ||
+                 recoveryEventPending;
+  if (changed || now - lastPub > 3000) {
+    lastPub = now;
+    lastPubState = state;
+    lastPubFails = failedAttempts;
+    lastPubTamper = tamperAlert;
+    lastPubServo = servoTarget;
+
+    char buf[240];
+    if (recoveryEventPending) {
+      snprintf(buf, sizeof(buf),
+        "{\"safe_state\":\"%s\",\"tamper_alert\":%s,\"failed_attempts\":%u,"
+        "\"ambient_sensor_value\":%d,\"servo_angle\":%d,\"event\":\"NVS_RECOVERY\"}",
+        portalState(), tamperAlert ? "true" : "false",
+        failedAttempts > 3 ? 3 : failedAttempts,
+        ambientValue, servoTarget >= 45 ? 90 : 0);
+      recoveryEventPending = false;
+    } else {
+      snprintf(buf, sizeof(buf),
+        "{\"safe_state\":\"%s\",\"tamper_alert\":%s,\"failed_attempts\":%u,"
+        "\"ambient_sensor_value\":%d,\"servo_angle\":%d}",
+        portalState(), tamperAlert ? "true" : "false",
+        failedAttempts > 3 ? 3 : failedAttempts,
+        ambientValue, servoTarget >= 45 ? 90 : 0);
+    }
+    mqtt.publish(MQTT_TOPIC, buf);
+  }
+}
+
+void initNetwork() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(512);
+  mqtt.setSocketTimeout(2);
+}
+
+
+FILE: SmartSafe/safe_state.h
+#pragma once
+
+// Safe state, counters and NVS persistence
+
+#include "config.h"
+
+enum State : uint8_t {
+  ST_LOCKED = 0,
+  ST_ENTER_PIN = 1,
+  ST_WAIT_ENV = 2,
+  ST_UNLOCKED = 3,
+  ST_TAMPER = 4
+};
+
+extern State    state;
+extern uint8_t  entered[];
+extern uint8_t  enteredCount;
+extern uint8_t  failedAttempts;
+extern bool     tamperAlert;
+extern bool     tamperMuted;
+extern bool     recoveryEventPending;
+extern uint32_t stateSince;
+extern uint32_t tamperRemMs;
+extern uint32_t lastTamperNvsSave;
+extern char     faultReason[16];
+
+const char* stateName();
+const char* portalState();
+uint32_t getTamperRemainingMs();
+void saveStateToNVS();
+void loadStateFromNVS();
+void setState(State s, bool persist = true);
+
+
+FILE: SmartSafe/config.h
+#pragma once
+
+// Pins, addresses, thresholds and timings
+
+#include <Arduino.h>
+
+#define TEAM_NUM      "12"
+#define MQTT_HOST     "broker.hivemq.com"
+#define MQTT_PORT     1883
+#define MQTT_CLIENT_ID "vault-team-" TEAM_NUM
+#define MQTT_TOPIC    "techquest2026/smartsafe/team-" TEAM_NUM "/status"
+
+const uint8_t PIN_BTN[3]    = {25, 26, 27};
+const uint8_t PIN_RESET_BTN = 32;
+const uint8_t PIN_LDR       = 34;
+const uint8_t PIN_SERVO     = 18;
+const uint8_t PIN_BUZZER    = 19;
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+const uint8_t OLED_ADDR = 0x3C;
+const uint8_t MPU_ADDR  = 0x68;
+
+const uint8_t  SECRET_PIN[5]      = {1, 2, 3, 1, 3};
+const uint8_t  PIN_LEN            = 5;
+const uint8_t  MAX_ATTEMPTS       = 3;
+const uint32_t ENV_TIMEOUT_MS     = 15000;
+const uint32_t UNLOCK_HOLD_MS     = 10000;
+
+const int ENV_HIGH_TH             = 2500;
+const int ENV_LOW_TH              = 1800;
+const uint32_t ENV_HOLD_MS        = 1000;
+
+const int ADC_FAULT_LOW           = 10;
+const int ADC_FAULT_HIGH          = 4085;
+const float SHOCK_G_THRESH        = 1.85f;
+const uint32_t FAULT_POLL_MS      = 50;
+const uint32_t BOOT_GRACE_MS      = 3000;
+const uint32_t TAMPER_DURATION_MS = 30000;
+
+const uint32_t DEBOUNCE_MS        = 30;

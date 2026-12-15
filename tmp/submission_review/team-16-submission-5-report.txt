@@ -1,0 +1,469 @@
+PAGE 1
+RAB  /  SENTINEL VAULT  /  TECHQUEST 2026
+01
+TECHQUEST COMPETITION 2026 / TEAM 16
+Sentinel Vault
+Smart IoT Multi-Factor Safe Lock
+Project identity
+Details
+Team
+RAB · Team 16
+Venue
+Creativa Giza · EME Innovation Labs · OIS × ITIDA
+Submission
+Technical schematic & report · 10 December 2026
+Firmware baseline
+ad792cd · main · “Everytihing is implemented”
+Platform
+Classic ESP32 DevKit · PlatformIO · Arduino framework
+Abstract
+Sentinel Vault combines a four-digit local credential, a calibrated photoresistor challenge, motion
+and sensor-health supervision, and a servo-driven latch. The controller uses a non-blocking
+finite-state machine (FSM), non-volatile security records and an independent MQTT worker to
+preserve local security during network outages. The current build supports the two power-loss
+recovery challenges through saved state and timed alarm restoration. Bench measurements
+establish usable light contrast, sensor identity and replacement-servo pulse settings; host regression
+coverage supports the logic, while full physical validation remains incomplete.
+Revision-specific disclosure. This report describes the latest silent firmware, not the older
+60/600-second design. The buzzer has been removed, so the mandatory alternating-siren behavior is
+not fulfilled. Complete ADC wire-cut discrimination and sub-500 ms physical fault response are not
+yet established.
+Source baseline: public project repository, team bench log, supplied competition portal snapshot and
+team-provided surprise challenge wording. Evidence levels are stated throughout. No firmware changes or
+submission upload were performed.
+
+PAGE 2
+RAB  /  SENTINEL VAULT  /  TECHQUEST 2026
+02
+TECHNICAL REPORT / 02
+Design objectives & component
+strategy
+Requirement mapping and final hardware choices [1–4].
+The project is a low-cost, local-first proof of concept for a safe latch. The design separates credential
+entry, physical challenge, tamper sensing, actuation, persistent state and telemetry. A light change
+is a second interaction, not a secret or biometric; it cannot by itself provide strong identity
+assurance.
+Objective
+Implementation / engineering rationale
+Local credential
+Three buttons provide numeric PIN entry without a matrix keypad. Active-low
+inputs and 25 ms debounce suppress contact chatter.
+Analog factor
+KY-018-style LDR divider on ADC1, which remains usable with Wi-Fi enabled.
+Hysteresis and dwell reject unstable light readings.
+Tamper supervision
+Six-axis MPU module detects acceleration and rotation; I2C status and raw ADC
+checks flag suspected faults.
+Actuation
+SG90 positional servo uses measured lock/open pulses; inexpensive and easy to
+demonstrate, but not a high-security mechanical lock.
+Local HMI
+SSD1306 OLED presents state, masked entry, countdown, recovery and offline
+information.
+Persistence
+ESP32 Preferences/NVS stores validated security state, attempts, alarm and
+pending recovery event.
+IoT
+Wi-Fi STA + public MQTT with an independent network task; portal and optional
+read-only Flutter monitoring.
+Bill of materials (current configuration)
+Qty
+Component
+Role / selection note
+1
+ESP32 DevKit + USB cable
+Wi-Fi, ADC1, GPIO, I2C, PWM and NVS
+1
+MPU module (0x70 identity)
+Motion; MPU6500-compatible variant
+1
+SSD1306 128×64 OLED
+Low-pin-count shared I2C display
+1
+Three-pin LDR module
+Analog divider with onboard 10 kΩ resistor
+1
+SG90 replacement servo
+Mechanical latch, 50 Hz PWM
+3
+Normally-open switches
+Cycle, enter, delete
+1 set
+Breadboard + jumper wires
+Prototype interconnection
+0 fitted
+Passive buzzer / external bias resistor
+Removed / not fitted; see limitations
+Resource policy: laptop USB only; no external supply or added capacitors. No additional component purchase is
+claimed. Confirm organizer-issued component eligibility, including the motion-sensor variant.
+
+PAGE 3
+RAB  /  SENTINEL VAULT  /  TECHQUEST 2026
+03
+TECHNICAL REPORT / 03
+Technical schematic & wiring
+Figure 1 is redrawn from the actual final pin assignments; it supersedes older buzzer/external-supply schematics.
+ESP32 DevKit
+GPIO25 / 26 / 27
+ADC1 GPIO34
+I2C GPIO21 / 22
+PWM GPIO18
+3V3 / VIN / GND
+3 × buttons
+each switch → GND
+25/26/27
+KY-018 LDR
+S → ADC; 3V3 / GND
+34
+Laptop USB
+sole 5 V source
+USB
+MPU module
+0x68; 3V3 / GND
+21/22
+ OLED SSD1306
+0x3C; 3V3 / GND
+21/22
+SG90 latch
+VIN 5 V / GND
+18 PWM
+Common GND across every device. GPIO19 unused; no external LDR bias resistor fitted.
+Figure 1. Functional interconnect schematic (not a PCB layout). Signal routes are shown; the power and ground
+connections are specified explicitly below.
+Device
+Signal pin(s)
+Power / other terminals
+MPU
+SDA 21, SCL 22
+3V3, GND; AD0 low if exposed; INT/XDA/XCL
+NC
+OLED
+SDA 21, SCL 22
+3V3, GND; I2C 0x3C
+LDR
+S → GPIO34
+Middle pin 3V3; minus pin GND
+CYCLE / ENTER / DELETE
+25 / 26 / 27
+Other terminal to GND; INPUT_PULLUP
+SG90
+Orange → GPIO18
+Red → verified USB-derived VIN; brown →
+GND
+Unused
+GPIO19, 32, 33
+GPIO19 disconnected; 32/33 reserved
+Electrical constraints
+The servo supply was observed at 4.95 V in the earlier diagnostic, but voltage under peak load and
+the USB current budget are not established. Use common ground, short wires and 3.3 V I2C pull-ups;
+never feed 5 V into an ESP32 GPIO. The servo is not powered from 3V3. Disconnect USB before
+rewiring. Confirm the servo does not bind or stall. The replacement servo moved successfully, but its
+logical angle is not physical position feedback.
+
+PAGE 4
+RAB  /  SENTINEL VAULT  /  TECHQUEST 2026
+04
+TECHNICAL REPORT / 04
+Firmware architecture & control flow
+Production environment: esp32dev, espressif32@6.12.0, Arduino framework, serial 115200 baud [3].
+BOOT
+NVS + checks
+LOCKED
+Start: ENTER
+PIN ENTRY
+4 digits
+LIGHT FACTOR
+Fresh cover
+UNLOCKED
+5 s / manual lock
+DENIED
+Wrong / timeout
+relock
+TAMPER_ALARM
+Lock + persist + ignore keys; min. 30 s
+third wrong PIN
+fault
+healthy + timer
+Sensor/storage/control faults override every normal state. Saved alarm has priority at boot.
+Figure 2. Simplified normal FSM and fault-priority path. Boot recovery branches depend on validated NVS; see
+Section 06.
+The main control loop owns button events, sensor sampling, authentication, OLED and actuator
+decisions. It uses unsigned elapsed-time scheduling rather than blocking authentication delays. A
+separate FreeRTOS latch guard checks the control heartbeat and commands LOCK if the control
+deadline exceeds 150 ms. The network worker is isolated from security decisions.
+Module
+Responsibility
+include/Config.h
+Pin assignments, calibration, thresholds, timing and team/broker
+settings.
+include/Model.h
+Internal FSM state and snapshot shared with the HMI and telemetry.
+include/SecurityStore.h
+Versioned 24-byte record, validation, checksum, readback, migration
+and emergency persistence.
+src/main.cpp
+FSM, motion and ADC supervision, servo, state transitions and startup
+recovery.
+src/Hmi.cpp
+SSD1306 rendering, masked credential, recovery and alarm countdown.
+src/Telemetry.cpp
+Separate Wi-Fi/MQTT task, periodic status and QoS 1 recovery events.
+src/Diagnostics.cpp; src/bench/
+Startup diagnostics and dedicated component/ I2C bench environments.
+test/host/
+Native C++ mocks, regression cases and OLED framebuffer preview.
+Authentication sequence
+ENTER starts entry; CYCLE advances the candidate digit from 0 to 9 and wraps; ENTER commits it
+and resets the candidate; DELETE removes the previous committed digit. The fourth committed digit
+triggers PIN verification. A valid PIN arms a fresh exposed-to-covered light transition; PIN alone
+cannot open the latch. The valid two-step sequence persists UNLOCKED before commanding open. A
+five-second access window or manual lock returns the safe to LOCKED. The repository contains a
+demonstration PIN; it must not be treated as a production secret.
+
+PAGE 5
+RAB  /  SENTINEL VAULT  /  TECHQUEST 2026
+05
+TECHNICAL REPORT / 05
+Calibration & sensor supervision
+Measured observations versus configured thresholds [4, 5].
+0
+1000
+2000
+3000
+4095
+Room light
+1140
+Covered
+3228
+1975
+2400
+Figure 3. Observed ADC ranges (thick lines), filtered reference values (dots), and configured release/cover
+thresholds (dashed lines). These are bench ADC counts, not lux measurements.
+Parameter
+Value / interpretation
+Exposed reference / room raw range
+1140 / 1084–1235
+Covered reference / covered raw range
+3228 / 3210–3377
+Reference contrast
+2088 ADC counts (covered − exposed)
+Release / cover thresholds
+≤1975 / ≥2400; cover raises ADC
+Sampling and filtering
+20 ms; EMA α=0.20; 150 ms exposed and 300 ms covered dwell
+Fault rail flags
+≤10 or ≥4085; suspected anomaly only
+Servo PWM / logical state
+LOCK 2000 µs (0°); OPEN 1000 µs (90°); 50 Hz. Bench library
+commands 180° and 0° respectively.
+Motion sensor
+The I2C scan found 0x68 and OLED 0x3C; the motion WHO_AM_I register 0x75 returned 0x70. The
+driver supports MPU6050 (0x68) and MPU6500-compatible identity (0x70) at bus address 0x68/0x69.
+It uses a ±4g accelerometer range (8192 LSB/g), ±500°/s gyro range (65.5 LSB/(°/s)), and checks
+register configuration and fresh motion reads. The absolute magnitude sqrt(ax² + ay² + az²) triggers
+on >1.85g (≈18.14 m/s²); stationary tilt is separately checked at 15°, with deviation 0.35g and gyro
+65°/s thresholds. These are implemented thresholds, not physical calibration accuracy
+measurements.
+Fault detection and limitations
+I2C NACK, short/invalid reads, OLED faults, implausible ADC values and motion can trigger
+TAMPER_ALARM. The 150 ms independent guard provides a fallback for control stalls. GPIO34 has no
+internal pull resistor, so an open signal may float into a valid range. The no-resistor prototype cannot
+guarantee detection of every LDR wire interruption; S, VCC and GND cut tests and approved bias
+hardware are needed. The 500 ms physical fault-to-lock-command requirement is unverified.
+
+PAGE 6
+RAB  /  SENTINEL VAULT  /  TECHQUEST 2026
+06
+TECHNICAL REPORT / 06
+Surprise challenges & persistence
+Current revision: 30-second alarm policy for every new three-failure batch [2–4].
+Challenge A — USB power cut while unlocked
+Requirement: unplug USB for 3 seconds during UNLOCKED; restore the open latch, OLED UNLOCKED!
+and MQTT recovery. The firmware saves UNLOCKED before commanding the latch, validates NVS on
+boot and restores the open target after bounded sensor startup validation. It restarts the full
+five-second opening window; active faults override saved UNLOCKED. The recovery event persists
+independently of later relock and is retried until broker PUBACK.
+Challenge B — brute-force, shock, wire-cut and anti-bypass
+The third wrong committed PIN, a qualifying motion event or detected sensor fault triggers
+TAMPER_ALARM. The latch commands LOCK before display/network work; keypad input is rejected
+and the alarm is stored. An active fault extends locking beyond the minimum interval; release
+requires healthy sensors and timer completion. Reboot restores the saved alarm and restarts its
+complete duration, rather than using a stale millis() deadline.
+Policy change. Earlier documentation describes 60 s for the first three wrong PINs and 600 s for
+later batches. Latest Config.h and main.cpp instead apply 30 s to every new three-failure batch.
+Existing longer alarms in NVS retain their saved duration. The alternating siren is absent in this build;
+OLED, serial and MQTT are visual/data alerts only.
+NVS security record
+Record item
+Behavior
+Namespace / key
+sentinel / sec_v2; older security key migrated conservatively
+State, attempts, tier, cause
+SavedState Locked/Unlocked/Alarm; alarm cause, failed attempts and
+historical tier. tamper_alert derived from Alarm.
+Duration, sequence, pending event
+Alarm duration (30/60/600 s accepted for legacy records), recovery ID and
+recovered state
+Integrity
+Version marker, fixed 24-byte encoding, checksum, checked write and
+readback. Invalid state fails closed.
+Power loss during an uncommitted flash write cannot be guaranteed atomic with physical actuator
+motion. The system has no battery-backed clock or mechanical feedback. Restarting the full alarm
+interval is deliberately conservative. Do not erase NVS during jury tests. An earlier physical alarm
+restore and return to LOCKED is reported in repository documentation; full USB-cut-while-open
+behavior is covered by host scenarios but still requires physical rehearsal.
+
+PAGE 7
+RAB  /  SENTINEL VAULT  /  TECHQUEST 2026
+07
+TECHNICAL REPORT / 07
+Internet telemetry & mobile
+monitoring
+Protocol contract at the inspected main commit [3].
+ESP32 publisher
+Wi-Fi STA
+status QoS 0 / event QoS 1
+HiveMQ broker
+broker.hivemq.com
+TCP 1883, MQTT 3.1.1
+Jury portal
+Team 16 status
+Flutter subscriber
+Optional read-only app
+MQTT
+Internet; separate network task
+No inbound unlock commands; all authentication decisions stay on the ESP32.
+Figure 4. Internet-based publisher/subscriber architecture. The mobile phone need not join the ESP32 Wi-Fi
+network.
+Connection
+Actual configuration
+Broker
+broker.hivemq.com:1883, MQTT 3.1.1, Wi-Fi station mode
+Status topic
+techquest2026/smartsafe/team-16/status
+Recovery topic
+techquest2026/smartsafe/team-16/recovery
+Delivery
+Status QoS 0, approximately 2 s heartbeat / update; recovery QoS 1 with PUBACK
+Credentials
+Private LocalConfig.h or build configuration; blank SSID disables telemetry.
+Status payload (example only)
+{
+  "safe_state": "LOCKED",
+  "tamper_alert": false,
+  "failed_attempts": 0,
+  "ambient_sensor_value": 1140,
+  "servo_angle": 0,
+  "topic": "techquest2026/smartsafe/team-16/status"
+}
+Recovery adds event=POWER_RECOVERY, event_id and recovered_state. A broker PUBACK confirms
+broker acceptance, not portal receipt. The repository quickstart reports a live Team 16 portal
+screenshot; the image itself was not supplied for this report. The separately developed Flutter MQTT
+app subscribes to both topics and shows status, ADC, attempts, servo command and historical
+recovery. It is not part of the inspected firmware commit and its APK/live integration is unverified.
+Public MQTT is unauthenticated in the ESP32 implementation. No secrets are transmitted, but telemetry is
+susceptible to spoofing or observation; no inbound remote unlock is implemented. The portal agenda mentions
+remote control; confirm whether a safe read-only alternative is acceptable.
+
+PAGE 8
+RAB  /  SENTINEL VAULT  /  TECHQUEST 2026
+08
+TECHNICAL REPORT / 08
+Verification & evidence matrix
+Evidence is distinguished from configuration, host tests and physical observations.
+Test / criterion
+Evidence and current status
+OLED and buttons
+User-confirmed OLED standalone screens and button operation. Integrated
+HMI still requires final revision check.
+LDR contrast
+Measured 1140 vs 3228; coverage working. Wire-cut discrimination not
+established.
+Servo
+Original unit silent; replacement moved. Calibration recorded 2000/1000
+µs. Mounted travel not independently measured.
+MPU identity / I2C
+0x68 bus; WHO_AM_I 0x70. Quiet + OLED phases: 121/120/95/96 good, 0
+bad each; max 2 ms. Earlier buzzer-related errors up to 1009 ms.
+Shock / tilt / NACK
+Implemented and host cases defined; actual peak/shock, disconnection
+and end-to-end latency not established.
+Three wrong PINs / persistent count
+Current host scenarios cover 30 s alarm and restart with attempts
+preserved; physical final-revision timing pending.
+Challenge A / B
+Host separate-process tests preserve NVS bytes. Prior physical alarm
+restore reported; open USB-cut and full jury rehearsal pending.
+MQTT
+Team 16 live screenshot reported in repo; physical screenshot not
+inspected here. Separate recovery-topic delivery to jury subscriber
+pending.
+Audible alarm
+NOT MET — buzzer removed after I2C interference investigation.
+Build / regression
+Repository reports compilation and host coverage. Latest runner lists
+power save/restore, storage, fault, timing and authentication scenarios.
+This report did not rerun builds/tests.
+Final rehearsal sequence
+1. Confirm physical latch travel and stable USB power. 2. Demonstrate correct PIN plus fresh LDR
+cover. 3. Submit three wrong PINs and verify 30-second lockout, ignored keys and persistent
+attempts. 4. Cut USB during UNLOCKED for 3 seconds and verify restored open state and recovery
+event. 5. Cut USB mid-alarm and confirm timer restart. 6. Inject organizer-approved I2C and LDR
+disconnections and measure fault-to-command time while networking is active. 7. Resolve audible
+siren requirement and independently capture live portal data.
+Submission readiness: the repository has an implemented firmware candidate and useful bench
+evidence. Full competition compliance is not established. The mandatory siren and complete
+wire-cut validation are the main unresolved items.
+
+PAGE 9
+RAB  /  SENTINEL VAULT  /  TECHQUEST 2026
+09
+TECHNICAL REPORT / 09
+Submission package & references
+Technical schematic and report are optional in the supplied portal snapshot; the other three artifacts are
+mandatory [1].
+Deliverable
+Required action
+Firmware source ZIP — mandatory
+Archive actual main production code at the tested commit:
+platformio.ini, src/, include/ and needed libraries. Exclude .pio,
+credentials and local caches.
+Physical demonstration video —
+mandatory
+MP4/MOV of actual authentication, servo/OLED, tamper and both
+recovery tests. Record audible limitation honestly.
+Online MQTT dashboard screenshot —
+mandatory
+Capture actual Team 16 portal telemetry, not a mock or simulated app
+preview.
+Technical schematic & report —
+optional
+This PDF covers the schematic, FSM, component reasoning,
+implementation and evidence. Verify team details and claims before
+submitting.
+Repository README specifies a 100 MB per-file limit. Confirm live upload rules and deadline with
+organizers. The official portal URL is techquest-portal-production.up.railway.app/submit. Obtain and
+retain the submission ID. This report does not constitute a submitted package.
+Conclusion
+Sentinel Vault demonstrates a practical embedded authentication and monitoring architecture with
+calibrated light/servo interfaces, fail-secure fault handling and persistent MQTT recovery. The latest
+revision simplifies the surprise challenge alarm policy to 30 seconds and maintains local security
+without a network. The team should demonstrate the final firmware on the assembled hardware and
+close the siren, wire-cut and timing gaps before asserting full challenge compliance.
+References & source provenance
+[1] TechQuest Competition 2026, Smart IoT Safe Portal, supplied HTML snapshot, required deliverables and
+four-hour agenda (lines 94–135). Portal.
+[2] Team-provided Surprise Challenge A and B descriptions, 10 December 2026 (USB power-cut and NVS recovery,
+mandatory 30-second tamper alarm, siren and fault response).
+[3] Basel-sh/TechQuest, main at ad792cd1bf52c386edad048c6a8007ae58f2a731, 10 December 2026 15:21 Cairo
+time. Pinned commit. Config.h, Model.h, SecurityStore.h, main.cpp, Hmi.cpp, Telemetry.cpp, platformio.ini and
+test/host/run.py.
+[4] Same repository revision: README.md, docs/FIRMWARE_QUICKSTART.md, docs/PROJECT_PLAN.md, docs/final
+wiring and tes.md. Current update sections take precedence over historical contradictory wiring and 60/600-second
+policy. Documentation.
+[5] Team bench observations and supplied Serial Monitor log, 10 December 2026 (servo L/O calibration, I2C phases
+and LDR readings as recorded in team handoff).
+The rulebook PDF and portal guide are listed in the repository, but their binary contents could not be reopened
+during this review. The reporting format is based on the supplied portal snapshot and repository submission
+guidance. Individual member names and the actual telemetry screenshot were not supplied; no names or
+screenshot were fabricated.

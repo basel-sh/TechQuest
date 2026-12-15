@@ -1,0 +1,2430 @@
+
+FILE: README.md
+# TQ 001 | TechQuest 2026 | IoT Multi-Factor Smart Safe Lock
+
+## Submitted build
+Integrated and hardware-tested Arduino ESP32 firmware and live MQTT dashboard. This is the last successfully uploaded working version on 10 December 2026, before the later teammate update. Only the private credentials are replaced with placeholders. The original working firmware is preserved on the team's device.
+
+## Features
+- Non-blocking finite state machine and debounced four-button PIN input.
+- Independent LDR verification with hysteresis and fresh sensor activation.
+- MPU motion/orientation and tilt-switch tamper detection.
+- I2C health/read checks and ADC rail fault watchdog; fail-secure lock command, local alarm and persistent lockout.
+- Controlled 0-90 degree SG90 actuation, distinct buzzer PWM and OLED local interface.
+- Automatic Wi-Fi/MQTT reconnect in a separate FreeRTOS task; JSON telemetry and read-only dashboard.
+- Local authentication remains operational when the network is unavailable.
+
+## Run
+1. Extract the complete ZIP. Open SmartSafe_Integrated/SmartSafe_Integrated.ino in Arduino IDE. Keep all .h/.cpp files and src/ beside it.
+2. Board: ESP32 Dev Module, ESP32 Arduino core 3.3.11; 4 MB flash/default partition scheme. Adafruit GFX 2.0.0, SSD1306 2.5.17 and BusIO 1.17.4. PubSubClient 2.8.0 is bundled.
+3. Edit Secrets.h privately: enter 2.4 GHz Wi-Fi SSID/password. ENABLE_NETWORK=1 includes the IoT functionality. Blank SSID leaves local operation available. The submitted default PIN is a demonstration placeholder (1234, buttons 1-4 in sequence). Use the team's configured PIN on the physical device.
+4. Upload, Serial Monitor 115200 baud. Keep the MPU stationary at boot; tilt switch normal LOW. Authenticate using PIN then firmly cover the LDR until accepted. A button or normal timeout relocks.
+5. Open dashboard/dashboard.html in a browser with internet. MQTT broker: broker.hivemq.com:1883 (firmware), topic techquest2026/smartsafe/team-01/status. Dashboard uses secure MQTT WebSocket transport.
+
+## Validation and hardware
+The team confirmed working local unlock/relock, tamper response, Wi-Fi and MQTT on the physical prototype. See WIRING_AND_TESTS.md for wiring, thresholds, configuration and the bench test checklist. The servo angle is a command, not independent position feedback. Physical wire-cut response time should be measured separately.
+
+Based on the team Smart-Locking-System repository (v1.2, commit 469743e), integrated for the actual sensor and ESP32 bench hardware.
+
+
+FILE: SmartSafe_Integrated/Buttons.cpp
+#include "Buttons.h"
+#include "Config.h"
+#include "PinConfig.h"
+
+void Buttons::begin() {
+  for (int i = 0; i < 4; i++) pinMode(Pin::BTN[i], INPUT_PULLUP);
+}
+
+void Buttons::update(uint32_t now) {
+  for (int i = 0; i < 4; i++) {
+    bool p = digitalRead(Pin::BTN[i]) == BTN_ACTIVE_LEVEL;
+    if (p != raw_[i]) {
+      raw_[i] = p;
+      changed_[i] = now;
+    } else if (p != stable_[i] && now - changed_[i] >= BTN_DEBOUNCE_MS) {
+      stable_[i] = p;
+      if (p) pending_ |= (1 << i);
+    }
+  }
+}
+
+int Buttons::pressed() {
+  if (!pending_) return -1;
+  for (int i = 0; i < 4; i++) {
+    if (pending_ & (1 << i)) {
+      pending_ &= ~(1 << i);
+      return i;
+    }
+  }
+  return -1;
+}
+
+
+FILE: SmartSafe_Integrated/Buttons.h
+#pragma once
+#include <Arduino.h>
+
+class Buttons {
+public:
+  void begin();
+  void update(uint32_t now);
+  int pressed();
+private:
+  bool raw_[4] = {}, stable_[4] = {};
+  uint32_t changed_[4] = {};
+  uint8_t pending_ = 0;
+};
+
+
+FILE: SmartSafe_Integrated/Buzzer.cpp
+#include "Buzzer.h"
+#include "PinConfig.h"
+#include <esp_arduino_version.h>
+
+static const int CH = 2;
+static void toneWrite(uint32_t hz) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWriteTone(Pin::BUZZER, hz);
+#else
+  ledcWriteTone(CH, hz);
+#endif
+}
+
+static const BeepStep P_BOOT[] = {{1000,80},{0,40},{1500,80},{0,40},{2000,120}};
+static const BeepStep P_PRESS[] = {{2000,25}};
+static const BeepStep P_PIN_OK[] = {{1800,70},{0,30},{2400,90}};
+static const BeepStep P_AUTH_OK[] = {{1500,90},{0,30},{2000,90},{0,30},{2600,200}};
+static const BeepStep P_AUTH_FAIL[] = {{400,250},{0,80},{300,350}};
+static const BeepStep P_LOCKOUT[] = {{500,150},{0,100},{500,150},{0,100},{500,500}};
+static const BeepStep P_TAMPER[] = {{3000,150},{1500,150}};
+static const BeepStep P_FAULT[] = {{2500,100},{0,100},{2500,100},{0,400}};
+static const BeepStep P_LOCKED[] = {{1200,60},{800,100}};
+
+#define PICK(x) { s_ = x; n_ = sizeof(x) / sizeof(BeepStep); break; }
+
+void Buzzer::begin() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ok_ = ledcAttachChannel(Pin::BUZZER, 2000, 8, CH);
+#else
+  ok_ = ledcSetup(CH, 2000, 8) > 0;
+  if (ok_) ledcAttachPin(Pin::BUZZER, CH);
+#endif
+  if (ok_) toneWrite(0);
+}
+
+void Buzzer::startStep(uint32_t now) {
+  if (ok_) toneWrite(s_[i_].f);
+  end_ = now + s_[i_].ms;
+}
+
+void Buzzer::play(Beep b, bool loop) {
+  if (!ok_) return;
+  if (playing_ && loop_ && !loop) return;
+  switch (b) {
+    case Beep::BOOT: PICK(P_BOOT)
+    case Beep::PRESS: PICK(P_PRESS)
+    case Beep::PIN_OK: PICK(P_PIN_OK)
+    case Beep::AUTH_OK: PICK(P_AUTH_OK)
+    case Beep::AUTH_FAIL: PICK(P_AUTH_FAIL)
+    case Beep::LOCKOUT: PICK(P_LOCKOUT)
+    case Beep::TAMPER: PICK(P_TAMPER)
+    case Beep::SENSOR_FAULT: PICK(P_FAULT)
+    case Beep::LOCKED: PICK(P_LOCKED)
+  }
+  i_ = 0;
+  loop_ = loop;
+  playing_ = true;
+  startStep(millis());
+}
+
+void Buzzer::stop() {
+  playing_ = false;
+  loop_ = false;
+  if (ok_) toneWrite(0);
+}
+
+void Buzzer::update(uint32_t now) {
+  if (!playing_ || (int32_t)(now - end_) < 0) return;
+  if (++i_ >= n_) {
+    if (loop_) i_ = 0;
+    else { stop(); return; }
+  }
+  startStep(now);
+}
+
+
+FILE: SmartSafe_Integrated/Buzzer.h
+#pragma once
+#include <Arduino.h>
+
+enum class Beep : uint8_t { BOOT, PRESS, PIN_OK, AUTH_OK, AUTH_FAIL, LOCKOUT, TAMPER, SENSOR_FAULT, LOCKED };
+
+struct BeepStep { uint16_t f; uint16_t ms; };
+
+class Buzzer {
+public:
+  void begin();
+  void update(uint32_t now);
+  void play(Beep b, bool loop = false);
+  void stop();
+  bool healthy() const { return ok_; }
+private:
+  void startStep(uint32_t now);
+  const BeepStep* s_ = nullptr;
+  uint8_t n_ = 0, i_ = 0;
+  bool playing_ = false, loop_ = false;
+  uint32_t end_ = 0;
+  bool ok_ = false;
+};
+
+
+FILE: SmartSafe_Integrated/Config.h
+#pragma once
+#include <Arduino.h>
+#include "Secrets.h"
+
+// ---- Team / portal (verify with organizers) ----
+#define TEAM_CODE "TQ 001"
+#define TEAM_TOPIC_ID "01"
+#define TEAM_HTTP_ID  "1"
+constexpr char MQTT_HOST[] = "broker.hivemq.com";
+constexpr uint16_t MQTT_PORT = 1883;
+constexpr char MQTT_TOPIC[] = "techquest2026/smartsafe/team-" TEAM_TOPIC_ID "/status";
+constexpr char HTTP_URL[] = "https://techquest-portal-production.up.railway.app/api/telemetry/" TEAM_HTTP_ID;
+constexpr char NVS_NAMESPACE[] = "tq-safe-" TEAM_TOPIC_ID;
+
+// ---- Authentication ----
+constexpr uint8_t PIN_LEN = 4;
+static_assert(sizeof(SAFE_PIN) - 1 == PIN_LEN, "SAFE_PIN length must equal PIN_LEN");
+static_assert(SAFE_PIN[0]>='1' && SAFE_PIN[0]<='4' && SAFE_PIN[1]>='1' && SAFE_PIN[1]<='4' && SAFE_PIN[2]>='1' && SAFE_PIN[2]<='4' && SAFE_PIN[3]>='1' && SAFE_PIN[3]<='4', "SAFE_PIN digits must be 1-4");
+constexpr uint8_t MAX_FAILED = 3;
+constexpr uint32_t LOCKOUT_MS = 60000;
+constexpr uint32_t PIN_TIMEOUT_MS = 8000;
+constexpr uint32_t AUTH_PENDING_MS = 400;
+constexpr uint32_t ENV_TIMEOUT_MS = 15000;
+constexpr uint32_t ENV_STABLE_MS = 1000;
+constexpr uint32_t UNLOCK_HOLD_MS = 30000;
+constexpr uint32_t TAMPER_CLEAR_MS = 3000;
+constexpr uint32_t FAULT_CLEAR_MS = 1500;
+constexpr uint32_t ARM_DELAY_MS = 2500;
+constexpr uint32_t NET_DEGRADED_MS = 10000;
+constexpr uint32_t MSG_MS = 1500;
+
+// ---- LDR (GPIO34, ADC1) ----
+// Actual bench readings: uncovered 1000-1500, covered 1500-2500.
+// Provisional ON = 1800, OFF = 1600; verify after mounting.
+constexpr int ENV_THRESHOLD = 1700;
+constexpr int ENV_HYST = 100;
+constexpr bool ENV_ACTIVE_HIGH = true;
+constexpr int ADC_FAULT_LOW = 10;
+constexpr int ADC_FAULT_HIGH = 4085;
+constexpr uint8_t ADC_FAULT_SAMPLES = 3;
+constexpr uint32_t ADC_SAMPLE_MS = 10;
+constexpr uint8_t ADC_AVG = 8;
+
+// ---- I2C ----
+constexpr uint8_t OLED_ADDR = 0x3C;
+constexpr uint8_t MPU_ADDR = 0x68;
+constexpr uint32_t I2C_CHECK_MS = 50;
+constexpr uint32_t I2C_CLOCK_HZ = 100000;
+constexpr uint16_t I2C_TIMEOUT_MS = 20;
+constexpr uint8_t I2C_FAIL_COUNT = 1;
+
+// ---- Tamper ----
+constexpr int TILT_ACTIVE_LEVEL = HIGH; // normal LOW; tamper HIGH
+constexpr uint32_t TILT_DEBOUNCE_MS = 50;
+constexpr uint32_t MPU_SAMPLE_MS = 20;
+constexpr float MPU_ACCEL_DELTA_G = 0.35f;
+constexpr float MPU_GYRO_DPS = 80.0f;
+constexpr uint8_t MPU_HITS = 3;
+constexpr float MPU_TILT_DEG = 15.0f;
+constexpr uint8_t MPU_REF_SAMPLES = 20;
+constexpr uint32_t MPU_RETRY_MS = 1000;
+
+// ---- Servo / buttons ----
+constexpr int SERVO_LOCKED = 0;
+constexpr int SERVO_UNLOCKED = 90;
+// Use the pulse endpoints verified in the hardware diagnostic, not library defaults.
+constexpr uint16_t SERVO_LOCK_US = 1000;
+constexpr uint16_t SERVO_UNLOCK_US = 2000;
+constexpr uint32_t SERVO_STEP_MS = 12;
+constexpr int BTN_ACTIVE_LEVEL = LOW;
+constexpr uint32_t BTN_DEBOUNCE_MS = 30;
+
+// ---- Network ----
+constexpr uint32_t WIFI_BACKOFF_MIN_MS = 8000;
+constexpr uint32_t WIFI_BACKOFF_MAX_MS = 60000;
+constexpr uint32_t MQTT_BACKOFF_MIN_MS = 2000;
+constexpr uint32_t MQTT_BACKOFF_MAX_MS = 30000;
+constexpr uint32_t TELEMETRY_PERIOD_MS = 2000;
+constexpr uint32_t TELEMETRY_MIN_GAP_MS = 150;
+constexpr uint32_t HTTP_PERIOD_MS = 3000;
+constexpr uint16_t HTTP_TIMEOUT_MS = 4000;
+
+
+FILE: SmartSafe_Integrated/Display.cpp
+#include "Display.h"
+#include "Config.h"
+
+bool Display::commands(const uint8_t* data, size_t n) {
+  Wire.beginTransmission(OLED_ADDR);
+  Wire.write((uint8_t)0x00);
+  Wire.write(data, n);
+  return Wire.endTransmission() == 0;
+}
+bool Display::begin() {
+  ready_ = frame_ = false;
+  Wire.beginTransmission(OLED_ADDR);
+  if (Wire.endTransmission() != 0) return false;
+  // Same initialization path as the proven hardware diagnostic; Wire already configured.
+  if (!d_.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR, false, false)) return false;
+  d_.setTextColor(SSD1306_WHITE);
+  d_.setTextWrap(false);
+  Wire.beginTransmission(OLED_ADDR);
+  if (Wire.endTransmission() != 0) return false;
+  last_ = millis() - 250;
+  ready_ = true;
+  return true;
+}
+void Display::draw(const DisplayInfo& i) {
+  d_.clearDisplay();
+  d_.setTextColor(SSD1306_WHITE);
+  d_.setTextSize(1);
+  d_.setCursor(0, 0);
+  d_.printf("%s W:%c M:%c", TEAM_CODE, i.wifi ? '+' : '-', i.mqtt ? '+' : '-');
+  d_.setTextSize(2);
+  d_.setCursor(0, 12);
+  d_.print(i.title);
+  d_.setTextSize(1);
+  d_.setCursor(0, 32);
+  d_.print(i.detail);
+  if (i.showPin) {
+    d_.setCursor(0, 43);
+    d_.print("PIN: ");
+    for (uint8_t k=0; k<PIN_LEN; k++) d_.print(k < i.pinLen ? '*' : '_');
+  }
+  d_.setCursor(0, 56);
+  d_.printf("FAIL %u/%u LDR %d", i.failed, MAX_FAILED, i.ldr);
+}
+bool Display::update(uint32_t now, const DisplayInfo& i, bool enabled) {
+  if (!enabled) { ready_ = frame_ = false; return true; }
+  if (!ready_) return false;
+  if (!frame_) {
+    if (now - last_ < 250) return true;
+    last_ = now;
+    draw(i);
+    const uint8_t addr[] = {0x20,0x00,0x22,0,7,0x21,0,127};
+    if (!commands(addr,sizeof(addr))) { ready_ = false; return false; }
+    offset_ = 0;
+    frame_ = true;
+    return true;
+  }
+  // One small transaction per loop, allowing the fault watchdog to run between chunks.
+  const uint16_t left = 1024 - offset_;
+  const size_t n = left > 24 ? 24 : left;
+  Wire.beginTransmission(OLED_ADDR);
+  Wire.write((uint8_t)0x40);
+  Wire.write(d_.getBuffer()+offset_,n);
+  if (Wire.endTransmission() != 0) { ready_ = frame_ = false; return false; }
+  offset_ += n;
+  if (offset_ >= 1024) frame_ = false;
+  return true;
+}
+
+
+FILE: SmartSafe_Integrated/Display.h
+#pragma once
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include "Types.h"
+class Display {
+public:
+  Display() : d_(128, 64, &Wire, -1, 100000UL, 100000UL) {}
+  bool begin();
+  bool update(uint32_t now, const DisplayInfo& info, bool enabled);
+private:
+  void draw(const DisplayInfo& info);
+  bool commands(const uint8_t* data, size_t n);
+  Adafruit_SSD1306 d_;
+  uint32_t last_ = 0;
+  uint16_t offset_ = 0;
+  bool ready_ = false, frame_ = false;
+};
+
+
+FILE: SmartSafe_Integrated/FaultMonitor.cpp
+#include "FaultMonitor.h"
+#include "Config.h"
+#include <Wire.h>
+
+bool FaultMonitor::probe(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+void FaultMonitor::begin(bool mpuHealthy) {
+  mpuHealthy_ = mpuHealthy;
+  mpuPresent_ = probe(MPU_ADDR);
+  if (mpuPresent_) mpuLastGood_ = millis();
+  oledOk_ = probe(OLED_ADDR);
+  if (oledOk_) oledLastGood_ = millis();
+  last_ = millis();
+}
+void FaultMonitor::update(uint32_t now, bool adcFault, bool mpuHealthy) {
+  adc_ = adcFault;
+  mpuHealthy_ = mpuHealthy;
+  if (now - last_ < I2C_CHECK_MS) return;
+  last_ = now;
+  if (probe(MPU_ADDR)) {
+    mpuFail_ = 0; mpuPresent_ = true; mpuLastGood_ = millis();
+  } else if (++mpuFail_ >= I2C_FAIL_COUNT) {
+    mpuFail_ = I2C_FAIL_COUNT; mpuPresent_ = false;
+  }
+  if (probe(OLED_ADDR)) {
+    oledFail_ = 0; oledOk_ = true; oledLastGood_ = millis();
+  } else if (++oledFail_ >= I2C_FAIL_COUNT) {
+    oledFail_ = I2C_FAIL_COUNT; oledOk_ = false;
+  }
+}
+const char* FaultMonitor::text() const {
+  if (adc_) return "ADC LINE FAULT";
+  if (!mpuOk() && !oledOk_) return "I2C BUS FAULT";
+  if (!mpuOk()) return "MPU FAULT";
+  if (!oledOk_) return "OLED FAULT";
+  return "CHECK HARDWARE";
+}
+
+
+FILE: SmartSafe_Integrated/FaultMonitor.h
+#pragma once
+#include <Arduino.h>
+
+class FaultMonitor {
+public:
+  void begin(bool mpuHealthy);
+  void update(uint32_t now, bool adcFault, bool mpuHealthy);
+  void oledFailure() { oledOk_ = false; oledFail_ = 1; }
+  bool mpuPresent() const { return mpuPresent_; }
+  bool mpuOk() const { return mpuPresent_ && mpuHealthy_; }
+  bool oledOk() const { return oledOk_; }
+  bool adcFault() const { return adc_; }
+  bool critical() const { return !mpuOk() || !oledOk() || adc_; }
+  const char* text() const;
+  uint32_t mpuLastGood() const { return mpuLastGood_; }
+  uint32_t oledLastGood() const { return oledLastGood_; }
+private:
+  static bool probe(uint8_t addr);
+  bool mpuPresent_ = false, mpuHealthy_ = false, oledOk_ = false, adc_ = false;
+  uint8_t mpuFail_ = 0, oledFail_ = 0;
+  uint32_t last_ = 0, mpuLastGood_ = 0, oledLastGood_ = 0;
+};
+
+
+FILE: SmartSafe_Integrated/Net.cpp
+#include "Net.h"
+#include "Config.h"
+#include "Telemetry.h"
+#if ENABLE_NETWORK
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include "src/PubSubClient/PubSubClient.h"
+#endif
+
+void Net::begin() {
+#if ENABLE_NETWORK
+  if (strlen(WIFI_SSID) == 0) {
+    Serial.println("Network disabled: enter Wi-Fi SSID locally in Secrets.h");
+    return;
+  }
+  q_ = xQueueCreate(1, sizeof(Telemetry));
+  if (!q_) { Serial.println("Network queue allocation failed; local safe remains active"); return; }
+  if (xTaskCreatePinnedToCore(taskEntry,"net",10240,this,1,nullptr,0) != pdPASS) {
+    vQueueDelete(q_); q_ = nullptr;
+    Serial.println("Network task failed; local safe remains active");
+  }
+#else
+  Serial.println("OFFLINE BENCH MODE: set ENABLE_NETWORK=1 in Secrets.h after local tests");
+#endif
+}
+void Net::publish(const Telemetry& t) {
+  if (q_) xQueueOverwrite(q_, &t);
+}
+bool Net::online() const {
+  uint32_t ok = httpOkAt_.load();
+  return mqtt_.load() || (ok != 0 && millis()-ok < 15000);
+}
+void Net::taskEntry(void* self) {
+  static_cast<Net*>(self)->run();
+  vTaskDelete(nullptr);
+}
+void Net::run() {
+#if ENABLE_NETWORK
+  // No networking calls run in the safety loop.
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
+
+  WiFiClient tcp;
+  PubSubClient mqtt(tcp);
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setKeepAlive(15);
+  mqtt.setSocketTimeout(3);
+  mqtt.setBufferSize(1024);
+  char clientId[32];
+  snprintf(clientId,sizeof(clientId),"tq%s-%06lX", TEAM_TOPIC_ID,
+           (unsigned long)(ESP.getEfuseMac() & 0xffffffULL));
+
+  WiFiClientSecure tls;
+  const bool httpEnabled = strlen(HTTP_ROOT_CA) > 0;
+  if (httpEnabled) tls.setCACert(HTTP_ROOT_CA);
+  else Serial.println("HTTPS fallback disabled until the verified portal root CA is configured");
+
+  uint32_t wifiBackoff=WIFI_BACKOFF_MIN_MS, nextWifi=0;
+  uint32_t mqttBackoff=MQTT_BACKOFF_MIN_MS, nextMqtt=0;
+  uint32_t lastPub=0,lastHttp=0;
+  bool timeSet=false,haveLast=false;
+  Telemetry last={};
+  char buf[640];
+
+  for (;;) {
+    uint32_t now=millis();
+    if (WiFi.status()==WL_CONNECTED) {
+      if (!wifi_.exchange(true)) Serial.println("NET Wi-Fi connected");
+      wifiBackoff=WIFI_BACKOFF_MIN_MS;
+      if (!timeSet) {
+        configTime(0,0,"pool.ntp.org","time.google.com");
+        timeSet=true;
+      }
+    } else {
+      if (wifi_.exchange(false)) {
+        Serial.println("NET Wi-Fi lost");
+        mqtt.disconnect();
+      }
+      mqtt_.store(false);
+      if ((int32_t)(now-nextWifi)>=0) {
+        WiFi.disconnect();
+        WiFi.begin(WIFI_SSID,WIFI_PASS);
+        nextWifi=now+wifiBackoff;
+        wifiBackoff=min(wifiBackoff*2,WIFI_BACKOFF_MAX_MS);
+      }
+    }
+    if (wifi_.load()) {
+      if (mqtt.connected()) {
+        mqtt_.store(mqtt.loop());
+        mqttBackoff=MQTT_BACKOFF_MIN_MS;
+      } else {
+        mqtt_.store(false);
+        if ((int32_t)(now-nextMqtt)>=0) {
+          if (mqtt.connect(clientId)) {
+            mqtt_.store(true);
+            mqttBackoff=MQTT_BACKOFF_MIN_MS;
+            haveLast=false;
+            Serial.printf("NET MQTT connected | topic=%s\n",MQTT_TOPIC);
+          } else {
+            nextMqtt=millis()+mqttBackoff;
+            mqttBackoff=min(mqttBackoff*2,MQTT_BACKOFF_MAX_MS);
+          }
+        }
+      }
+    }
+    Telemetry t;
+    if (xQueuePeek(q_,&t,0)==pdTRUE) {
+      t.wifi=wifi_.load();
+      t.mqtt=mqtt_.load();
+      now=millis();
+      bool changed=!haveLast || !sameCore(t,last);
+      if (t.mqtt) {
+        if ((changed && now-lastPub>=TELEMETRY_MIN_GAP_MS) ||
+            now-lastPub>=TELEMETRY_PERIOD_MS) {
+          lastPub=now;
+          size_t n=buildJson(buf,sizeof(buf),t);
+          if (n && mqtt.publish(MQTT_TOPIC,(const uint8_t*)buf,(unsigned int)n)) {
+            last=t;haveLast=true;
+          }
+        }
+      } else if (t.wifi && httpEnabled) {
+        if ((changed && now-lastHttp>=500) || now-lastHttp>=HTTP_PERIOD_MS) {
+          lastHttp=now;
+          size_t n=buildJson(buf,sizeof(buf),t);
+          if (n) {
+            HTTPClient http;
+            http.setTimeout(HTTP_TIMEOUT_MS);
+            if (http.begin(tls,HTTP_URL)) {
+              http.addHeader("Content-Type","application/json");
+              int code=http.POST((uint8_t*)buf,n);
+              http.end();
+              if (code>=200 && code<300) {
+                httpOkAt_.store(millis());
+                last=t;haveLast=true;
+                Serial.printf("NET HTTP %d\n",code);
+              }
+            }
+          }
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+#endif
+}
+
+
+FILE: SmartSafe_Integrated/Net.h
+#pragma once
+#include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <atomic>
+#include "Types.h"
+
+class Net {
+public:
+  void begin();
+  void publish(const Telemetry& t);
+  bool wifiUp() const { return wifi_.load(); }
+  bool mqttUp() const { return mqtt_.load(); }
+  bool online() const;
+private:
+  static void taskEntry(void* self);
+  void run();
+  QueueHandle_t q_ = nullptr;
+  std::atomic<bool> wifi_{false}, mqtt_{false};
+  std::atomic<uint32_t> httpOkAt_{0};
+};
+
+
+FILE: SmartSafe_Integrated/PinConfig.h
+#pragma once
+namespace Pin {
+constexpr int SDA = 21;
+constexpr int SCL = 22;
+constexpr int LDR = 34;
+constexpr int SERVO = 18;
+constexpr int BUZZER = 26;
+constexpr int BTN[4] = {32, 33, 25, 27};
+constexpr int TILT = 23;
+}
+
+
+FILE: SmartSafe_Integrated/Safe.cpp
+#include "Safe.h"
+
+static const char* const NAMES[] = {
+  "BOOT", "INITIALIZING", "LOCKED", "PIN_ENTRY", "AUTHENTICATION_PENDING",
+  "ENVIRONMENT_VERIFICATION", "UNLOCKED", "TAMPER_ALARM", "LOCKOUT",
+  "SENSOR_FAULT", "NETWORK_DEGRADED"
+};
+
+void Safe::go(State s, uint32_t now) {
+  state_ = s; since_ = now;
+  Serial.printf("STATE %s at %lu ms\n", NAMES[(int)s], (unsigned long)now);
+}
+bool Safe::critical() const {
+  return f_.critical() || !st_.healthy() || !sv_.healthy() || !bz_.healthy();
+}
+const char* Safe::faultText() const {
+  if (!sv_.healthy()) return "SERVO PWM FAULT";
+  if (!bz_.healthy()) return "BUZZER PWM FAULT";
+  if (!st_.healthy()) return "STORAGE FAULT";
+  return f_.text();
+}
+
+void Safe::begin(uint32_t now) {
+  armAt_ = now + ARM_DELAY_MS;
+  netUp_ = now;
+  bz_.play(Beep::BOOT);
+  go(State::INITIALIZING, now);
+}
+
+void Safe::setMsg(const char* m, uint32_t now) {
+  strncpy(msg_, m, sizeof(msg_) - 1);
+  msg_[sizeof(msg_) - 1] = 0;
+  msgUntil_ = now + MSG_MS;
+}
+
+void Safe::clearPin() {
+  memset(pin_, 0, sizeof(pin_));
+  pinLen_ = 0;
+}
+
+void Safe::addDigit(int k, uint32_t now) {
+  if (pinLen_ < PIN_LEN) pin_[pinLen_++] = '1' + k;
+  lastInput_ = now;
+}
+
+void Safe::startLockout(uint32_t now) {
+  clearPin();
+  sv_.lockNow();
+  st_.setLockout(true);
+  lockoutEnd_ = now + LOCKOUT_MS;
+  bz_.stop();
+  bz_.play(Beep::LOCKOUT);
+  go(State::LOCKOUT, now);
+}
+
+void Safe::enterIdle(uint32_t now) {
+  if (st_.lockout() || st_.failed() >= MAX_FAILED) startLockout(now);
+  else go(State::LOCKED, now);
+}
+
+void Safe::enterTamper(uint32_t now) {
+  sv_.lockNow();
+  clearPin();
+  tamperLatched_ = true;
+  Serial.printf("TAMPER | LOCK command t=%lu ms\n", (unsigned long)millis());
+  st_.setLockout(true);
+  bz_.stop();
+  bz_.play(Beep::TAMPER, true);
+  clearing_ = false;
+  go(State::TAMPER_ALARM, now);
+}
+
+void Safe::enterFault(uint32_t now) {
+  sv_.lockNow();
+  clearPin();
+  tamperLatched_ = true;
+  uint32_t lastGood = f_.adcFault() ? s_.adcLastGood() :
+    (!f_.mpuOk() ? s_.mpuLastGood() : (!f_.oledOk() ? f_.oledLastGood() : 0));
+  uint32_t lockAt = millis();
+  Serial.printf("FAULT %s | LOCK command t=%lu ms", faultText(), (unsigned long)lockAt);
+  if (lastGood) Serial.printf(" | last-good gap=%lu ms", (unsigned long)(lockAt-lastGood));
+  Serial.println();
+  st_.setLockout(true);
+  bz_.stop();
+  bz_.play(Beep::SENSOR_FAULT, true);
+  clearing_ = false;
+  go(State::SENSOR_FAULT, now);
+}
+
+void Safe::update(uint32_t now) {
+  if (state_ == State::BOOT) return;
+  // Safety checks precede all authentication and input processing.
+  if (state_ != State::TAMPER_ALARM) {
+    if (s_.tamper()) enterTamper(now);
+    else if (state_ != State::SENSOR_FAULT && critical()) enterFault(now);
+  }
+  if (state_ == State::INITIALIZING) {
+    while (b_.pressed() >= 0) {}
+    if ((int32_t)(now-armAt_) >= 0 && s_.refReady()) enterIdle(now);
+    return;
+  }
+
+  if (n_.online()) netUp_ = now;
+
+  bool takesInput = state_ == State::LOCKED || state_ == State::NETWORK_DEGRADED ||
+                    state_ == State::PIN_ENTRY || state_ == State::UNLOCKED;
+  if (!takesInput) while (b_.pressed() >= 0) {}
+
+  switch (state_) {
+    case State::LOCKED:
+    case State::NETWORK_DEGRADED: {
+      int k = b_.pressed();
+      if (k >= 0) {
+        bz_.play(Beep::PRESS);
+        clearPin();
+        addDigit(k, now);
+        go(State::PIN_ENTRY, now);
+      } else if (state_ == State::LOCKED && now - netUp_ > NET_DEGRADED_MS) {
+        go(State::NETWORK_DEGRADED, now);
+      } else if (state_ == State::NETWORK_DEGRADED && now - netUp_ <= NET_DEGRADED_MS) {
+        go(State::LOCKED, now);
+      }
+      break;
+    }
+
+    case State::PIN_ENTRY: {
+      int k = b_.pressed();
+      if (k >= 0) {
+        bz_.play(Beep::PRESS);
+        addDigit(k, now);
+        if (pinLen_ >= PIN_LEN) go(State::AUTHENTICATION_PENDING, now);
+      } else if (now - lastInput_ > PIN_TIMEOUT_MS) {
+        clearPin();
+        go(State::LOCKED, now);
+      }
+      break;
+    }
+
+    case State::AUTHENTICATION_PENDING:
+      if (now - since_ >= AUTH_PENDING_MS) {
+        bool ok = strncmp(pin_, SAFE_PIN, PIN_LEN) == 0;
+        clearPin();
+        if (ok) {
+          bz_.play(Beep::PIN_OK);
+          // Require a NEW environmental action after PIN verification.
+          envReady_ = !s_.envActive();
+          go(State::ENVIRONMENT_VERIFICATION, now);
+        } else {
+          uint8_t f = st_.failed() + 1;
+          st_.setFailed(f);
+          bz_.play(Beep::AUTH_FAIL);
+          if (f >= MAX_FAILED) {
+            startLockout(now);
+          } else {
+            setMsg("WRONG PIN", now);
+            go(State::LOCKED, now);
+          }
+        }
+      }
+      break;
+
+    case State::ENVIRONMENT_VERIFICATION:
+      if (!s_.envActive() && !s_.rawRailBad()) envReady_ = true;
+      if (envReady_ && !s_.rawRailBad() && s_.refReady() &&
+          s_.envStableFor(now) >= ENV_STABLE_MS && !critical() && !s_.tamper()) {
+        st_.setFailed(0);
+        if (!st_.healthy()) { enterFault(now); break; }
+        sv_.unlock();
+        method_ = "MULTI_FACTOR";
+        bz_.play(Beep::AUTH_OK);
+        go(State::UNLOCKED, now);
+      } else if (now - since_ > ENV_TIMEOUT_MS) {
+        setMsg("ENV TIMEOUT", now);
+        bz_.play(Beep::AUTH_FAIL);
+        go(State::LOCKED, now);
+      }
+      break;
+
+    case State::UNLOCKED:
+      if (b_.pressed() >= 0 || now - since_ >= UNLOCK_HOLD_MS) {
+        sv_.lock();
+        bz_.play(Beep::LOCKED);
+        go(State::LOCKED, now);
+      }
+      break;
+
+    case State::LOCKOUT:
+      if ((int32_t)(now-lockoutEnd_) >= 0 && !critical() && !s_.tamper() && s_.refReady()) {
+        st_.setFailed(0);
+        if (st_.healthy()) st_.setLockout(false);
+        if (!st_.healthy()) { enterFault(now); break; }
+        tamperLatched_ = false;
+        go(State::LOCKED, now);
+      }
+      break;
+
+    case State::TAMPER_ALARM:
+      if (s_.tamper()) {
+        clearing_ = false;
+      } else {
+        if (!clearing_) { clearing_ = true; clearSince_ = now; }
+        if (now - clearSince_ >= TAMPER_CLEAR_MS) {
+          bz_.stop();
+          if (critical()) enterFault(now);
+          else if (s_.refReady()) startLockout(now);
+        }
+      }
+      break;
+
+    case State::SENSOR_FAULT:
+      if (critical() || !s_.refReady()) {
+        clearing_ = false;
+      } else {
+        if (!clearing_) { clearing_ = true; clearSince_ = now; }
+        if (now - clearSince_ >= FAULT_CLEAR_MS) {
+          bz_.stop();
+          enterIdle(now);
+        }
+      }
+      break;
+
+    default:
+      break;
+  }
+}
+
+Telemetry Safe::telemetry(uint32_t now) const {
+  Telemetry t = {};
+  bool alarm = state_ == State::TAMPER_ALARM || state_ == State::SENSOR_FAULT;
+  t.safeState = state_ == State::UNLOCKED ? "UNLOCKED" : (alarm ? "TAMPER_ALARM" : "LOCKED");
+  t.fsmState = NAMES[(int)state_];
+  t.unlockMethod = method_;
+  t.tamper = alarm || tamperLatched_;
+  t.failed = st_.failed();
+  t.ambient = s_.ldr();
+  t.servo = sv_.angle();
+  t.mpuOk = f_.mpuOk();
+  t.oledOk = f_.oledOk();
+  t.tilt = s_.tilt();
+  t.adcFault = f_.adcFault();
+  t.uptime = now;
+  return t;
+}
+
+DisplayInfo Safe::displayInfo(uint32_t now) const {
+  DisplayInfo d = {};
+  d.failed = st_.failed();
+  d.ldr = s_.ldr();
+  d.wifi = n_.wifiUp();
+  d.mqtt = n_.mqttUp();
+  d.pinLen = pinLen_;
+  const char* det = "";
+  switch (state_) {
+    case State::LOCKED: d.title = "LOCKED"; det = "ENTER PIN"; break;
+    case State::NETWORK_DEGRADED: d.title = "LOCKED"; det = "NO NETWORK"; break;
+    case State::PIN_ENTRY: d.title = "PIN"; d.showPin = true; det = "ENTER PIN"; break;
+    case State::AUTHENTICATION_PENDING: d.title = "CHECKING"; d.showPin = true; det = "VERIFYING PIN"; break;
+    case State::ENVIRONMENT_VERIFICATION: d.title = "LIGHT"; det = envReady_ ? "COVER LDR 1s" : "UNCOVER LDR FIRST"; break;
+    case State::UNLOCKED: d.title = "UNLOCKED"; det = "PRESS ANY = LOCK"; break;
+    case State::TAMPER_ALARM: d.title = "TAMPER!"; det = "SECURED"; break;
+    case State::LOCKOUT: d.title = "LOCKOUT"; break;
+    case State::SENSOR_FAULT: d.title = "FAULT"; det = faultText(); break;
+    default: d.title = "BOOT"; det = "STARTING"; break;
+  }
+  if (state_ == State::LOCKOUT) {
+    uint32_t left = (int32_t)(lockoutEnd_-now)>0 ? (lockoutEnd_-now+999)/1000 : 0;
+    snprintf(d.detail, sizeof(d.detail), "WAIT %lus", (unsigned long)left);
+  } else if ((int32_t)(msgUntil_-now)>0 && state_ == State::LOCKED) {
+    strncpy(d.detail, msg_, sizeof(d.detail) - 1);
+  } else {
+    strncpy(d.detail, det, sizeof(d.detail) - 1);
+  }
+  return d;
+}
+
+
+FILE: SmartSafe_Integrated/Safe.h
+#pragma once
+#include <Arduino.h>
+#include "Types.h"
+#include "Buttons.h"
+#include "Sensors.h"
+#include "FaultMonitor.h"
+#include "ServoCtl.h"
+#include "Buzzer.h"
+#include "Storage.h"
+#include "Net.h"
+#include "Config.h"
+
+class Safe {
+public:
+  Safe(Buttons& b, Sensors& s, FaultMonitor& f, ServoCtl& sv, Buzzer& bz, Storage& st, Net& n)
+    : b_(b), s_(s), f_(f), sv_(sv), bz_(bz), st_(st), n_(n) {}
+  void begin(uint32_t now);
+  void update(uint32_t now);
+  State state() const { return state_; }
+  Telemetry telemetry(uint32_t now) const;
+  DisplayInfo displayInfo(uint32_t now) const;
+private:
+  void go(State s, uint32_t now);
+  bool critical() const;
+  const char* faultText() const;
+  void setMsg(const char* m, uint32_t now);
+  void clearPin();
+  void addDigit(int k, uint32_t now);
+  void startLockout(uint32_t now);
+  void enterIdle(uint32_t now);
+  void enterTamper(uint32_t now);
+  void enterFault(uint32_t now);
+
+  Buttons& b_; Sensors& s_; FaultMonitor& f_; ServoCtl& sv_; Buzzer& bz_; Storage& st_; Net& n_;
+  State state_ = State::BOOT;
+  char pin_[8] = {};
+  uint8_t pinLen_ = 0;
+  char msg_[24] = {};
+  const char* method_ = "NONE";
+  bool clearing_ = false, envReady_ = false, tamperLatched_ = false;
+  uint32_t since_ = 0, armAt_ = 0, lastInput_ = 0, lockoutEnd_ = 0, clearSince_ = 0, msgUntil_ = 0, netUp_ = 0;
+};
+
+
+FILE: SmartSafe_Integrated/Secrets.h
+#pragma once
+// Start offline to validate the physical safe. Set to 1 after confirming local tests
+// and entering your own Wi-Fi hotspot name/password locally. Do not share real secrets.
+#define ENABLE_NETWORK 1
+#define WIFI_SSID ""
+#define WIFI_PASS ""
+// Demonstration PIN; choose a new four-digit PIN using digits 1-4 for actual use.
+#define SAFE_PIN "1234"
+// For HTTPS fallback only: paste the organizer endpoint's verified PEM root CA.
+// If empty, the firmware uses MQTT only rather than skipping certificate checks.
+#define HTTP_ROOT_CA ""
+
+
+FILE: SmartSafe_Integrated/Sensors.cpp
+#include "Sensors.h"
+#include "PinConfig.h"
+#include <Wire.h>
+#include <math.h>
+
+void Sensors::begin() {
+  bootAt_ = millis();
+  pinMode(Pin::LDR, INPUT);
+  analogReadResolution(12);
+  analogSetPinAttenuation(Pin::LDR, ADC_11db);
+  pinMode(Pin::TILT, INPUT_PULLUP);
+  long sum = 0;
+  for (int i = 0; i < ADC_AVG; i++) {
+    raw_ = buf_[i] = analogRead(Pin::LDR);
+    sum += buf_[i];
+  }
+  avg_ = sum / ADC_AVG;
+  initMpu();
+}
+bool Sensors::writeReg(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+bool Sensors::readRegs(uint8_t reg, uint8_t* out, size_t len) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(MPU_ADDR, len, true) != len) {
+    while (Wire.available()) Wire.read();
+    return false;
+  }
+  for (size_t i=0; i<len; ++i) {
+    int v = Wire.read();
+    if (v < 0) return false;
+    out[i] = (uint8_t)v;
+  }
+  return true;
+}
+bool Sensors::initMpu() {
+  lastInit_ = millis();
+  configured_ = mpuHealthy_ = false;
+  hits_ = 0; motion_ = false;
+  if (!refReady_) { refCount_ = 0; rx_ = ry_ = rz_ = 0; }
+  if (!readRegs(0x75, &identity_, 1) || (identity_ != 0x68 && identity_ != 0x70)) {
+    Serial.printf("MPU WHO_AM_I 0x%02X invalid/missing\n", identity_);
+    return false;
+  }
+  if (!writeReg(0x6B, 0x01) || !writeReg(0x6C, 0) ||
+      !writeReg(0x1C, 0) || !writeReg(0x1B, 0) || !writeReg(0x1A, 0x03)) return false;
+  if (identity_ == 0x70 && !writeReg(0x1D, 0x03)) return false;
+  configured_ = mpuHealthy_ = true;
+  readyAt_ = millis() + 100;
+  Serial.printf("MPU WHO_AM_I 0x%02X configured\n", identity_);
+  return true;
+}
+bool Sensors::readMpu(uint32_t now) {
+  uint8_t bytes[14];
+  if (!readRegs(0x3B, bytes, sizeof(bytes))) return false;
+  int16_t v[7];
+  for (int i=0; i<7; ++i)
+    v[i] = (int16_t)((uint16_t)bytes[2*i] << 8 | bytes[2*i+1]);
+  // An all-zero inertial frame is not a valid stationary gravity sample.
+  if (v[0] == 0 && v[1] == 0 && v[2] == 0 && v[4] == 0 && v[5] == 0 && v[6] == 0) return false;
+  float ax = v[0] / 16384.0f, ay = v[1] / 16384.0f, az = v[2] / 16384.0f;
+  float gx = v[4] / 131.0f, gy = v[5] / 131.0f, gz = v[6] / 131.0f;
+  g_ = sqrtf(ax*ax + ay*ay + az*az);
+  float gyro = sqrtf(gx*gx + gy*gy + gz*gz);
+  mpuLastGood_ = millis();
+  if (!refReady_) {
+    if (now - bootAt_ < 500 || g_ < 0.8f || g_ > 1.2f || gyro > 20.0f) {
+      refCount_ = 0; rx_ = ry_ = rz_ = 0;
+      return true;
+    }
+    rx_ += ax; ry_ += ay; rz_ += az;
+    if (++refCount_ >= MPU_REF_SAMPLES) {
+      float norm = sqrtf(rx_*rx_ + ry_*ry_ + rz_*rz_);
+      if (norm > 0.1f) {
+        rx_ /= norm; ry_ /= norm; rz_ /= norm;
+        refReady_ = true;
+        Serial.println("MPU stationary reference ready");
+      } else { refCount_ = 0; rx_ = ry_ = rz_ = 0; }
+    }
+    return true;
+  }
+  if (g_ > 0.1f) {
+    float cosA = constrain((ax*rx_ + ay*ry_ + az*rz_) / g_, -1.0f, 1.0f);
+    angle_ = acosf(cosA) * 57.2957795f;
+  } else angle_ = 180.0f;
+  if (fabsf(g_ - 1.0f) > MPU_ACCEL_DELTA_G || gyro > MPU_GYRO_DPS || angle_ > MPU_TILT_DEG) {
+    if (hits_ < 255) hits_++;
+  } else hits_ = 0;
+  motion_ = hits_ >= MPU_HITS;
+  return true;
+}
+void Sensors::update(uint32_t now, bool mpuPresent) {
+  if (now - lastAdc_ >= ADC_SAMPLE_MS) {
+    lastAdc_ = now;
+    raw_ = analogRead(Pin::LDR);
+    buf_[idx_] = raw_;
+    idx_ = (idx_ + 1) % ADC_AVG;
+    long sum = 0;
+    for (int i=0; i<ADC_AVG; ++i) sum += buf_[i];
+    avg_ = sum / ADC_AVG;
+    if (rawRailBad()) {
+      if (adcBad_ < 255) adcBad_++;
+      // Immediately disqualify the environmental factor, even before fault debounce.
+      env_ = false;
+    } else {
+      adcBad_ = 0;
+      adcLastGood_ = millis();
+      int value = ENV_ACTIVE_HIGH ? avg_ : 4095 - avg_;
+      if (!env_ && value >= ENV_THRESHOLD + ENV_HYST) { env_ = true; envSince_ = now; }
+      else if (env_ && value <= ENV_THRESHOLD - ENV_HYST) env_ = false;
+    }
+    adcFault_ = adcBad_ >= ADC_FAULT_SAMPLES;
+  }
+  bool tilted = digitalRead(Pin::TILT) == TILT_ACTIVE_LEVEL;
+  if (tilted != tiltRaw_) { tiltRaw_ = tilted; tiltChange_ = now; }
+  else if (now - tiltChange_ >= TILT_DEBOUNCE_MS) tilt_ = tilted;
+
+  if (!mpuPresent) {
+    configured_ = mpuHealthy_ = motion_ = false;
+    hits_ = 0;
+  } else if (!configured_) {
+    if (now - lastInit_ >= MPU_RETRY_MS) initMpu();
+  } else if ((int32_t)(now - readyAt_) >= 0 && now - lastMpu_ >= MPU_SAMPLE_MS) {
+    lastMpu_ = now;
+    if (!readMpu(now)) {
+      configured_ = mpuHealthy_ = motion_ = false;
+      lastInit_ = now;
+      hits_ = 0;
+    } else mpuHealthy_ = true;
+  }
+}
+
+
+FILE: SmartSafe_Integrated/Sensors.h
+#pragma once
+#include <Arduino.h>
+#include "Config.h"
+
+class Sensors {
+public:
+  void begin();
+  bool initMpu();
+  void update(uint32_t now, bool mpuPresent);
+  int ldr() const { return avg_; }
+  int rawLdr() const { return raw_; }
+  bool adcFault() const { return adcFault_; }
+  bool rawRailBad() const { return raw_ < ADC_FAULT_LOW || raw_ > ADC_FAULT_HIGH; }
+  bool envActive() const { return env_; }
+  uint32_t envStableFor(uint32_t now) const { return env_ ? now - envSince_ : 0; }
+  bool tilt() const { return tilt_; }
+  bool motion() const { return motion_; }
+  bool tamper() const { return tilt_ || motion_; }
+  bool mpuHealthy() const { return mpuHealthy_; }
+  bool refReady() const { return refReady_; }
+  uint8_t identity() const { return identity_; }
+  float accelG() const { return g_; }
+  float angleDeg() const { return angle_; }
+  uint32_t adcLastGood() const { return adcLastGood_; }
+  uint32_t mpuLastGood() const { return mpuLastGood_; }
+private:
+  bool writeReg(uint8_t reg, uint8_t value);
+  bool readRegs(uint8_t reg, uint8_t* buf, size_t len);
+  bool readMpu(uint32_t now);
+  int buf_[ADC_AVG] = {};
+  uint8_t idx_ = 0, adcBad_ = 0, hits_ = 0, refCount_ = 0, identity_ = 0;
+  int avg_ = 0, raw_ = 0;
+  bool adcFault_ = false, env_ = false, tilt_ = false, tiltRaw_ = false, motion_ = false;
+  bool configured_ = false, mpuHealthy_ = false, refReady_ = false;
+  float rx_ = 0, ry_ = 0, rz_ = 0, g_ = 0, angle_ = 0;
+  uint32_t lastAdc_ = 0, lastMpu_ = 0, envSince_ = 0, tiltChange_ = 0;
+  uint32_t bootAt_ = 0, lastInit_ = 0, readyAt_ = 0, adcLastGood_ = 0, mpuLastGood_ = 0;
+};
+
+
+FILE: SmartSafe_Integrated/ServoCtl.cpp
+#include "ServoCtl.h"
+#include "Config.h"
+#include "PinConfig.h"
+#include <esp_arduino_version.h>
+static constexpr uint8_t CH = 0, RES = 14;
+
+void ServoCtl::begin() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ok_ = ledcAttachChannel(Pin::SERVO, 50, RES, CH);
+#else
+  ok_ = ledcSetup(CH, 50, RES) > 0;
+  if (ok_) ledcAttachPin(Pin::SERVO, CH);
+#endif
+  lockNow();
+}
+void ServoCtl::write(int a) {
+  if (!ok_ || a == last_) return;
+  a = constrain(a, SERVO_LOCKED, SERVO_UNLOCKED);
+  uint32_t us = SERVO_LOCK_US +
+    (uint32_t)a * (SERVO_UNLOCK_US - SERVO_LOCK_US) / (SERVO_UNLOCKED - SERVO_LOCKED);
+  uint32_t duty = (us * (1UL << RES) + 10000UL) / 20000UL;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  if (!ledcWrite(Pin::SERVO, duty)) { ok_ = false; return; }
+#else
+  ledcWrite(CH, duty);
+#endif
+  last_ = a;
+}
+void ServoCtl::unlock() { if (ok_) target_ = SERVO_UNLOCKED; }
+void ServoCtl::lockNow() {
+  target_ = SERVO_LOCKED;
+  cur_ = SERVO_LOCKED;
+  write(cur_);
+}
+void ServoCtl::update(uint32_t now) {
+  if (cur_ != target_ && now - t_ >= SERVO_STEP_MS) {
+    t_ = now;
+    cur_ += (target_ > cur_) ? 1 : -1;
+    write(cur_);
+  }
+}
+
+
+FILE: SmartSafe_Integrated/ServoCtl.h
+#pragma once
+#include <Arduino.h>
+class ServoCtl {
+public:
+  void begin();
+  void update(uint32_t now);
+  void lock() { target_ = 0; }
+  void unlock();
+  void lockNow();
+  int angle() const { return cur_; }  // commanded angle, not mechanical feedback
+  bool healthy() const { return ok_; }
+private:
+  void write(int a);
+  int cur_ = 0, target_ = 0, last_ = -1;
+  uint32_t t_ = 0;
+  bool ok_ = false;
+};
+
+
+FILE: SmartSafe_Integrated/SmartSafe_Integrated.ino
+// Integrated from the team's v1.2 source with the tested hardware settings.
+#include <Arduino.h>
+#include <Wire.h>
+#include "PinConfig.h"
+#include "Config.h"
+#include "Buttons.h"
+#include "Sensors.h"
+#include "FaultMonitor.h"
+#include "ServoCtl.h"
+#include "Buzzer.h"
+#include "Display.h"
+#include "Storage.h"
+#include "Net.h"
+#include "Safe.h"
+
+Buttons buttons;
+Sensors sensors;
+FaultMonitor faults;
+ServoCtl servo;
+Buzzer buzzer;
+Display display;
+Storage storage;
+Net net;
+Safe safe(buttons,sensors,faults,servo,buzzer,storage,net);
+static uint32_t lastTel = 0, lastDbg = 0;
+
+void setup() {
+  Serial.begin(115200);
+  // Establish the lock and distinct PWM timers before I2C or networking.
+  servo.begin();
+  buzzer.begin();
+  buttons.begin();
+  Wire.begin(Pin::SDA, Pin::SCL, I2C_CLOCK_HZ);
+  Wire.setTimeOut(I2C_TIMEOUT_MS);
+  sensors.begin();
+  faults.begin(sensors.mpuHealthy());
+  storage.begin();
+  if (!faults.oledOk() || !display.begin()) faults.oledFailure();
+  safe.begin(millis());
+  net.begin();
+  Serial.printf("TQ integrated | LDR ON=%d OFF=%d | tilt active=%s | network build=%d\n",
+      ENV_THRESHOLD+ENV_HYST, ENV_THRESHOLD-ENV_HYST,
+      TILT_ACTIVE_LEVEL==LOW?"LOW":"HIGH", ENABLE_NETWORK);
+  Serial.println("Keep IMU stationary during initialization.");
+}
+
+void loop() {
+  uint32_t now = millis();
+  buttons.update(now);
+  sensors.update(now, faults.mpuPresent());
+  bool oledWas = faults.oledOk();
+  now = millis();
+  faults.update(now, sensors.adcFault(), sensors.mpuHealthy());
+  now = millis();
+  // Always process the safety FSM before display work.
+  safe.update(now);
+  servo.update(now);
+  buzzer.update(now);
+
+  // Display reinitialization is only needed after a recorded OLED fault.
+  if (!oledWas && faults.oledOk() && !display.begin()) faults.oledFailure();
+  if (!display.update(millis(), safe.displayInfo(millis()), faults.oledOk())) {
+    faults.oledFailure();
+    safe.update(millis());
+  }
+  now = millis();
+  if (now - lastTel >= 50) {
+    lastTel = now;
+    net.publish(safe.telemetry(now));
+  }
+  if (now - lastDbg >= 1000) {
+    lastDbg = now;
+    Serial.printf("t=%lu state=%d ldr=%d raw=%d env=%d tiltRaw=%s tiltTamper=%d motion=%d mpu=%d id=0x%02X ref=%d g=%.2f angle=%.1f oled=%d servoCMD=%d wifi=%d mqtt=%d\n",
+      (unsigned long)now,(int)safe.state(),sensors.ldr(),sensors.rawLdr(),sensors.envActive(),
+      digitalRead(Pin::TILT)==HIGH?"HIGH":"LOW",sensors.tilt(),sensors.motion(),
+      faults.mpuOk(),sensors.identity(),sensors.refReady(),sensors.accelG(),sensors.angleDeg(),
+      faults.oledOk(),servo.angle(),net.wifiUp(),net.mqttUp());
+  }
+}
+
+
+FILE: SmartSafe_Integrated/Storage.cpp
+#include "Storage.h"
+#include "Config.h"
+
+void Storage::begin() {
+  healthy_ = p_.begin(NVS_NAMESPACE, false);
+  if (!healthy_) { lockout_ = true; Serial.println("NVS OPEN FAILED; unlocking disabled"); return; }
+  failed_ = p_.getUChar("failed", 0);
+  lockout_ = p_.getBool("lockout", false);
+}
+void Storage::setFailed(uint8_t v) {
+  if (v == failed_) return;
+  failed_ = v;
+  if (healthy_ && p_.putUChar("failed", v) != sizeof(uint8_t)) healthy_ = false;
+}
+void Storage::setLockout(bool v) {
+  if (v == lockout_) return;
+  lockout_ = v;
+  if (healthy_ && p_.putBool("lockout", v) != sizeof(bool)) healthy_ = false;
+}
+
+
+FILE: SmartSafe_Integrated/Storage.h
+#pragma once
+#include <Arduino.h>
+#include <Preferences.h>
+
+class Storage {
+public:
+  void begin();
+  uint8_t failed() const { return failed_; }
+  bool lockout() const { return lockout_; }
+  bool healthy() const { return healthy_; }
+  void setFailed(uint8_t v);
+  void setLockout(bool v);
+private:
+  Preferences p_;
+  uint8_t failed_ = 0;
+  bool lockout_ = false;
+  bool healthy_ = false;
+};
+
+
+FILE: SmartSafe_Integrated/Telemetry.cpp
+#include "Telemetry.h"
+#include <string.h>
+#include "Config.h"
+
+size_t buildJson(char* out, size_t cap, const Telemetry& t) {
+  int n = snprintf(out, cap,
+    "{\"safe_state\":\"%s\",\"tamper_alert\":%s,\"failed_attempts\":%u,"
+    "\"ambient_sensor_value\":%d,\"servo_angle\":%d,"
+    "\"last_unlock_method\":\"%s\",\"team_code\":\"%s\",\"fsm_state\":\"%s\","
+    "\"mpu6050_connected\":%s,\"oled_connected\":%s,\"tilt_detected\":%s,\"adc_fault\":%s,"
+    "\"wifi_connected\":%s,\"mqtt_connected\":%s,\"uptime_ms\":%lu,\"topic\":\"%s\"}",
+    t.safeState, t.tamper ? "true" : "false", t.failed, t.ambient, t.servo,
+    t.unlockMethod, TEAM_CODE, t.fsmState,
+    t.mpuOk ? "true" : "false", t.oledOk ? "true" : "false",
+    t.tilt ? "true" : "false", t.adcFault ? "true" : "false",
+    t.wifi ? "true" : "false", t.mqtt ? "true" : "false", (unsigned long)t.uptime, MQTT_TOPIC);
+  return (n < 0 || (size_t)n >= cap) ? 0 : (size_t)n;
+}
+
+bool sameCore(const Telemetry& a, const Telemetry& b) {
+  return strcmp(a.safeState, b.safeState) == 0 && strcmp(a.fsmState,b.fsmState) == 0 && a.tamper == b.tamper &&
+         a.failed == b.failed && a.servo == b.servo && a.adcFault == b.adcFault &&
+         a.mpuOk == b.mpuOk && a.oledOk == b.oledOk;
+}
+
+
+FILE: SmartSafe_Integrated/Telemetry.h
+#pragma once
+#include "Types.h"
+
+size_t buildJson(char* out, size_t cap, const Telemetry& t);
+bool sameCore(const Telemetry& a, const Telemetry& b);
+
+
+FILE: SmartSafe_Integrated/Types.h
+#pragma once
+#include <Arduino.h>
+
+enum class State : uint8_t {
+  BOOT, INITIALIZING, LOCKED, PIN_ENTRY, AUTHENTICATION_PENDING,
+  ENVIRONMENT_VERIFICATION, UNLOCKED, TAMPER_ALARM, LOCKOUT, SENSOR_FAULT,
+  NETWORK_DEGRADED
+};
+
+struct Telemetry {
+  const char* safeState;
+  const char* fsmState;
+  const char* unlockMethod;
+  bool tamper;
+  uint8_t failed;
+  int ambient;
+  int servo;
+  bool mpuOk, oledOk, tilt, adcFault, wifi, mqtt;
+  uint32_t uptime;
+};
+
+struct DisplayInfo {
+  const char* title;
+  char detail[24];
+  uint8_t pinLen;
+  bool showPin;
+  uint8_t failed;
+  int ldr;
+  bool wifi, mqtt;
+};
+
+
+FILE: SmartSafe_Integrated/src/PubSubClient/PubSubClient.cpp
+/*
+
+  PubSubClient.cpp - A simple client for MQTT.
+  Nick O'Leary
+  http://knolleary.net
+*/
+
+#include "PubSubClient.h"
+#include "Arduino.h"
+
+PubSubClient::PubSubClient() {
+    this->_state = MQTT_DISCONNECTED;
+    this->_client = NULL;
+    this->stream = NULL;
+    setCallback(NULL);
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+
+PubSubClient::PubSubClient(Client& client) {
+    this->_state = MQTT_DISCONNECTED;
+    setClient(client);
+    this->stream = NULL;
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+
+PubSubClient::PubSubClient(IPAddress addr, uint16_t port, Client& client) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(addr, port);
+    setClient(client);
+    this->stream = NULL;
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+PubSubClient::PubSubClient(IPAddress addr, uint16_t port, Client& client, Stream& stream) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(addr,port);
+    setClient(client);
+    setStream(stream);
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+PubSubClient::PubSubClient(IPAddress addr, uint16_t port, MQTT_CALLBACK_SIGNATURE, Client& client) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(addr, port);
+    setCallback(callback);
+    setClient(client);
+    this->stream = NULL;
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+PubSubClient::PubSubClient(IPAddress addr, uint16_t port, MQTT_CALLBACK_SIGNATURE, Client& client, Stream& stream) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(addr,port);
+    setCallback(callback);
+    setClient(client);
+    setStream(stream);
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+
+PubSubClient::PubSubClient(uint8_t *ip, uint16_t port, Client& client) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(ip, port);
+    setClient(client);
+    this->stream = NULL;
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+PubSubClient::PubSubClient(uint8_t *ip, uint16_t port, Client& client, Stream& stream) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(ip,port);
+    setClient(client);
+    setStream(stream);
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+PubSubClient::PubSubClient(uint8_t *ip, uint16_t port, MQTT_CALLBACK_SIGNATURE, Client& client) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(ip, port);
+    setCallback(callback);
+    setClient(client);
+    this->stream = NULL;
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+PubSubClient::PubSubClient(uint8_t *ip, uint16_t port, MQTT_CALLBACK_SIGNATURE, Client& client, Stream& stream) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(ip,port);
+    setCallback(callback);
+    setClient(client);
+    setStream(stream);
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+
+PubSubClient::PubSubClient(const char* domain, uint16_t port, Client& client) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(domain,port);
+    setClient(client);
+    this->stream = NULL;
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+PubSubClient::PubSubClient(const char* domain, uint16_t port, Client& client, Stream& stream) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(domain,port);
+    setClient(client);
+    setStream(stream);
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+PubSubClient::PubSubClient(const char* domain, uint16_t port, MQTT_CALLBACK_SIGNATURE, Client& client) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(domain,port);
+    setCallback(callback);
+    setClient(client);
+    this->stream = NULL;
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+PubSubClient::PubSubClient(const char* domain, uint16_t port, MQTT_CALLBACK_SIGNATURE, Client& client, Stream& stream) {
+    this->_state = MQTT_DISCONNECTED;
+    setServer(domain,port);
+    setCallback(callback);
+    setClient(client);
+    setStream(stream);
+    this->bufferSize = 0;
+    setBufferSize(MQTT_MAX_PACKET_SIZE);
+    setKeepAlive(MQTT_KEEPALIVE);
+    setSocketTimeout(MQTT_SOCKET_TIMEOUT);
+}
+
+PubSubClient::~PubSubClient() {
+  free(this->buffer);
+}
+
+boolean PubSubClient::connect(const char *id) {
+    return connect(id,NULL,NULL,0,0,0,0,1);
+}
+
+boolean PubSubClient::connect(const char *id, const char *user, const char *pass) {
+    return connect(id,user,pass,0,0,0,0,1);
+}
+
+boolean PubSubClient::connect(const char *id, const char* willTopic, uint8_t willQos, boolean willRetain, const char* willMessage) {
+    return connect(id,NULL,NULL,willTopic,willQos,willRetain,willMessage,1);
+}
+
+boolean PubSubClient::connect(const char *id, const char *user, const char *pass, const char* willTopic, uint8_t willQos, boolean willRetain, const char* willMessage) {
+    return connect(id,user,pass,willTopic,willQos,willRetain,willMessage,1);
+}
+
+boolean PubSubClient::connect(const char *id, const char *user, const char *pass, const char* willTopic, uint8_t willQos, boolean willRetain, const char* willMessage, boolean cleanSession) {
+    if (!connected()) {
+        int result = 0;
+
+
+        if(_client->connected()) {
+            result = 1;
+        } else {
+            if (domain != NULL) {
+                result = _client->connect(this->domain, this->port);
+            } else {
+                result = _client->connect(this->ip, this->port);
+            }
+        }
+
+        if (result == 1) {
+            nextMsgId = 1;
+            // Leave room in the buffer for header and variable length field
+            uint16_t length = MQTT_MAX_HEADER_SIZE;
+            unsigned int j;
+
+#if MQTT_VERSION == MQTT_VERSION_3_1
+            uint8_t d[9] = {0x00,0x06,'M','Q','I','s','d','p', MQTT_VERSION};
+#define MQTT_HEADER_VERSION_LENGTH 9
+#elif MQTT_VERSION == MQTT_VERSION_3_1_1
+            uint8_t d[7] = {0x00,0x04,'M','Q','T','T',MQTT_VERSION};
+#define MQTT_HEADER_VERSION_LENGTH 7
+#endif
+            for (j = 0;j<MQTT_HEADER_VERSION_LENGTH;j++) {
+                this->buffer[length++] = d[j];
+            }
+
+            uint8_t v;
+            if (willTopic) {
+                v = 0x04|(willQos<<3)|(willRetain<<5);
+            } else {
+                v = 0x00;
+            }
+            if (cleanSession) {
+                v = v|0x02;
+            }
+
+            if(user != NULL) {
+                v = v|0x80;
+
+                if(pass != NULL) {
+                    v = v|(0x80>>1);
+                }
+            }
+            this->buffer[length++] = v;
+
+            this->buffer[length++] = ((this->keepAlive) >> 8);
+            this->buffer[length++] = ((this->keepAlive) & 0xFF);
+
+            CHECK_STRING_LENGTH(length,id)
+            length = writeString(id,this->buffer,length);
+            if (willTopic) {
+                CHECK_STRING_LENGTH(length,willTopic)
+                length = writeString(willTopic,this->buffer,length);
+                CHECK_STRING_LENGTH(length,willMessage)
+                length = writeString(willMessage,this->buffer,length);
+            }
+
+            if(user != NULL) {
+                CHECK_STRING_LENGTH(length,user)
+                length = writeString(user,this->buffer,length);
+                if(pass != NULL) {
+                    CHECK_STRING_LENGTH(length,pass)
+                    length = writeString(pass,this->buffer,length);
+                }
+            }
+
+            write(MQTTCONNECT,this->buffer,length-MQTT_MAX_HEADER_SIZE);
+
+            lastInActivity = lastOutActivity = millis();
+
+            while (!_client->available()) {
+                unsigned long t = millis();
+                if (t-lastInActivity >= ((int32_t) this->socketTimeout*1000UL)) {
+                    _state = MQTT_CONNECTION_TIMEOUT;
+                    _client->stop();
+                    return false;
+                }
+            }
+            uint8_t llen;
+            uint32_t len = readPacket(&llen);
+
+            if (len == 4) {
+                if (buffer[3] == 0) {
+                    lastInActivity = millis();
+                    pingOutstanding = false;
+                    _state = MQTT_CONNECTED;
+                    return true;
+                } else {
+                    _state = buffer[3];
+                }
+            }
+            _client->stop();
+        } else {
+            _state = MQTT_CONNECT_FAILED;
+        }
+        return false;
+    }
+    return true;
+}
+
+// reads a byte into result
+boolean PubSubClient::readByte(uint8_t * result) {
+   uint32_t previousMillis = millis();
+   while(!_client->available()) {
+     yield();
+     uint32_t currentMillis = millis();
+     if(currentMillis - previousMillis >= ((int32_t) this->socketTimeout * 1000)){
+       return false;
+     }
+   }
+   *result = _client->read();
+   return true;
+}
+
+// reads a byte into result[*index] and increments index
+boolean PubSubClient::readByte(uint8_t * result, uint16_t * index){
+  uint16_t current_index = *index;
+  uint8_t * write_address = &(result[current_index]);
+  if(readByte(write_address)){
+    *index = current_index + 1;
+    return true;
+  }
+  return false;
+}
+
+uint32_t PubSubClient::readPacket(uint8_t* lengthLength) {
+    uint16_t len = 0;
+    if(!readByte(this->buffer, &len)) return 0;
+    bool isPublish = (this->buffer[0]&0xF0) == MQTTPUBLISH;
+    uint32_t multiplier = 1;
+    uint32_t length = 0;
+    uint8_t digit = 0;
+    uint16_t skip = 0;
+    uint32_t start = 0;
+
+    do {
+        if (len == 5) {
+            // Invalid remaining length encoding - kill the connection
+            _state = MQTT_DISCONNECTED;
+            _client->stop();
+            return 0;
+        }
+        if(!readByte(&digit)) return 0;
+        this->buffer[len++] = digit;
+        length += (digit & 127) * multiplier;
+        multiplier <<=7; //multiplier *= 128
+    } while ((digit & 128) != 0);
+    *lengthLength = len-1;
+
+    if (isPublish) {
+        // Read in topic length to calculate bytes to skip over for Stream writing
+        if(!readByte(this->buffer, &len)) return 0;
+        if(!readByte(this->buffer, &len)) return 0;
+        skip = (this->buffer[*lengthLength+1]<<8)+this->buffer[*lengthLength+2];
+        start = 2;
+        if (this->buffer[0]&MQTTQOS1) {
+            // skip message id
+            skip += 2;
+        }
+    }
+    uint32_t idx = len;
+
+    for (uint32_t i = start;i<length;i++) {
+        if(!readByte(&digit)) return 0;
+        if (this->stream) {
+            if (isPublish && idx-*lengthLength-2>skip) {
+                this->stream->write(digit);
+            }
+        }
+
+        if (len < this->bufferSize) {
+            this->buffer[len] = digit;
+            len++;
+        }
+        idx++;
+    }
+
+    if (!this->stream && idx > this->bufferSize) {
+        len = 0; // This will cause the packet to be ignored.
+    }
+    return len;
+}
+
+boolean PubSubClient::loop() {
+    if (connected()) {
+        unsigned long t = millis();
+        if ((t - lastInActivity > this->keepAlive*1000UL) || (t - lastOutActivity > this->keepAlive*1000UL)) {
+            if (pingOutstanding) {
+                this->_state = MQTT_CONNECTION_TIMEOUT;
+                _client->stop();
+                return false;
+            } else {
+                this->buffer[0] = MQTTPINGREQ;
+                this->buffer[1] = 0;
+                _client->write(this->buffer,2);
+                lastOutActivity = t;
+                lastInActivity = t;
+                pingOutstanding = true;
+            }
+        }
+        if (_client->available()) {
+            uint8_t llen;
+            uint16_t len = readPacket(&llen);
+            uint16_t msgId = 0;
+            uint8_t *payload;
+            if (len > 0) {
+                lastInActivity = t;
+                uint8_t type = this->buffer[0]&0xF0;
+                if (type == MQTTPUBLISH) {
+                    if (callback) {
+                        uint16_t tl = (this->buffer[llen+1]<<8)+this->buffer[llen+2]; /* topic length in bytes */
+                        memmove(this->buffer+llen+2,this->buffer+llen+3,tl); /* move topic inside buffer 1 byte to front */
+                        this->buffer[llen+2+tl] = 0; /* end the topic as a 'C' string with \x00 */
+                        char *topic = (char*) this->buffer+llen+2;
+                        // msgId only present for QOS>0
+                        if ((this->buffer[0]&0x06) == MQTTQOS1) {
+                            msgId = (this->buffer[llen+3+tl]<<8)+this->buffer[llen+3+tl+1];
+                            payload = this->buffer+llen+3+tl+2;
+                            callback(topic,payload,len-llen-3-tl-2);
+
+                            this->buffer[0] = MQTTPUBACK;
+                            this->buffer[1] = 2;
+                            this->buffer[2] = (msgId >> 8);
+                            this->buffer[3] = (msgId & 0xFF);
+                            _client->write(this->buffer,4);
+                            lastOutActivity = t;
+
+                        } else {
+                            payload = this->buffer+llen+3+tl;
+                            callback(topic,payload,len-llen-3-tl);
+                        }
+                    }
+                } else if (type == MQTTPINGREQ) {
+                    this->buffer[0] = MQTTPINGRESP;
+                    this->buffer[1] = 0;
+                    _client->write(this->buffer,2);
+                } else if (type == MQTTPINGRESP) {
+                    pingOutstanding = false;
+                }
+            } else if (!connected()) {
+                // readPacket has closed the connection
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+boolean PubSubClient::publish(const char* topic, const char* payload) {
+    return publish(topic,(const uint8_t*)payload, payload ? strnlen(payload, this->bufferSize) : 0,false);
+}
+
+boolean PubSubClient::publish(const char* topic, const char* payload, boolean retained) {
+    return publish(topic,(const uint8_t*)payload, payload ? strnlen(payload, this->bufferSize) : 0,retained);
+}
+
+boolean PubSubClient::publish(const char* topic, const uint8_t* payload, unsigned int plength) {
+    return publish(topic, payload, plength, false);
+}
+
+boolean PubSubClient::publish(const char* topic, const uint8_t* payload, unsigned int plength, boolean retained) {
+    if (connected()) {
+        if (this->bufferSize < MQTT_MAX_HEADER_SIZE + 2+strnlen(topic, this->bufferSize) + plength) {
+            // Too long
+            return false;
+        }
+        // Leave room in the buffer for header and variable length field
+        uint16_t length = MQTT_MAX_HEADER_SIZE;
+        length = writeString(topic,this->buffer,length);
+
+        // Add payload
+        uint16_t i;
+        for (i=0;i<plength;i++) {
+            this->buffer[length++] = payload[i];
+        }
+
+        // Write the header
+        uint8_t header = MQTTPUBLISH;
+        if (retained) {
+            header |= 1;
+        }
+        return write(header,this->buffer,length-MQTT_MAX_HEADER_SIZE);
+    }
+    return false;
+}
+
+boolean PubSubClient::publish_P(const char* topic, const char* payload, boolean retained) {
+    return publish_P(topic, (const uint8_t*)payload, payload ? strnlen(payload, this->bufferSize) : 0, retained);
+}
+
+boolean PubSubClient::publish_P(const char* topic, const uint8_t* payload, unsigned int plength, boolean retained) {
+    uint8_t llen = 0;
+    uint8_t digit;
+    unsigned int rc = 0;
+    uint16_t tlen;
+    unsigned int pos = 0;
+    unsigned int i;
+    uint8_t header;
+    unsigned int len;
+    int expectedLength;
+
+    if (!connected()) {
+        return false;
+    }
+
+    tlen = strnlen(topic, this->bufferSize);
+
+    header = MQTTPUBLISH;
+    if (retained) {
+        header |= 1;
+    }
+    this->buffer[pos++] = header;
+    len = plength + 2 + tlen;
+    do {
+        digit = len  & 127; //digit = len %128
+        len >>= 7; //len = len / 128
+        if (len > 0) {
+            digit |= 0x80;
+        }
+        this->buffer[pos++] = digit;
+        llen++;
+    } while(len>0);
+
+    pos = writeString(topic,this->buffer,pos);
+
+    rc += _client->write(this->buffer,pos);
+
+    for (i=0;i<plength;i++) {
+        rc += _client->write((char)pgm_read_byte_near(payload + i));
+    }
+
+    lastOutActivity = millis();
+
+    expectedLength = 1 + llen + 2 + tlen + plength;
+
+    return (rc == expectedLength);
+}
+
+boolean PubSubClient::beginPublish(const char* topic, unsigned int plength, boolean retained) {
+    if (connected()) {
+        // Send the header and variable length field
+        uint16_t length = MQTT_MAX_HEADER_SIZE;
+        length = writeString(topic,this->buffer,length);
+        uint8_t header = MQTTPUBLISH;
+        if (retained) {
+            header |= 1;
+        }
+        size_t hlen = buildHeader(header, this->buffer, plength+length-MQTT_MAX_HEADER_SIZE);
+        uint16_t rc = _client->write(this->buffer+(MQTT_MAX_HEADER_SIZE-hlen),length-(MQTT_MAX_HEADER_SIZE-hlen));
+        lastOutActivity = millis();
+        return (rc == (length-(MQTT_MAX_HEADER_SIZE-hlen)));
+    }
+    return false;
+}
+
+int PubSubClient::endPublish() {
+ return 1;
+}
+
+size_t PubSubClient::write(uint8_t data) {
+    lastOutActivity = millis();
+    return _client->write(data);
+}
+
+size_t PubSubClient::write(const uint8_t *buffer, size_t size) {
+    lastOutActivity = millis();
+    return _client->write(buffer,size);
+}
+
+size_t PubSubClient::buildHeader(uint8_t header, uint8_t* buf, uint16_t length) {
+    uint8_t lenBuf[4];
+    uint8_t llen = 0;
+    uint8_t digit;
+    uint8_t pos = 0;
+    uint16_t len = length;
+    do {
+
+        digit = len  & 127; //digit = len %128
+        len >>= 7; //len = len / 128
+        if (len > 0) {
+            digit |= 0x80;
+        }
+        lenBuf[pos++] = digit;
+        llen++;
+    } while(len>0);
+
+    buf[4-llen] = header;
+    for (int i=0;i<llen;i++) {
+        buf[MQTT_MAX_HEADER_SIZE-llen+i] = lenBuf[i];
+    }
+    return llen+1; // Full header size is variable length bit plus the 1-byte fixed header
+}
+
+boolean PubSubClient::write(uint8_t header, uint8_t* buf, uint16_t length) {
+    uint16_t rc;
+    uint8_t hlen = buildHeader(header, buf, length);
+
+#ifdef MQTT_MAX_TRANSFER_SIZE
+    uint8_t* writeBuf = buf+(MQTT_MAX_HEADER_SIZE-hlen);
+    uint16_t bytesRemaining = length+hlen;  //Match the length type
+    uint8_t bytesToWrite;
+    boolean result = true;
+    while((bytesRemaining > 0) && result) {
+        bytesToWrite = (bytesRemaining > MQTT_MAX_TRANSFER_SIZE)?MQTT_MAX_TRANSFER_SIZE:bytesRemaining;
+        rc = _client->write(writeBuf,bytesToWrite);
+        result = (rc == bytesToWrite);
+        bytesRemaining -= rc;
+        writeBuf += rc;
+    }
+    return result;
+#else
+    rc = _client->write(buf+(MQTT_MAX_HEADER_SIZE-hlen),length+hlen);
+    lastOutActivity = millis();
+    return (rc == hlen+length);
+#endif
+}
+
+boolean PubSubClient::subscribe(const char* topic) {
+    return subscribe(topic, 0);
+}
+
+boolean PubSubClient::subscribe(const char* topic, uint8_t qos) {
+    size_t topicLength = strnlen(topic, this->bufferSize);
+    if (topic == 0) {
+        return false;
+    }
+    if (qos > 1) {
+        return false;
+    }
+    if (this->bufferSize < 9 + topicLength) {
+        // Too long
+        return false;
+    }
+    if (connected()) {
+        // Leave room in the buffer for header and variable length field
+        uint16_t length = MQTT_MAX_HEADER_SIZE;
+        nextMsgId++;
+        if (nextMsgId == 0) {
+            nextMsgId = 1;
+        }
+        this->buffer[length++] = (nextMsgId >> 8);
+        this->buffer[length++] = (nextMsgId & 0xFF);
+        length = writeString((char*)topic, this->buffer,length);
+        this->buffer[length++] = qos;
+        return write(MQTTSUBSCRIBE|MQTTQOS1,this->buffer,length-MQTT_MAX_HEADER_SIZE);
+    }
+    return false;
+}
+
+boolean PubSubClient::unsubscribe(const char* topic) {
+	size_t topicLength = strnlen(topic, this->bufferSize);
+    if (topic == 0) {
+        return false;
+    }
+    if (this->bufferSize < 9 + topicLength) {
+        // Too long
+        return false;
+    }
+    if (connected()) {
+        uint16_t length = MQTT_MAX_HEADER_SIZE;
+        nextMsgId++;
+        if (nextMsgId == 0) {
+            nextMsgId = 1;
+        }
+        this->buffer[length++] = (nextMsgId >> 8);
+        this->buffer[length++] = (nextMsgId & 0xFF);
+        length = writeString(topic, this->buffer,length);
+        return write(MQTTUNSUBSCRIBE|MQTTQOS1,this->buffer,length-MQTT_MAX_HEADER_SIZE);
+    }
+    return false;
+}
+
+void PubSubClient::disconnect() {
+    this->buffer[0] = MQTTDISCONNECT;
+    this->buffer[1] = 0;
+    _client->write(this->buffer,2);
+    _state = MQTT_DISCONNECTED;
+    _client->flush();
+    _client->stop();
+    lastInActivity = lastOutActivity = millis();
+}
+
+uint16_t PubSubClient::writeString(const char* string, uint8_t* buf, uint16_t pos) {
+    const char* idp = string;
+    uint16_t i = 0;
+    pos += 2;
+    while (*idp) {
+        buf[pos++] = *idp++;
+        i++;
+    }
+    buf[pos-i-2] = (i >> 8);
+    buf[pos-i-1] = (i & 0xFF);
+    return pos;
+}
+
+
+boolean PubSubClient::connected() {
+    boolean rc;
+    if (_client == NULL ) {
+        rc = false;
+    } else {
+        rc = (int)_client->connected();
+        if (!rc) {
+            if (this->_state == MQTT_CONNECTED) {
+                this->_state = MQTT_CONNECTION_LOST;
+                _client->flush();
+                _client->stop();
+            }
+        } else {
+            return this->_state == MQTT_CONNECTED;
+        }
+    }
+    return rc;
+}
+
+PubSubClient& PubSubClient::setServer(uint8_t * ip, uint16_t port) {
+    IPAddress addr(ip[0],ip[1],ip[2],ip[3]);
+    return setServer(addr,port);
+}
+
+PubSubClient& PubSubClient::setServer(IPAddress ip, uint16_t port) {
+    this->ip = ip;
+    this->port = port;
+    this->domain = NULL;
+    return *this;
+}
+
+PubSubClient& PubSubClient::setServer(const char * domain, uint16_t port) {
+    this->domain = domain;
+    this->port = port;
+    return *this;
+}
+
+PubSubClient& PubSubClient::setCallback(MQTT_CALLBACK_SIGNATURE) {
+    this->callback = callback;
+    return *this;
+}
+
+PubSubClient& PubSubClient::setClient(Client& client){
+    this->_client = &client;
+    return *this;
+}
+
+PubSubClient& PubSubClient::setStream(Stream& stream){
+    this->stream = &stream;
+    return *this;
+}
+
+int PubSubClient::state() {
+    return this->_state;
+}
+
+boolean PubSubClient::setBufferSize(uint16_t size) {
+    if (size == 0) {
+        // Cannot set it back to 0
+        return false;
+    }
+    if (this->bufferSize == 0) {
+        this->buffer = (uint8_t*)malloc(size);
+    } else {
+        uint8_t* newBuffer = (uint8_t*)realloc(this->buffer, size);
+        if (newBuffer != NULL) {
+            this->buffer = newBuffer;
+        } else {
+            return false;
+        }
+    }
+    this->bufferSize = size;
+    return (this->buffer != NULL);
+}
+
+uint16_t PubSubClient::getBufferSize() {
+    return this->bufferSize;
+}
+PubSubClient& PubSubClient::setKeepAlive(uint16_t keepAlive) {
+    this->keepAlive = keepAlive;
+    return *this;
+}
+PubSubClient& PubSubClient::setSocketTimeout(uint16_t timeout) {
+    this->socketTimeout = timeout;
+    return *this;
+}
+
+
+FILE: SmartSafe_Integrated/src/PubSubClient/PubSubClient.h
+/*
+ PubSubClient.h - A simple client for MQTT.
+  Nick O'Leary
+  http://knolleary.net
+*/
+
+#ifndef PubSubClient_h
+#define PubSubClient_h
+
+#include <Arduino.h>
+#include "IPAddress.h"
+#include "Client.h"
+#include "Stream.h"
+
+#define MQTT_VERSION_3_1      3
+#define MQTT_VERSION_3_1_1    4
+
+// MQTT_VERSION : Pick the version
+//#define MQTT_VERSION MQTT_VERSION_3_1
+#ifndef MQTT_VERSION
+#define MQTT_VERSION MQTT_VERSION_3_1_1
+#endif
+
+// MQTT_MAX_PACKET_SIZE : Maximum packet size. Override with setBufferSize().
+#ifndef MQTT_MAX_PACKET_SIZE
+#define MQTT_MAX_PACKET_SIZE 256
+#endif
+
+// MQTT_KEEPALIVE : keepAlive interval in Seconds. Override with setKeepAlive()
+#ifndef MQTT_KEEPALIVE
+#define MQTT_KEEPALIVE 15
+#endif
+
+// MQTT_SOCKET_TIMEOUT: socket timeout interval in Seconds. Override with setSocketTimeout()
+#ifndef MQTT_SOCKET_TIMEOUT
+#define MQTT_SOCKET_TIMEOUT 15
+#endif
+
+// MQTT_MAX_TRANSFER_SIZE : limit how much data is passed to the network client
+//  in each write call. Needed for the Arduino Wifi Shield. Leave undefined to
+//  pass the entire MQTT packet in each write call.
+//#define MQTT_MAX_TRANSFER_SIZE 80
+
+// Possible values for client.state()
+#define MQTT_CONNECTION_TIMEOUT     -4
+#define MQTT_CONNECTION_LOST        -3
+#define MQTT_CONNECT_FAILED         -2
+#define MQTT_DISCONNECTED           -1
+#define MQTT_CONNECTED               0
+#define MQTT_CONNECT_BAD_PROTOCOL    1
+#define MQTT_CONNECT_BAD_CLIENT_ID   2
+#define MQTT_CONNECT_UNAVAILABLE     3
+#define MQTT_CONNECT_BAD_CREDENTIALS 4
+#define MQTT_CONNECT_UNAUTHORIZED    5
+
+#define MQTTCONNECT     1 << 4  // Client request to connect to Server
+#define MQTTCONNACK     2 << 4  // Connect Acknowledgment
+#define MQTTPUBLISH     3 << 4  // Publish message
+#define MQTTPUBACK      4 << 4  // Publish Acknowledgment
+#define MQTTPUBREC      5 << 4  // Publish Received (assured delivery part 1)
+#define MQTTPUBREL      6 << 4  // Publish Release (assured delivery part 2)
+#define MQTTPUBCOMP     7 << 4  // Publish Complete (assured delivery part 3)
+#define MQTTSUBSCRIBE   8 << 4  // Client Subscribe request
+#define MQTTSUBACK      9 << 4  // Subscribe Acknowledgment
+#define MQTTUNSUBSCRIBE 10 << 4 // Client Unsubscribe request
+#define MQTTUNSUBACK    11 << 4 // Unsubscribe Acknowledgment
+#define MQTTPINGREQ     12 << 4 // PING Request
+#define MQTTPINGRESP    13 << 4 // PING Response
+#define MQTTDISCONNECT  14 << 4 // Client is Disconnecting
+#define MQTTReserved    15 << 4 // Reserved
+
+#define MQTTQOS0        (0 << 1)
+#define MQTTQOS1        (1 << 1)
+#define MQTTQOS2        (2 << 1)
+
+// Maximum size of fixed header and variable length size header
+#define MQTT_MAX_HEADER_SIZE 5
+
+#if defined(ESP8266) || defined(ESP32)
+#include <functional>
+#define MQTT_CALLBACK_SIGNATURE std::function<void(char*, uint8_t*, unsigned int)> callback
+#else
+#define MQTT_CALLBACK_SIGNATURE void (*callback)(char*, uint8_t*, unsigned int)
+#endif
+
+#define CHECK_STRING_LENGTH(l,s) if (l+2+strnlen(s, this->bufferSize) > this->bufferSize) {_client->stop();return false;}
+
+class PubSubClient : public Print {
+private:
+   Client* _client;
+   uint8_t* buffer;
+   uint16_t bufferSize;
+   uint16_t keepAlive;
+   uint16_t socketTimeout;
+   uint16_t nextMsgId;
+   unsigned long lastOutActivity;
+   unsigned long lastInActivity;
+   bool pingOutstanding;
+   MQTT_CALLBACK_SIGNATURE;
+   uint32_t readPacket(uint8_t*);
+   boolean readByte(uint8_t * result);
+   boolean readByte(uint8_t * result, uint16_t * index);
+   boolean write(uint8_t header, uint8_t* buf, uint16_t length);
+   uint16_t writeString(const char* string, uint8_t* buf, uint16_t pos);
+   // Build up the header ready to send
+   // Returns the size of the header
+   // Note: the header is built at the end of the first MQTT_MAX_HEADER_SIZE bytes, so will start
+   //       (MQTT_MAX_HEADER_SIZE - <returned size>) bytes into the buffer
+   size_t buildHeader(uint8_t header, uint8_t* buf, uint16_t length);
+   IPAddress ip;
+   const char* domain;
+   uint16_t port;
+   Stream* stream;
+   int _state;
+public:
+   PubSubClient();
+   PubSubClient(Client& client);
+   PubSubClient(IPAddress, uint16_t, Client& client);
+   PubSubClient(IPAddress, uint16_t, Client& client, Stream&);
+   PubSubClient(IPAddress, uint16_t, MQTT_CALLBACK_SIGNATURE,Client& client);
+   PubSubClient(IPAddress, uint16_t, MQTT_CALLBACK_SIGNATURE,Client& client, Stream&);
+   PubSubClient(uint8_t *, uint16_t, Client& client);
+   PubSubClient(uint8_t *, uint16_t, Client& client, Stream&);
+   PubSubClient(uint8_t *, uint16_t, MQTT_CALLBACK_SIGNATURE,Client& client);
+   PubSubClient(uint8_t *, uint16_t, MQTT_CALLBACK_SIGNATURE,Client& client, Stream&);
+   PubSubClient(const char*, uint16_t, Client& client);
+   PubSubClient(const char*, uint16_t, Client& client, Stream&);
+   PubSubClient(const char*, uint16_t, MQTT_CALLBACK_SIGNATURE,Client& client);
+   PubSubClient(const char*, uint16_t, MQTT_CALLBACK_SIGNATURE,Client& client, Stream&);
+
+   ~PubSubClient();
+
+   PubSubClient& setServer(IPAddress ip, uint16_t port);
+   PubSubClient& setServer(uint8_t * ip, uint16_t port);
+   PubSubClient& setServer(const char * domain, uint16_t port);
+   PubSubClient& setCallback(MQTT_CALLBACK_SIGNATURE);
+   PubSubClient& setClient(Client& client);
+   PubSubClient& setStream(Stream& stream);
+   PubSubClient& setKeepAlive(uint16_t keepAlive);
+   PubSubClient& setSocketTimeout(uint16_t timeout);
+
+   boolean setBufferSize(uint16_t size);
+   uint16_t getBufferSize();
+
+   boolean connect(const char* id);
+   boolean connect(const char* id, const char* user, const char* pass);
+   boolean connect(const char* id, const char* willTopic, uint8_t willQos, boolean willRetain, const char* willMessage);
+   boolean connect(const char* id, const char* user, const char* pass, const char* willTopic, uint8_t willQos, boolean willRetain, const char* willMessage);
+   boolean connect(const char* id, const char* user, const char* pass, const char* willTopic, uint8_t willQos, boolean willRetain, const char* willMessage, boolean cleanSession);
+   void disconnect();
+   boolean publish(const char* topic, const char* payload);
+   boolean publish(const char* topic, const char* payload, boolean retained);
+   boolean publish(const char* topic, const uint8_t * payload, unsigned int plength);
+   boolean publish(const char* topic, const uint8_t * payload, unsigned int plength, boolean retained);
+   boolean publish_P(const char* topic, const char* payload, boolean retained);
+   boolean publish_P(const char* topic, const uint8_t * payload, unsigned int plength, boolean retained);
+   // Start to publish a message.
+   // This API:
+   //   beginPublish(...)
+   //   one or more calls to write(...)
+   //   endPublish()
+   // Allows for arbitrarily large payloads to be sent without them having to be copied into
+   // a new buffer and held in memory at one time
+   // Returns 1 if the message was started successfully, 0 if there was an error
+   boolean beginPublish(const char* topic, unsigned int plength, boolean retained);
+   // Finish off this publish message (started with beginPublish)
+   // Returns 1 if the packet was sent successfully, 0 if there was an error
+   int endPublish();
+   // Write a single byte of payload (only to be used with beginPublish/endPublish)
+   virtual size_t write(uint8_t);
+   // Write size bytes from buffer into the payload (only to be used with beginPublish/endPublish)
+   // Returns the number of bytes written
+   virtual size_t write(const uint8_t *buffer, size_t size);
+   boolean subscribe(const char* topic);
+   boolean subscribe(const char* topic, uint8_t qos);
+   boolean unsubscribe(const char* topic);
+   boolean loop();
+   boolean connected();
+   int state();
+
+};
+
+
+#endif
+
+
+FILE: WIRING_AND_TESTS.md
+# TechQuest 2026 | TQ 001 | Integrated bench build
+
+Derived from the team's Smart-Locking-System main branch, commit 469743e (v1.2).
+The downloaded upstream archive and the working Hardware_Test_v2 sketch remain unchanged.
+This is the source of the successfully uploaded and bench-tested build, with private configuration removed for submission.
+
+## 1. Hardware (do not rewire)
+- OLED and MPU: SDA GPIO21, SCL GPIO22, 3.3 V, common GND; OLED 0x3C, MPU 0x68.
+- MPU WHO_AM_I 0x70 is supported (also 0x68); accelerometer +/-2g and gyro +/-250 dps.
+- GPIO34 ADC1: existing supervised LDR divider; 12-bit ADC. Uncovered 1000-1500;
+  covered 1500-2500. Provisional hysteresis ON >=1800, OFF <=1600. Verify firm cover.
+- GPIO23: normal LOW and tilted HIGH, confirmed by direct measurement. Tamper is active HIGH.
+  With INPUT_PULLUP, an opened tilt signal also reads HIGH; verify with your real module.
+- Button 1/2/3/4: GPIO32/33/25/27 to GND, INPUT_PULLUP, active LOW.
+- GPIO18 SG90: nominal command 0/90 degrees with verified 1000/2000 us pulse limits;
+  keep 5 V/VIN and common ground, existing 100 uF capacitor, no mechanical stall.
+- GPIO26 passive piezo module through 470 ohms, distinct PWM channel/timer.
+- Servo position is commanded, not independently measured.
+
+## 2. Local commissioning
+1. Open SmartSafe_Integrated/SmartSafe_Integrated.ino in Arduino IDE 2.3.x.
+   Use ESP32 Dev Module, Arduino ESP32 core 3.x (3.3.11 installed on the bench),
+   and the actual attached serial port (COM11 on the last inspection).
+2. Adafruit GFX and Adafruit SSD1306 must be available; they were already installed.
+   PubSubClient 2.8.0 is bundled unchanged under src/PubSubClient with its MIT license.
+3. Secrets.h ships with ENABLE_NETWORK=1, empty Wi-Fi credentials and PIN "1234"
+   (demonstration only). Verify, upload, and open Serial Monitor at 115200 baud.
+   Keep MPU stationary, servo free and tilt switch in the normal orientation at boot.
+4. Expect MPU id=0x70, ref=1, mpu=1, oled=1, tiltTamper=0, servoCMD=0.
+   After boot the OLED says LOCKED; without network it may show NO NETWORK.
+5. Keep the LDR uncovered. Press buttons 1,2,3,4 in order. At LIGHT, cover firmly;
+   wait for averaged ADC >=1800 and 1 s continuously active. Servo ramps to 90 deg.
+   If sensor was covered before the PIN, first uncover then cover again.
+   Any button or 30 s relocks. Three bad PINs trigger 60 s lockout.
+6. On a sensor fault, the lock is commanded immediately and a fault alarm runs.
+   Reconnect/restore all sensors and hold steady; the persistent 60 s lockout
+   begins after the healthy recovery interval (1.5 s sensor / 3 s motion).
+   Reboot does not bypass the flag; a new timer starts. Never clear NVS for a demo.
+
+## 3. IoT commissioning after local tests
+- Open Secrets.h and privately fill WIFI_SSID/WIFI_PASS, change SAFE_PIN if desired
+  (four digits 1-4 only), set ENABLE_NETWORK to 1, then Verify and Upload.
+- Use a 2.4 GHz Wi-Fi network/hotspot. Do not send real passwords or PINs to public repos.
+- MQTT is the competition telemetry path: broker.hivemq.com:1883,
+  techquest2026/smartsafe/team-01/status. It is public; only demonstration status
+  telemetry is sent, with no password or PIN. Local authentication remains independent.
+- HTTP fallback is disabled unless a verified PEM root CA is provided as HTTP_ROOT_CA.
+  MQTT alone satisfies the rulebook's alternative telemetry paths.
+- Open dashboard/dashboard.html in Chrome with internet. It uses the team's MQTT
+  WebSocket view, TLS websocket port 8884. Expect MQTT: ONLINE, then LIVE after ESP32 packets.
+  Verify the portal team page receives the same five core fields.
+- The dashboard is read-only. Never trust public MQTT for physical unlock commands.
+
+## 4. Required physical tests before submission
+| Test | Expected |
+|---|---|
+| Correct PIN, no new LDR action | Remains locked |
+| Correct PIN then firm cover | Unlocks |
+| Wrong PIN x3 | Persistent lockout |
+| While unlocked, LDR signal or return opens | Lock command + fault tone |
+| While unlocked, MPU SDA/SCL opens | Lock command + fault tone |
+| While unlocked, OLED SDA/SCL opens | Lock command + fault tone |
+| Tilt/MPU moved | Lock command + tamper tone |
+| Restore fault and reboot | Remains locked until lockout expires |
+| Wi-Fi disabled/re-enabled | Local safe still functions; telemetry reconnects |
+| 20 servo cycles with Wi-Fi on | Check for brownout or I2C glitches |
+
+Record actual ADC values and measured response. The serial last-good gap is the gap
+from last successful sample/poll to the lock command, not the physical wire-cut time
+or mechanical latch closure. Requirement: wire-cut detection <=500 ms.
+Do not short the power rails to test; only deliberate low-voltage signal wire cuts.
+No virtual simulation is a valid competition bench deliverable.
+
+## 5. Review and validation status
+- Host-side C++ unit checks using mocked hardware passed: startup, new LDR action
+  after PIN, ADC and OLED fault lockout, bad IMU data despite ACK, active-high tilt,
+  storage re-open after three wrong PINs, valid telemetry JSON.
+- Network code syntax checked against the actual PubSubClient 2.8.0 header with
+  mocked network APIs. Dashboard JavaScript syntax check passed.
+- The team successfully compiled and uploaded this build on the ESP32 and confirmed local authentication, servo unlocking/relocking, tamper response, Wi-Fi and MQTT operation. The exact 500 ms detection response and mechanical latch position have not been independently measured.
+- The original firmware's PlatformIO build used an Arduino 2.x API; this local copy
+  conditionally handles 2.x/3.x PWM, uses known servo pulses, checks MPU identity/read
+  results, sends OLED frames in checked chunks, retains persistent lockout for
+  sensor faults, requires fresh LDR authentication, and uses a device-specific MQTT
+  client ID and per-team NVS namespace.
+- This submission is the tested integrated snapshot; the teammate's later update is not included.

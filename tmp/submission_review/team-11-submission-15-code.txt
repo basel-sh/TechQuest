@@ -1,0 +1,3505 @@
+
+FILE: TechQuest-main/README.md
+# TechQuest 2026 Smart Safe
+
+ESP32 firmware for a presence → PIN → light authentication sequence. Hardware supervision, actuation, UI, persistence, and network transport run in separate FreeRTOS tasks.
+
+## Arduino IDE setup
+
+1. Open `TechQuest.ino` in Arduino IDE and select **ESP32 Dev Module** for a classic ESP32. Confirm the actual board and its pinout before connecting hardware.
+2. Use Arduino-ESP32 **3.x** and install **PubSubClient** through Library Manager. This project was built against Arduino-ESP32 **3.1.1** and PubSubClient **2.8**. Wire, Wi-Fi, Networking, HTTPClient, and NetworkClientSecure are bundled with that core at **3.1.1**. Storage uses the core's ESP-IDF NVS API. The SSD1306, MPU-6050, and PWM drivers use the core directly. Adafruit GFX, Adafruit SSD1306, ArduinoJson, and ESP32Servo are unnecessary dependencies.
+3. Copy `src/PrivateConfig.example.h` to `src/PrivateConfig.h`. Git ignores the private file. Set `TECHQUEST_PIN_CODE` to the assigned four-digit string, preserving leading zeroes. The production build rejects an unset, nonnumeric, or wrong-length PIN.
+4. Set `TECHQUEST_WIFI_SSID` and `TECHQUEST_WIFI_PASSWORD` for live transport. HTTPS also requires a trusted root CA in `TECHQUEST_HTTP_CA` and working SNTP time. Team **11** is fixed in `CFG.h`.
+5. Leave `TECHQUEST_DEFAULT_LDR_BASELINE` unset until the team has a measured fallback. It is used only when live calibration and stored calibration are unavailable. With neither fallback, authentication remains locked.
+6. Verify the wiring and servo position before installing the horn. Open Serial Monitor at **115200** for startup messages, state changes, and a five-second status summary. The summary shows what the FSM is waiting for, sensor and I²C health, named faults, the commanded servo angle, NVS activity, and Wi-Fi/MQTT/HTTPS status. PIN entry shows only the number of filled positions and the cursor. Logs omit PIN digits and network credentials. Enable `SerialStackDetails` in `CFG.h` to include per-task stack high-water marks with the 15-second memory report.
+
+`TECHQUEST_DEV_BUILD=1` is a build-only diagnostic option with authentication disabled. It allows compilation without a team PIN. `CFG.h` contains feature switches for the FSM, inputs, sensors, watchdog, servo, buzzer, OLED, storage, Wi-Fi, MQTT, HTTPS, RGB, and microphone. Disabling a component required for authentication prevents unlock authorization. Phase 2 is off by default.
+
+## Repository tree and file responsibilities
+
+```text
+TechQuest/
+  .gitignore
+  README.md
+  TechQuest.ino
+  tests/SecurityTests.cpp
+  src/
+    CFG.h
+    PrivateConfig.example.h
+    Actuators/
+      Buzzer/Buzzer.hpp, Buzzer.cpp
+      RGB/RGB.hpp, RGB.cpp
+      Servo/Servo.hpp, Servo.cpp
+    App/
+      Types.hpp
+      Communication/Communication.hpp, Communication.cpp
+      FSM/FSM.hpp, FSM.cpp, FsmTask.cpp
+    Buttons/
+      Encoder/Encoder.hpp, Encoder.cpp
+      PushButtons/PushButtons.hpp, PushButtons.cpp
+    eepromMgr/Storage/Storage.hpp, Storage.cpp
+    MqttClient/MqttClient.hpp, MqttClient.cpp
+    Oled/Oled.hpp, Oled.cpp
+    SchMgr/SchMgr.hpp, SchMgr.cpp, Diagnostics.cpp, I2c.hpp, I2c.cpp
+    Sensors/
+      IMU/IMU.hpp, IMU.cpp
+      LDR/LDR.hpp, LDR.cpp, LdrFilter.cpp
+      Microphone/Microphone.hpp, Microphone.cpp
+      PIR/PIR.hpp, PIR.cpp
+    Telemetry/Telemetry.hpp, Telemetry.cpp
+    Watchdog/Watchdog.hpp, Watchdog.cpp
+    WIFI/WIFI.hpp, WIFI.cpp
+```
+
+| Files | Change and interface |
+|---|---|
+| `TechQuest.ino` | Updated. `setup` starts the system and `loop` yields between diagnostics. |
+| `src/CFG.h` | Updated with PIN validation, fixed team 11, thresholds, timers, and feature flags. GPIO assignments live in hardware headers. |
+| `.gitignore`, `src/PrivateConfig.example.h` | Added. Ignore the private configuration and provide an empty template. |
+| `App/Types.hpp`, `App/Communication/*` | Added. Typed input, fault, state and sensor snapshots, plus `Comm_*` queue and notification APIs. |
+| `App/FSM/FSM.hpp`, `FSM.cpp`, `FsmTask.cpp` | Added. The header defines `SafeFsm`, the implementation owns the PIN and transitions, and the task connects it to events, persistence, outputs, and authorization. |
+| `Actuators/Servo/*`, `Buzzer/*`, `RGB/*` | Split the old actuator driver. Headers own pins and startup/control APIs. Sources own PWM and the respective worker. |
+| `Buttons/PushButtons/*`, `Encoder/*` | Replaced the old input module. Headers define pins and startup APIs. Sources implement three independent debouncers and interrupt-driven quadrature decoding. |
+| `Sensors/LDR/LDR.hpp`, `LDR.cpp`, `LdrFilter.cpp` | Split out the ADC driver/task and testable calibration, averaging, qualification, and line supervision. |
+| `Sensors/PIR/*`, `IMU/*`, `Microphone/*` | Split out presence, register-level MPU motion/health, and optional microphone sampling. Headers own the hardware constants and interfaces. |
+| `Watchdog/*` | Added. Independent per-device I²C counters, bounded recovery, and ADC fault ingress. |
+| `eepromMgr/Storage/*` | Replaced previous storage code. `Storage_Begin`, `Storage_Start`, `Storage_Offer`, and `Storage_Ready` restore, commit, and gate security decisions. |
+| `Oled/*` | Updated. Keeps the SSD1306 page driver and adds task-driven, change-only rendering of masked state. |
+| `SchMgr/SchMgr.*`, `SchMgr/I2c.*` | Replaced cooperative update path. Own task registration, diagnostics, shared bus pin definitions, and bounded bus mutex. |
+| `WIFI/*`, `MqttClient/*`, `Telemetry/*` | Updated. Independent station, broker, JSON and HTTPS fallback workers. `MqttClient_Offer` publishes the latest packet and `MqttClient_Delivered` reports local publish success. |
+| `tests/SecurityTests.cpp` | Added host tests for the PIN editor, FSM, lockout, and LDR filter. |
+| `README.md` | Added setup, architecture, and bench procedures. |
+
+The old aggregate `Actuators`, `App`, `Buttons`, `Sensors`, and `eepromMgr` source pairs were replaced by the files above.
+
+## GPIO and power
+
+| Owning header | Hardware | GPIOs |
+|---|---|---|
+| `SchMgr/I2c.hpp` | Shared OLED and MPU-6050 bus | SDA 21, SCL 22 |
+| `Sensors/IMU/IMU.hpp` | MPU-6050 interrupt reserved | 23 |
+| `Buttons/Encoder/Encoder.hpp` | Rotary CLK, DT, SW | 16, 17, 4 |
+| `Buttons/PushButtons/PushButtons.hpp` | LEFT, OK, RIGHT | 32, 14, 13 |
+| `Sensors/LDR/LDR.hpp` | LDR ADC1_CH6 | 34 |
+| `Sensors/PIR/PIR.hpp` | HC-SR501 OUT | 36 |
+| `Actuators/Servo/Servo.hpp` | SG90 PWM | 18 |
+| `Actuators/Buzzer/Buzzer.hpp` | Passive buzzer PWM | 19 |
+| `Actuators/RGB/RGB.hpp` | RGB red, green, blue | 25, 26, 27 |
+| `Sensors/Microphone/Microphone.hpp` | KY-037 AO, DO | 33, 35 |
+
+- Run the ESP32 from USB. Use a common ground, 5 V for the servo and PIR module, and 3.3 V for logic where specified. Measure the PIR output before connecting GPIO36. GPIO34, 35 and 36 are input-only and use no internal pull resistors.
+- Wire each pushbutton between its GPIO and ground. Inputs are active low with internal pull-ups and independent 30 ms debounce. Power the encoder at 3.3 V.
+- Fit a **100 kΩ pull-down** between GPIO34 and ground for ADC open-wire detection. Place a **470–1000 µF, ≥10 V** capacitor near the servo across its 5 V rail and ground, observing polarity. Verify current capacity and brownout behavior on the assembled hardware.
+- Verify module power pin order. OLED address is **0x3C**, MPU address **0x68** at **400 kHz** with a **20 ms** Wire timeout. MPU AD0 goes to ground. Leave XDA/XCL and INT unconnected for polling.
+- Phase 1 BOM from the official dispensary includes the ESP32, three momentary buttons, rotary encoder, LDR module, MPU-6050, HC-SR501, 0.96-inch SSD1306, SG90, passive buzzer, two 830-point breadboards, approximately 25 female–male and 20 male–male jumpers, capacitor, 100 kΩ resistor and spares, data cable, and multimeter. Phase 2 adds a common-cathode RGB LED, 220 Ω series resistors if needed, and a KY-037.
+
+## Input, state, and display
+
+Use LEFT and RIGHT to move the cursor. Encoder SW has the same effect as RIGHT. Rotary motion sets an empty position to zero on its first detent and adjusts set positions modulo 10. Hold LEFT for one second to clear the editor. Press OK to submit four set positions or manually relock when unlocked. In the alarm screen, hold OK for three seconds after recovery. A hold consumes that press. An accepted PIN-entry action plays a click except when a higher-priority sound preempts it. Encoder detent count and direction can be tuned in `CFG.h`.
+
+The OLED shows only entered-position masks and a cursor underline. It compares four text rows and flushes only dirty pages in small chunks. It never renders a stored or selected digit. Normal messages include `LOCKED`, `WAITING FOR PRESENCE`, `ENTER PIN: ____`, `CHECKING SENSOR`, `UNLOCKED`, `ACCESS DENIED`, and `LOCKOUT`. Alarm and calibration diagnostics are shown when the display is available.
+
+| State | Trigger and condition | Next | Servo and persistence | UI and telemetry |
+|---|---|---|---|---|
+| Boot / IDLE | Storage restored and sensors ready, then valid PIR presence | PIN_ENTRY | Keep 0° | Show masked editor, public LOCKED |
+| PIN_ENTRY | LEFT, RIGHT, rotary step, or LEFT hold | PIN_ENTRY | Keep 0° | Update mask/cursor only when visible content changes |
+| PIN_ENTRY | Incomplete OK or 15 s inactivity | PIN_ENTRY | Keep 0°, retain failure count | Error tone for incomplete OK, clear editor on inactivity |
+| PIN_ENTRY | Correct complete PIN, submitted with OK | AMBIENT_CHECK | Keep 0°, start a new LDR session | CHECKING SENSOR, public LOCKED |
+| PIN_ENTRY / AMBIENT_CHECK | PIR expires | IDLE | Keep 0°, retain failure count | LOCKED |
+| PIN_ENTRY / AMBIENT_CHECK | Wrong complete PIN or 10 s LDR timeout | PIN_ENTRY or LOCKOUT | Commit increment and lockout flag together at three | ACCESS DENIED or LOCKOUT, publish counter change |
+| AMBIENT_CHECK | Fresh LDR qualification, presence, healthy sensors, and committed security state | UNLOCKED | Commit zero failures if changed, then authorize 90° | Success audio, publish UNLOCKED after command |
+| UNLOCKED | OK or 15 s expires | IDLE | Command 0° | LOCKED, publish immediately |
+| Any state | Confirmed fault | TAMPER_ALARM | Revoke authorization, wake servo to command 0°, preserve lockout obligation | Alarm audio and urgent tamper snapshot |
+| TAMPER_ALARM | Fresh three-second OK hold, all devices healthy and latch still current | IDLE or LOCKOUT | Keep 0°, persist cleared alarm, restart full lockout if owed | Refresh UI and publish cleared alarm |
+| LOCKOUT | 60 s complete and clear record commits | IDLE | Keep 0°, clear count and obligation | LOCKED, publish change |
+
+Priority is fault, existing lockout, presence cancellation, authentication, then presentation. A hold started before the alarm is not accepted for acknowledgment. After a reboot during lockout, the full 60 seconds restart. A persistent alarm survives reboot. An NVS read/write failure blocks authentication and calls for local maintenance. Never erase NVS as an automatic recovery action.
+
+## Calibration and actuation
+
+- **PIR**. Set repeat trigger H, minimum delay and middle sensitivity. Ignore output for 60 s, then extend presence for 30 s from the last sampled HIGH.
+- **LDR**. Start with steady ambient light and no flashlight. GPIO34 uses raw 12-bit ADC and 11 dB attenuation. Each calibration attempt collects 50 samples at 20 ms intervals. The baseline needs a standard deviation below 50, a mean within 200–3800, and usable threshold headroom. After three failures use last-good NVS, then a configured default, and show `LDR CAL?`. With no valid baseline, fix the sensor/lighting or configure a measured fallback and reboot. Tune the 600-count increase and 200-count hysteresis against the actual LDR. The rolling average spans eight samples. Its value must start and stay above the high threshold for 500 ms per new session. A dip to the high threshold or lower resets the initial qualification timer. After qualification, the low threshold clears the result. Three successive raw readings below 10 or above 4085 latch a fault. Three good samples establish recovery.
+- **MPU**. Configured for ±4 g, ±500 dps and DLPF setting 4 (21 Hz accelerometer, 20 Hz gyroscope). Bench-tune 0.30 g deviation, 60 dps magnitude, and 100 ms sustained motion. Suppress motion alarms during UNLOCKED and for 1 s after a change to the commanded angle. ADC and I²C supervision continue during suppression.
+- **Servo**. Command 0° before fitting the horn. Check travel at both angles with the latch disconnected. Servo PWM runs at 50 Hz. The 500 ms hold begins at the PWM command because the system has no position feedback. Test mechanical retention with PWM detached and enable `ServoHoldLocked` if required. Tune the 544–2400 µs range for the actual assembly. The reported angle is the commanded target.
+- **Buzzer/PWM**. Core 3.x LEDC channels are fixed. Servo uses channel 0/timer 0, buzzer channel 2/timer 1, optional RGB channels 4–6/timers 2–3. ESP32Servo 3.1.3 was available and its default pulse range inspected. Direct LEDC avoids implicit timer allocation. Alarm preempts lockout, error, success, digit tone and click, in that order. Digit tone is available without creating an extra confirmation gesture.
+
+## FreeRTOS tasks
+
+ESP-IDF measures these stack allocations in bytes. With `SerialStackDetails` enabled, the Arduino loop reports measured high-water marks. The Arduino/ESP32 system task watchdog remains separate from the custom hardware watchdog.
+
+| Task | Priority | Stack bytes | Core | Trigger and data |
+|---|---:|---:|---:|---|
+| Servo | 8 | 3072 | 1 | Authorization/fault notification and hold deadline |
+| Watchdog | 7 | 3072 | 1 | 100 ms I²C checks, immediate raw ADC fault ingress from LDR |
+| FSM | 6 | 4096 | 1 | Input/sensor/storage notifications, deadlines checked at most every 20 ms while idle |
+| PushButtons | 5 | 2304 | 1 | 5 ms debounce polling, input queue |
+| Encoder | 5 | 2304 | 1 | GPIO ISR notification and switch debounce timeout |
+| PIR | 5 | 2048 | 1 | 50 ms presence polling, sensor snapshot on change |
+| LDR | 5 | 2304 | 1 | 20 ms ADC sampling and session/health snapshots |
+| IMU | 5 | 4096 | 1 | 50 ms sampling via bus mutex, health and motion latch |
+| Buzzer | 3 | 2304 | 1 | Event and security-mode notifications, pattern deadlines |
+| OLED | 3 | 4096 | 1 | View notifications, dirty-page chunks, bounded recovery |
+| Storage | 3 | 4096 | 0 | Commit newest requested security record, return sequence acknowledgment |
+| WiFi | 2 | 4096 | 0 | Connection/backoff polling when configured |
+| MQTT | 2 | 6144 | 0 | Latest-packet queue, broker service and retry |
+| Telemetry | 2 | 4096 | 0 | State/fault change notifications and 3 s periodic JSON |
+| HTTPS | 2 | 8192 | 0 | Optional fallback packet and TLS retries when CA configured |
+| RGB | 1 | 2048 | 0 | Optional 20 ms PWM update, no automatic state/color mapping |
+| Microphone | 1 | 2304 | 0 | Optional 50 ms ADC/digital snapshot, no authentication role |
+
+| Producer → consumer | Mechanism and overflow |
+|---|---|
+| Buttons/encoder → FSM | 24-event queue. Drop newest on saturation and increment diagnostics. Pin editing can be retried by the user. |
+| Sensors → FSM/HMI | Typed thread-safe snapshots, notifications on meaningful changes, current LDR qualification tagged with the authentication session. |
+| Sensors/watchdog/storage → servo/FSM | Active and latched bit masks with revision, then direct notifications. Fault signals do not wait on the input queue. |
+| FSM → servo | Current authorization with revision. Servo rechecks the live latch before commanding unlock and checks again after the PWM call. |
+| FSM → storage → FSM | One-slot, latest-record request and commit sequence acknowledgment. Unlock waits for the requested write. Security and baseline share one packed NVS record. |
+| FSM → OLED/buzzer/telemetry | Read-only snapshots and notifications. Audio keeps the highest pending priority. Screen and transport coalesce updates. |
+| Telemetry → MQTT/HTTPS | Separate one-slot latest-packet mailboxes. Offline transitions can be coalesced. |
+| OLED/IMU/watchdog → Wire | One priority-inheritance mutex, bounded acquisition and Wire transactions. Networking, NVS, and sound do not run under this mutex. |
+
+If both I²C devices fail, the watchdog attempts a bounded bus reinitialization at most once per second. Device drivers reinitialize after valid communication returns. The fault latch remains active until acknowledgment. A power cut can interrupt an in-flight NVS commit. The firmware restores the last committed security state on reboot.
+
+## Team 11 telemetry
+
+- Broker `broker.hivemq.com:1883`, topic `techquest2026/smartsafe/team-11/status`. This public connection is unencrypted.
+- The latest status is offered every **3 seconds**, plus on security state, fault, attempt count, or commanded angle change. JSON includes `safe_state`, `tamper_alert`, `failed_attempts`, `ambient_sensor_value`, `servo_angle`, and `topic`.
+- HTTPS fallback posts the same structure to `https://techquest-portal-production.up.railway.app/api/telemetry/11` using a verified certificate. MQTT QoS 0 publish success is local transmission, not portal receipt. Blocking broker/TLS work is isolated from safety and JSON preparation. Fault delivery depends on connectivity and packets already in flight can arrive late.
+
+## Build and test procedure
+
+For a locked development compile with Arduino CLI:
+
+```powershell
+arduino-cli compile --fqbn esp32:esp32:esp32 --warnings all --build-property "compiler.cpp.extra_flags=-DTECHQUEST_DEV_BUILD=1" .
+```
+
+With the real private PIN set, compile and upload from Arduino IDE in production mode. A checkout without the private PIN intentionally fails production compilation. No build uploads firmware or exercises the physical hardware.
+
+The locked development build for `esp32:esp32:esp32` passed on Arduino-ESP32 3.1.1. It used **940,408 bytes of flash** and **46,140 bytes of static RAM**. The production build without a PIN produced the expected `TECHQUEST_PIN_CODE` assertion. The initial build found buzzer names that collided with C library symbols and heap diagnostic format warnings. Both were corrected.
+
+To run the hardware-independent tests from the project root with a C++17 compiler:
+
+```bash
+c++ -std=c++17 -DTECHQUEST_DEV_BUILD=1 -Wall -Wextra -Werror tests/SecurityTests.cpp src/App/FSM/FSM.cpp src/Sensors/LDR/LdrFilter.cpp -o /tmp/techquest-tests
+/tmp/techquest-tests
+```
+
+Executed on Windows with a portable C++17 compiler. These results cover the state and filtering logic.
+
+| ID | Initial state and action | Expected | Actual / status |
+|---|---|---|---|
+| PIN-01 | Start absent, enter PIN_ENTRY on presence, then exercise incomplete OK, cursor bounds and clear, and submit a complete PIN with a leading zero. | Mask and cursor update, incomplete OK preserves attempts, complete PIN advances only on OK. | Assertions passed / PASS |
+| FSM-01 | Start in AMBIENT_CHECK, qualify with a pending storage commit, then allow commit and exercise manual and timed relock. | Wait for commit, unlock on qualification, then return to IDLE on either relock. | Assertions passed / PASS |
+| LOCKOUT-01 | Move across clock rollover, expire presence, then exercise LDR timeout, wrong attempts, reboot, tamper and acknowledgment. | No count on inactivity/presence expiry, count correct failures, preserve and restart lockout, wait for committed clearance. | Assertions passed / PASS |
+| LDR-01 | Calibrate at a known fixture value across rollover, apply high then band values, re-arm and inject three invalid raw samples. | Fresh 500 ms qualification, hysteresis, raw sample fault and healthy recovery. | Assertions passed / PASS |
+| LDR-02 | Feed three unstable calibration windows with stored, default, and missing fallback fixtures. | Select the correct fallback source and reject a baseline with insufficient headroom. | Assertions passed / PASS |
+
+Physical bench matrix follows.
+
+| ID | Initial state / procedure | Expected result | Actual / status |
+|---|---|---|---|
+| BTN-H | Wire LEFT/OK/RIGHT per table. Boot holding each switch, then exercise bounce, each short press, holds and ignored states. | Independent 30 ms filtering, no action from boot-held switches, one hold and no release event afterward, cursor bounded. | No bench result / NOT TESTED |
+| ENC-H | Enter PIN_ENTRY, rotate both directions across 0/9 and press/hold encoder SW. Tune 2/4 transitions and direction. | First detent sets zero, digits wrap, short SW moves right, long press does not submit, delete, or acknowledge. | No bench result / NOT TESTED |
+| PIN-H | Start absent and wait for PIR warm-up. Trigger PIR and enter incomplete, wrong, and valid PINs. Leave interaction inactive for 15 s, and separately let PIR time out during PIN and LDR steps. | No input before presence, only masks/underline on OLED, OK required, inactivity and expiry do not count, only wrong complete PIN and ambient timeout increment count. | No bench result / NOT TESTED |
+| FSM-H | Authenticate normally. Repeat for timed relock and short OK relock. Inject a fault at the approval boundary and during unlock. | No unlock without all conditions. Each relock commands 0°. Fault overrides pending unlock. | No bench result / NOT TESTED |
+| OLED-H | Step through startup, warm-up, normal states, denial, fallback and alarms. Record bus traffic in a steady state and reconnect OLED after a disconnect. | Required text, no numeric PIN, correct underline, change-only rendering, no visible flicker, alarm shown after driver recovery. | No bench result / NOT TESTED |
+| LDR-H | Inspect raw readings and sample cadence. Use steady and unstable calibration, reboot with a stored baseline, then test fallback with and without explicit default. Test high/low bands and interruptions. | 20 ms cadence, eight-sample average, 50-sample calibration attempts and range/spread checks, stored/default selection, fresh 500 ms high qualification, line faults below 10 or above 4085 after three raw readings. | No bench result / NOT TESTED |
+| MPU-H | Confirm range/filter registers. Apply motion above/below thresholds for under/over 100 ms in IDLE, PIN_ENTRY, AMBIENT_CHECK and LOCKOUT. Repeat while unlocked and around servo commands. | Qualified motion latches only in supervised states and outside the one-second servo window. I²C checks still run. | No bench result / NOT TESTED |
+| WATCH-H | While locked and unlocked, open each I²C connection, open LDR AO, pull it to ground, and use a safe 3.3 V-source test for ADC high fault. Never apply 5 V to an ESP32 input. Test each with concurrent UI/network activity. | Independent two-miss I²C or three-sample ADC qualification. Instrument fault onset to the first 0° PWM command and check ≤500 ms. | No bench result / NOT TESTED |
+| ACK-H | During alarm, hold OK with the fault still present, then reconnect, allow reinitialization and make a new 3 s hold. Repeat with an existing lockout. | Fault remains until healthy acknowledgment. Returns to IDLE or restarts full LOCKOUT while servo remains locked. | No bench result / NOT TESTED |
+| NVS-H | Power-cycle after each failure and during lockout, then exercise a fault during lockout and a successful unlock with an existing count. Inject a storage failure on a bench unit. | Attempts, active lockout and baseline persist, 60 s restarts, fault cannot clear lockout, successful unlock commits zero, storage errors fail closed. | No bench result / NOT TESTED |
+| PWM-H | Observe power and servo pulses at boot, lock, unlock and fault. Measure holding and detachment, toggle hold-locked option and overlap buzzer/RGB with servo. Observe audio timing and preemption. | Correct angle pulse, 500 ms command hold, tested latch retention and no brownout. Expected event frequencies and durations without servo timer interference. | No bench result / NOT TESTED |
+| RTOS-H | Run under encoder/UI/network load. Observe stack and heap telemetry, intentionally stress input queue, disconnect I²C devices and drop the network. | Bounded mutex access, no safety fault losses, sufficient measured stack, and no network-induced lock failure. | No bench result / NOT TESTED |
+| IOT-H | Subscribe to the team topic and observe state changes and cadence. Drop Wi-Fi/broker, restore them, and verify a real HTTP 2xx and portal ingest with a valid root CA. | Team 11 and valid JSON, about 3 s periodic cadence, additional change packets, reconnection, verified HTTPS fallback and local safety while offline. | No live result / NOT TESTED |
+
+Record the assembled bench demonstration only after these checks. Capture presence, PIN/LDR entry, servo, OLED, fault recovery, lockout, and an observed MQTT or portal update.
+
+## Organizer confirmation and limitations
+
+Confirm whether **three-button navigation/submission combined with rotary digit editing** satisfies the pushbutton/keypad input requirement. Strict button-only digit entry would need an agreed input mode. Also confirm whether the **FreeRTOS task architecture with a non-blocking FSM and monotonic elapsed-time checks** is accepted under the rulebook's documented `millis()` FSM language. Organizer approval has not been obtained.
+
+The released hardware, actual board pinout, encoder direction, calibration fallback, power budget, physical latch position/retention, fault latency, stack margins, and live portal behavior require physical verification. The scheduling and transaction limits are designed to support the 500 ms target but are not latency measurements. Phase 2 has no assigned color mapping or microphone behavior.
+
+
+FILE: TechQuest-main/TechQuest.ino
+#include "src/SchMgr/SchMgr.hpp"
+
+void setup()
+{
+    Serial.begin(115200);
+    SchMgr_Init();
+}
+
+void loop()
+{
+    SchMgr_Diagnostics();
+    vTaskDelay(pdMS_TO_TICKS(250));
+}
+
+
+FILE: TechQuest-main/src/Actuators/Buzzer/Buzzer.cpp
+#include "Buzzer.hpp"
+#include "../../App/Communication/Communication.hpp"
+#include "../../SchMgr/SchMgr.hpp"
+#include <Arduino.h>
+
+namespace
+{
+constexpr uint8_t Channel = 2; // LEDC timer 1, independent of servo PWM.
+struct Note { uint16_t hz, ms; };
+constexpr Note click[] = {{2000, 20}};
+constexpr Note digit[] = {{2500, 40}};
+constexpr Note success[] = {{1000, 100}, {1500, 100}, {2000, 100}};
+constexpr Note error[] = {{400, 300}, {0, 100}, {400, 300}};
+constexpr Note lockout[] = {{400, 100}, {0, 1900}};
+constexpr Note alarmNotes[] = {{1000, 250}, {2000, 250}};
+const Note *notes;
+uint8_t count, noteIndex;
+uint32_t started;
+bool ready;
+Sound current, mode;
+
+template <size_t N>
+void start(Sound sound, const Note (&sequence)[N], uint32_t now)
+{
+    current = sound;
+    notes = sequence;
+    count = N;
+    noteIndex = 0;
+    started = now;
+    ledcWriteTone(BuzzerPins::Signal, notes[0].hz);
+}
+}
+
+void Buzzer_Begin()
+{
+    ready = ledcAttachChannel(BuzzerPins::Signal, 2000, 10, Channel);
+}
+
+void Buzzer_Play(Sound event, uint32_t now)
+{
+    if (!ready || event < current)
+        return;
+    switch (event)
+    {
+        case Sound::Click: start(event, click, now); break;
+        case Sound::Digit: start(event, digit, now); break;
+        case Sound::Success: start(event, success, now); break;
+        case Sound::Error: start(event, error, now); break;
+        case Sound::Lockout: start(event, lockout, now); break;
+        case Sound::Alarm: start(event, alarmNotes, now); break;
+        case Sound::None: break;
+    }
+}
+
+void Buzzer_SetMode(Sound next, uint32_t now)
+{
+    if (!ready || next == mode)
+        return;
+    if (current >= Sound::Lockout)
+    {
+        current = Sound::None;
+        ledcWriteTone(BuzzerPins::Signal, 0);
+    }
+    mode = next;
+    Buzzer_Play(mode, now);
+}
+
+void Buzzer_Update(uint32_t now)
+{
+    if (current == Sound::None || now - started < notes[noteIndex].ms)
+        return;
+
+    started = now;
+    if (++noteIndex == count)
+    {
+        if (current != mode)
+        {
+            current = Sound::None;
+            ledcWriteTone(BuzzerPins::Signal, 0);
+            return;
+        }
+        noteIndex = 0;
+    }
+    ledcWriteTone(BuzzerPins::Signal, notes[noteIndex].hz);
+}
+
+namespace
+{
+void task(void *)
+{
+    Comm_Listen(Worker::Buzzer);
+    for (;;)
+    {
+        const auto snap = Comm_Read();
+        const uint32_t now = millis();
+        const Sound mode = snap.safety.latched || snap.safe.state == SafeState::TAMPER_ALARM ?
+                           Sound::Alarm : snap.safe.state == SafeState::LOCKOUT ?
+                           Sound::Lockout : Sound::None;
+        Buzzer_SetMode(mode, now);
+        Buzzer_Play(Comm_TakeSound(), now);
+        Buzzer_Update(now);
+        const TickType_t wait = current == Sound::None ? portMAX_DELAY :
+                               pdMS_TO_TICKS(notes[noteIndex].ms - (now - started));
+        ulTaskNotifyTake(pdTRUE, wait ? wait : 1);
+    }
+}
+}
+bool Buzzer_Start() { return ready && Sch_Start("Buzzer", task, 2304, 3, 1); }
+
+
+FILE: TechQuest-main/src/Actuators/Buzzer/Buzzer.hpp
+#pragma once
+#include "../../App/Types.hpp"
+
+namespace BuzzerPins { constexpr uint8_t Signal = 19; }
+void Buzzer_Begin();
+bool Buzzer_Start();
+void Buzzer_Play(Sound event, uint32_t now);
+void Buzzer_SetMode(Sound mode, uint32_t now);
+void Buzzer_Update(uint32_t now);
+
+
+FILE: TechQuest-main/src/Actuators/RGB/RGB.cpp
+#include "RGB.hpp"
+#include "../../CFG.h"
+#include "../../SchMgr/SchMgr.hpp"
+#include <Arduino.h>
+#include <atomic>
+
+namespace
+{
+constexpr uint8_t pins[] = {RgbPins::Red, RgbPins::Green, RgbPins::Blue};
+std::atomic<uint32_t> desired{0};
+uint32_t applied;
+bool ready;
+uint32_t last;
+}
+
+bool Rgb_Begin(uint32_t now)
+{
+    last = now;
+    // Channels 4 and 5 share the same 5 kHz timer. Channel 6 uses timer 3.
+    unsigned attached = 0;
+    while (attached < 3 && ledcAttachChannel(pins[attached], 5000, 8, 4 + attached))
+        ++attached;
+    ready = attached == 3;
+    if (!ready)
+        while (attached)
+            ledcDetach(pins[--attached]);
+    return ready;
+}
+
+void Rgb_Set(uint8_t red, uint8_t green, uint8_t blue)
+{
+    desired.store((static_cast<uint32_t>(red) << 16) |
+                  (static_cast<uint32_t>(green) << 8) | blue);
+}
+
+void Rgb_Update(uint32_t now)
+{
+    const uint32_t color = desired.load();
+    if (ready && color != applied && now - last >= Cfg::RgbIntervalMs)
+    {
+        last = now;
+        for (unsigned i = 0; i < 3; ++i)
+            ledcWrite(pins[i], (color >> (16 - 8 * i)) & 0xff);
+        applied = color;
+    }
+}
+
+namespace
+{
+void task(void *)
+{
+    Rgb_Begin(millis());
+    TickType_t tick = xTaskGetTickCount();
+    for (;;)
+    {
+        Rgb_Update(millis());
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(Cfg::RgbIntervalMs));
+    }
+}
+}
+bool Rgb_Start() { return Sch_Start("RGB", task, 2048, 1, 0); }
+
+
+FILE: TechQuest-main/src/Actuators/RGB/RGB.hpp
+#pragma once
+#include <stdint.h>
+namespace RgbPins
+{
+constexpr uint8_t Red = 25;
+constexpr uint8_t Green = 26;
+constexpr uint8_t Blue = 27;
+}
+bool Rgb_Begin(uint32_t now);
+bool Rgb_Start();
+void Rgb_Set(uint8_t red, uint8_t green, uint8_t blue);
+void Rgb_Update(uint32_t now);
+
+
+FILE: TechQuest-main/src/Actuators/Servo/Servo.cpp
+#include "Servo.hpp"
+#include "../../CFG.h"
+#include "../../App/Communication/Communication.hpp"
+#include "../../SchMgr/SchMgr.hpp"
+#include <Arduino.h>
+
+namespace
+{
+constexpr uint8_t Channel = 0; // LEDC timer 0, reserved for the servo.
+constexpr uint32_t Frequency = 50;
+constexpr uint8_t Resolution = 14;
+bool attached;
+int16_t commanded = -1;
+uint32_t commandTime;
+}
+
+bool Servo_Begin(uint32_t now)
+{
+    return Servo_Command(Cfg::ServoLockAngle, now);
+}
+
+bool Servo_Command(uint8_t angle, uint32_t now)
+{
+    if (commanded == angle)
+        return true;
+    if (!attached)
+        attached = ledcAttachChannel(ServoPins::Signal, Frequency, Resolution, Channel);
+    if (!attached)
+        return false;
+
+    const uint32_t pulse = Cfg::ServoMinUs +
+        static_cast<uint32_t>(Cfg::ServoMaxUs - Cfg::ServoMinUs) * angle / 180;
+    const uint32_t duty = pulse * (1UL << Resolution) / (1000000UL / Frequency);
+    if (!ledcWrite(ServoPins::Signal, duty))
+    {
+        commanded = -1;
+        return false;
+    }
+    commanded = angle;
+    commandTime = now;
+    return true;
+}
+
+bool Servo_Update(uint32_t now)
+{
+    if (!attached || now - commandTime < Cfg::ServoHoldAfterMoveMs ||
+        (Cfg::ServoHoldLocked && commanded == Cfg::ServoLockAngle))
+        return true;
+
+    if (!ledcDetach(ServoPins::Signal))
+        return false;
+    attached = false;
+    pinMode(ServoPins::Signal, OUTPUT);
+    digitalWrite(ServoPins::Signal, LOW);
+    return true;
+}
+
+int16_t Servo_Angle() { return commanded; }
+
+namespace
+{
+void task(void *)
+{
+    Comm_Listen(Worker::Servo);
+    for (;;)
+    {
+        const auto requested = Comm_Read().safety;
+        const uint32_t now = millis();
+        if (requested.unlock && !requested.latched)
+        {
+            const auto gate = Comm_Read().safety;
+            if (gate.unlock && !gate.latched && gate.revision == requested.revision &&
+                !Servo_Command(Cfg::ServoUnlockAngle, now))
+                Comm_Fault(Fault::Servo, true);
+        }
+        const auto current = Comm_Read().safety;
+        if (!current.unlock || current.latched)
+            Comm_Fault(Fault::Servo, !Servo_Command(Cfg::ServoLockAngle, now));
+        if (!Servo_Update(now))
+            Comm_Fault(Fault::Servo, true);
+        Comm_Servo(Servo_Angle(), now);
+        const bool holding = attached &&
+            (!Cfg::ServoHoldLocked || commanded != Cfg::ServoLockAngle);
+        const TickType_t wait = holding || commanded < 0 ? pdMS_TO_TICKS(10) : portMAX_DELAY;
+        ulTaskNotifyTake(pdTRUE, wait);
+    }
+}
+}
+
+bool Servo_Start() { return Sch_Start("Servo", task, 3072, 8, 1); }
+
+
+FILE: TechQuest-main/src/Actuators/Servo/Servo.hpp
+#pragma once
+#include <stdint.h>
+
+namespace ServoPins { constexpr uint8_t Signal = 18; }
+
+bool Servo_Begin(uint32_t now);
+bool Servo_Start();
+bool Servo_Command(uint8_t angle, uint32_t now);
+bool Servo_Update(uint32_t now);
+int16_t Servo_Angle();
+
+
+FILE: TechQuest-main/src/App/Communication/Communication.cpp
+#include "Communication.hpp"
+#include <freertos/queue.h>
+
+namespace
+{
+portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+Snapshot shared;
+TaskHandle_t workers[static_cast<unsigned>(Worker::Count)];
+QueueHandle_t inputs;
+uint32_t dropped, ldrSession;
+Sound pendingSound;
+
+class Guard
+{
+public:
+    Guard() { portENTER_CRITICAL(&mux); }
+    ~Guard() { portEXIT_CRITICAL(&mux); }
+};
+}
+
+bool Comm_Begin()
+{
+    inputs = xQueueCreate(24, sizeof(InputEvent));
+    return inputs != nullptr;
+}
+void Comm_Listen(Worker listener)
+{
+    Guard lock;
+    workers[static_cast<unsigned>(listener)] = xTaskGetCurrentTaskHandle();
+}
+void Comm_Wake(Worker listener)
+{
+    TaskHandle_t task;
+    {
+        Guard lock;
+        task = workers[static_cast<unsigned>(listener)];
+    }
+    if (task)
+        xTaskNotifyGive(task);
+}
+Snapshot Comm_Read()
+{
+    Guard lock;
+    return shared;
+}
+void Comm_Fault(Fault fault, bool active)
+{
+    const auto bit = static_cast<uint16_t>(fault);
+    {
+        Guard lock;
+        auto &safety = shared.safety;
+        if (active == bool(safety.active & bit))
+            return;
+        if (active)
+        {
+            safety.active |= bit;
+            safety.latched |= bit;
+            safety.unlock = false;
+        }
+        else
+            safety.active &= ~bit;
+        ++safety.revision;
+    }
+    Comm_Wake(Worker::Servo);
+    Comm_Wake(Worker::Fsm);
+    Comm_Wake(Worker::Buzzer);
+    Comm_Wake(Worker::Oled);
+    Comm_Wake(Worker::Telemetry);
+}
+void Comm_RestoreAlarm()
+{
+    Guard lock;
+    shared.safety.latched |= static_cast<uint16_t>(Fault::Startup);
+    shared.safety.unlock = false;
+    ++shared.safety.revision;
+}
+bool Comm_ClearAlarm(uint32_t revision)
+{
+    Guard lock;
+    const auto &sensors = shared.sensors;
+    if (shared.safety.active || revision != shared.safety.revision ||
+        !sensors.ldr.healthy || !sensors.imuReady || !sensors.imuQuiet ||
+        !sensors.imuAck || !sensors.oledAck || !sensors.oledReady || shared.angle != 0)
+        return false;
+    shared.safety.latched = 0;
+    ++shared.safety.revision;
+    return true;
+}
+void Comm_Authorize(bool unlock, uint32_t revision)
+{
+    {
+        Guard lock;
+        const bool allowed = unlock && !shared.safety.latched &&
+                             shared.safety.revision == revision;
+        if (shared.safety.unlock == allowed)
+            return;
+        shared.safety.unlock = allowed;
+    }
+    Comm_Wake(Worker::Servo);
+}
+void Comm_Servo(int16_t angle, uint32_t now)
+{
+    {
+        Guard lock;
+        if (shared.angle == angle)
+            return;
+        shared.angle = angle;
+        shared.servoMoved = now;
+        shared.moved = angle >= 0;
+    }
+    Comm_Wake(Worker::Fsm);
+    Comm_Wake(Worker::Imu);
+    Comm_Wake(Worker::Oled);
+    Comm_Wake(Worker::Telemetry);
+}
+void Comm_View(const SafeView &view)
+{
+    bool securityChange;
+    bool screenChange;
+    {
+        Guard lock;
+        const auto &old = shared.safe;
+        securityChange = old.state != view.state || old.attempts != view.attempts ||
+                         old.lockout != view.lockout;
+        screenChange = securityChange || old.mask != view.mask || old.cursor != view.cursor ||
+                       old.denied != view.denied || old.booting != view.booting;
+        shared.safe = view;
+    }
+    if (screenChange)
+        Comm_Wake(Worker::Oled);
+    if (securityChange)
+    {
+        Comm_Wake(Worker::Buzzer);
+        Comm_Wake(Worker::Telemetry);
+        Comm_Wake(Worker::Imu);
+    }
+}
+void Comm_ArmLdr(uint32_t session)
+{
+    Guard lock;
+    ldrSession = session;
+}
+uint32_t Comm_LdrSession()
+{
+    Guard lock;
+    return ldrSession;
+}
+void Comm_Ldr(const LdrView &view)
+{
+    bool changed, screen;
+    {
+        Guard lock;
+        auto &old = shared.sensors.ldr;
+        screen = old.source != view.source;
+        changed = screen || old.healthy != view.healthy || old.qualified != view.qualified ||
+                  old.fault != view.fault;
+        old = view;
+    }
+    if (changed)
+        Comm_Wake(Worker::Fsm);
+    if (screen)
+        Comm_Wake(Worker::Oled);
+}
+void Comm_Pir(bool presence, bool warming)
+{
+    {
+        Guard lock;
+        if (presence == shared.sensors.presence && warming == shared.sensors.warming)
+            return;
+        shared.sensors.presence = presence;
+        shared.sensors.warming = warming;
+    }
+    Comm_Wake(Worker::Fsm);
+    Comm_Wake(Worker::Oled);
+}
+void Comm_Imu(bool ready, bool motion, bool quiet)
+{
+    {
+        Guard lock;
+        if (ready == shared.sensors.imuReady && motion == shared.sensors.motion &&
+            quiet == shared.sensors.imuQuiet)
+            return;
+        shared.sensors.imuReady = ready;
+        shared.sensors.motion = motion;
+        shared.sensors.imuQuiet = quiet;
+    }
+    Comm_Wake(Worker::Fsm);
+}
+void Comm_Oled(bool ready)
+{
+    {
+        Guard lock;
+        if (shared.sensors.oledReady == ready)
+            return;
+        shared.sensors.oledReady = ready;
+    }
+    Comm_Wake(Worker::Fsm);
+}
+void Comm_Checks(bool oled, bool imu)
+{
+    {
+        Guard lock;
+        if (oled == shared.sensors.oledAck && imu == shared.sensors.imuAck)
+            return;
+        shared.sensors.oledAck = oled;
+        shared.sensors.imuAck = imu;
+    }
+    Comm_Wake(Worker::Fsm);
+    Comm_Wake(Worker::Oled);
+    Comm_Wake(Worker::Imu);
+}
+void Comm_Input(InputEvent event)
+{
+    if (xQueueSend(inputs, &event, 0) != pdTRUE)
+    {
+        Guard lock;
+        ++dropped;
+    }
+    else
+        Comm_Wake(Worker::Fsm);
+}
+bool Comm_InputNext(InputEvent &event) { return xQueueReceive(inputs, &event, 0) == pdTRUE; }
+uint32_t Comm_DroppedInputs()
+{
+    Guard lock;
+    return dropped;
+}
+void Comm_Sound(Sound sound)
+{
+    if (sound == Sound::None)
+        return;
+    {
+        Guard lock;
+        if (sound > pendingSound)
+            pendingSound = sound;
+    }
+    Comm_Wake(Worker::Buzzer);
+}
+Sound Comm_TakeSound()
+{
+    Guard lock;
+    const Sound sound = pendingSound;
+    pendingSound = Sound::None;
+    return sound;
+}
+
+
+FILE: TechQuest-main/src/App/Communication/Communication.hpp
+#pragma once
+#include "../Types.hpp"
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+enum class Worker : uint8_t { Fsm, Servo, Oled, Buzzer, Telemetry, Ldr, Imu, Count };
+bool Comm_Begin();
+void Comm_Listen(Worker listener);
+void Comm_Wake(Worker listener);
+Snapshot Comm_Read();
+void Comm_Fault(Fault fault, bool active);
+void Comm_RestoreAlarm();
+bool Comm_ClearAlarm(uint32_t revision);
+void Comm_Authorize(bool unlock, uint32_t revision);
+void Comm_Servo(int16_t angle, uint32_t now);
+void Comm_View(const SafeView &view);
+void Comm_ArmLdr(uint32_t session);
+uint32_t Comm_LdrSession();
+void Comm_Ldr(const LdrView &view);
+void Comm_Pir(bool presence, bool warming);
+void Comm_Imu(bool ready, bool motion, bool quiet);
+void Comm_Oled(bool ready);
+void Comm_Checks(bool oled, bool imu);
+void Comm_Input(InputEvent event);
+bool Comm_InputNext(InputEvent &event);
+uint32_t Comm_DroppedInputs();
+void Comm_Sound(Sound sound);
+Sound Comm_TakeSound();
+
+
+FILE: TechQuest-main/src/App/FSM/FSM.cpp
+#include "FSM.hpp"
+#include "../../CFG.h"
+
+void SafeFsm::clearEditor()
+{
+    for (auto &digit : digits)
+        digit = 0;
+    ui.mask = ui.cursor = 0;
+}
+
+void SafeFsm::enter(SafeState state, uint32_t now)
+{
+    ui.state = state;
+    since = activity = now;
+    ui.denied = false;
+    clearEditor();
+    if (state == SafeState::AMBIENT_CHECK && ++session == 0)
+        ++session;
+}
+
+void SafeFsm::begin(uint32_t now, Security restored)
+{
+    security = restored;
+    enter(restored.alarm ? SafeState::TAMPER_ALARM :
+          restored.lockout ? SafeState::LOCKOUT : SafeState::IDLE, now);
+    ui.attempts = security.attempts;
+    ui.lockout = security.lockout;
+}
+void SafeFsm::fault(uint32_t now)
+{
+    if (ui.state != SafeState::TAMPER_ALARM)
+    {
+        // Interrupting the lockout, including its pending release, preserves the obligation.
+        if (ui.state == SafeState::LOCKOUT)
+        {
+            security.lockout = true;
+            security.attempts = Cfg::MaxFailedAttempts;
+        }
+        enter(SafeState::TAMPER_ALARM, now);
+    }
+    security.alarm = true;
+}
+void SafeFsm::recover(uint32_t now)
+{
+    security.alarm = false;
+    enter(security.lockout ? SafeState::LOCKOUT : SafeState::IDLE, now);
+}
+Sound SafeFsm::deny(uint32_t now)
+{
+    if (++security.attempts >= Cfg::MaxFailedAttempts)
+    {
+        security.lockout = true;
+        enter(SafeState::LOCKOUT, now);
+        return Sound::Lockout;
+    }
+    enter(SafeState::PIN_ENTRY, now);
+    deniedAt = now;
+    ui.denied = true;
+    return Sound::Error;
+}
+Sound SafeFsm::edit(uint32_t now, InputEvent event, const char *pin)
+{
+    if (event.type == Input::None || event.type == Input::OkHold)
+        return Sound::None;
+    activity = now;
+    ui.denied = false;
+    switch (event.type)
+    {
+        case Input::Left:
+            if (ui.cursor > 0)
+                --ui.cursor;
+            break;
+        case Input::Right:
+            if (ui.cursor < Cfg::PIN_LENGTH - 1)
+                ++ui.cursor;
+            break;
+        case Input::LeftHold:
+            clearEditor();
+            break;
+        case Input::Encoder:
+        {
+            const auto bit = 1U << ui.cursor;
+            int steps = event.detents;
+            auto &digit = digits[ui.cursor];
+            if (!(ui.mask & bit))
+            {
+                ui.mask |= bit;
+                digit = 0;
+                steps -= steps > 0 ? 1 : -1;
+            }
+            digit = (digit + steps % 10 + 10) % 10;
+            break;
+        }
+        case Input::Ok:
+        {
+            if (ui.mask != (1U << Cfg::PIN_LENGTH) - 1)
+                return Sound::Error;
+            unsigned difference = 0;
+            for (unsigned i = 0; i < Cfg::PIN_LENGTH; ++i)
+                difference |= digits[i] ^ (pin[i] - '0');
+            if (difference)
+                return deny(now);
+            enter(SafeState::AMBIENT_CHECK, now);
+            break;
+        }
+        default:
+            break;
+    }
+    return Sound::Click;
+}
+Sound SafeFsm::step(uint32_t now, const FsmConditions &c, InputEvent event, const char *pin)
+{
+    ui.booting = !c.sensorsReady;
+    if (ui.denied && now - deniedAt >= 1500)
+        ui.denied = false;
+
+    Sound sound = Sound::None;
+    switch (ui.state)
+    {
+        case SafeState::TAMPER_ALARM:
+            break;
+        case SafeState::LOCKOUT:
+            if (now - since >= Cfg::LockoutDurationMs && c.storageReady)
+            {
+                if (security.lockout)
+                {
+                    security.lockout = false;
+                    security.attempts = 0;
+                }
+                else
+                    enter(SafeState::IDLE, now);
+            }
+            break;
+        case SafeState::UNLOCKED:
+            if (event.type == Input::Ok || now - since >= Cfg::UnlockDurationMs)
+            {
+                enter(SafeState::IDLE, now);
+                if (event.type == Input::Ok)
+                    sound = Sound::Click;
+            }
+            break;
+        case SafeState::IDLE:
+            if (c.enabled && c.present && c.sensorsReady && c.storageReady)
+                enter(SafeState::PIN_ENTRY, now);
+            break;
+        case SafeState::PIN_ENTRY:
+        case SafeState::AMBIENT_CHECK:
+            if (!c.present)
+                enter(SafeState::IDLE, now);
+            else if (ui.state == SafeState::PIN_ENTRY)
+            {
+                if (now - activity >= Cfg::PinInactivityMs)
+                {
+                    activity = now;
+                    clearEditor();
+                }
+                if (c.storageReady)
+                    sound = edit(now, event, pin);
+            }
+            else if (now - since >= Cfg::AmbientTimeoutMs)
+                sound = deny(now);
+            else if (c.qualified && c.sensorsReady && c.storageReady)
+            {
+                if (security.attempts)
+                    security.attempts = 0; // Require commit before authorizing the servo.
+                else
+                {
+                    enter(SafeState::UNLOCKED, now);
+                    sound = Sound::Success;
+                }
+            }
+            break;
+    }
+    ui.lockout = security.lockout;
+    ui.attempts = security.attempts;
+    return sound;
+}
+
+
+FILE: TechQuest-main/src/App/FSM/FSM.hpp
+#pragma once
+#include "../Types.hpp"
+
+struct FsmConditions
+{
+    bool enabled = false, present = false, sensorsReady = false, storageReady = false;
+    bool qualified = false;
+};
+class SafeFsm
+{
+public:
+    void begin(uint32_t now, Security restored);
+    Sound step(uint32_t now, const FsmConditions &conditions, InputEvent event, const char *pin);
+    void fault(uint32_t now);
+    void recover(uint32_t now);
+    const SafeView &view() const { return ui; }
+    const Security &record() const { return security; }
+    uint32_t ldrSession() const { return ui.state == SafeState::AMBIENT_CHECK ? session : 0; }
+    uint32_t changedAt() const { return since; }
+    void baseline(int16_t value) { security.baseline = value; }
+
+private:
+    void enter(SafeState state, uint32_t now);
+    void clearEditor();
+    Sound deny(uint32_t now);
+    Sound edit(uint32_t now, InputEvent event, const char *pin);
+    SafeView ui;
+    Security security;
+    uint8_t digits[4] = {};
+    uint32_t since = 0, activity = 0, deniedAt = 0, session = 0;
+};
+
+void Fsm_Begin(Security restored);
+bool Fsm_Start();
+
+
+FILE: TechQuest-main/src/App/FSM/FsmTask.cpp
+#include "FSM.hpp"
+#include "../../CFG.h"
+#include "../Communication/Communication.hpp"
+#include "../../SchMgr/SchMgr.hpp"
+#include "../../eepromMgr/Storage/Storage.hpp"
+#include <Arduino.h>
+
+namespace
+{
+SafeFsm fsm;
+
+void task(void *)
+{
+    Comm_Listen(Worker::Fsm);
+    for (;;)
+    {
+        const uint32_t now = millis();
+        const auto snap = Comm_Read();
+        if (snap.safety.latched)
+            fsm.fault(now);
+
+        InputEvent event;
+        Comm_InputNext(event);
+        if (event.type != Input::None && static_cast<int32_t>(event.began - fsm.changedAt()) < 0)
+            event.type = Input::None;
+
+        const bool stored = Cfg::StorageEnabled && Storage_Ready();
+        const bool recovered = snap.safety.latched && event.type == Input::OkHold && stored &&
+                               Comm_ClearAlarm(snap.safety.revision);
+        if (recovered)
+            fsm.recover(now);
+
+        const auto &sensors = snap.sensors;
+        const auto &ldr = sensors.ldr;
+        if (ldr.source == BaselineSource::Live)
+            fsm.baseline(ldr.baseline);
+        const bool calibrated = ldr.source != BaselineSource::Calibrating &&
+                                ldr.source != BaselineSource::Missing;
+        const bool ready = calibrated && ldr.healthy && sensors.imuReady && sensors.imuAck &&
+                           sensors.oledAck && sensors.oledReady && !sensors.warming && snap.angle >= 0;
+        const FsmConditions c = {Cfg::CanAuthenticate, sensors.presence, ready, stored && !recovered,
+                                 ldr.qualified && ldr.session == fsm.ldrSession() &&
+                                 ldr.session != 0};
+        const Sound sound = fsm.step(now, c, event, Cfg::PIN_CODE);
+
+        const auto latest = Comm_Read();
+        if (latest.safety.latched)
+            fsm.fault(now);
+        Comm_Authorize(fsm.view().state == SafeState::UNLOCKED, latest.safety.revision);
+        Comm_ArmLdr(fsm.ldrSession());
+        if (Cfg::StorageEnabled && !Storage_Offer(fsm.record()))
+            Comm_Fault(Fault::Storage, true);
+        Comm_View(fsm.view());
+        Comm_Sound(sound);
+
+        // Drain available input without sleeping a full timeout between events.
+        if (event.type == Input::None)
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+    }
+}
+}
+void Fsm_Begin(Security restored)
+{
+    fsm.begin(millis(), restored);
+    Comm_View(fsm.view());
+}
+bool Fsm_Start() { return Sch_Start("FSM", task, 4096, 6, 1); }
+
+
+FILE: TechQuest-main/src/App/Types.hpp
+#pragma once
+#include <stdint.h>
+
+enum class SafeState : uint8_t { IDLE, PIN_ENTRY, AMBIENT_CHECK, UNLOCKED, LOCKOUT, TAMPER_ALARM };
+enum class Input : uint8_t { None, Left, LeftHold, Right, Ok, OkHold, Encoder };
+struct InputEvent
+{
+    Input type = Input::None;
+    int8_t detents = 0;
+    uint32_t at = 0, began = 0;
+};
+enum class Fault : uint16_t
+{
+    Adc = 1, Oled = 2, Imu = 4, Bus = 8, Motion = 16, Servo = 32, Storage = 64,
+    Startup = 128, ImuData = 256, OledDriver = 512
+};
+enum class BaselineSource : uint8_t { Calibrating, Live, Stored, Default, Missing };
+enum class Sound : uint8_t { None, Click, Digit, Success, Error, Lockout, Alarm };
+
+struct Security
+{
+    uint8_t attempts = 0;
+    bool lockout = false;
+    bool alarm = false;
+    int16_t baseline = -1;
+    bool operator==(const Security &other) const
+    {
+        return attempts == other.attempts && lockout == other.lockout &&
+               alarm == other.alarm && baseline == other.baseline;
+    }
+};
+struct SafeView
+{
+    SafeState state = SafeState::IDLE;
+    uint8_t mask = 0, cursor = 0, attempts = 0;
+    bool lockout = false, denied = false, booting = true;
+};
+struct LdrView
+{
+    BaselineSource source = BaselineSource::Calibrating;
+    int16_t average = -1, baseline = -1;
+    uint32_t session = 0;
+    bool qualified = false, healthy = false, fault = false;
+};
+struct SensorsView
+{
+    LdrView ldr;
+    bool presence = false, warming = true, imuReady = false, oledReady = false;
+    bool oledAck = false, imuAck = false, motion = false, imuQuiet = false;
+};
+struct Safety
+{
+    uint16_t active = 0, latched = 0;
+    uint32_t revision = 0;
+    bool unlock = false;
+};
+struct Snapshot
+{
+    SafeView safe;
+    SensorsView sensors;
+    Safety safety;
+    int16_t angle = -1;
+    uint32_t servoMoved = 0;
+    bool moved = false;
+};
+
+
+FILE: TechQuest-main/src/Buttons/Encoder/Encoder.cpp
+#include "Encoder.hpp"
+#include "../../CFG.h"
+#include "../../App/Communication/Communication.hpp"
+#include "../../SchMgr/SchMgr.hpp"
+#include <Arduino.h>
+#include <driver/gpio.h>
+
+namespace
+{
+DRAM_ATTR const int8_t transitions[] = {0,-1,1,0, 1,0,0,-1, -1,0,0,1, 0,1,-1,0};
+portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+TaskHandle_t worker;
+volatile int16_t movement;
+volatile uint8_t phase;
+
+uint8_t IRAM_ATTR readPhase()
+{
+    return (gpio_get_level(static_cast<gpio_num_t>(EncoderPins::A)) << 1) |
+            gpio_get_level(static_cast<gpio_num_t>(EncoderPins::B));
+}
+void IRAM_ATTR onChange()
+{
+    portENTER_CRITICAL_ISR(&mux);
+    const uint8_t next = readPhase();
+    const int16_t sum = movement + transitions[(phase << 2) | next];
+    if (sum >= -120 && sum <= 120)
+        movement = sum;
+    phase = next;
+    portEXIT_CRITICAL_ISR(&mux);
+    BaseType_t wake = pdFALSE;
+    vTaskNotifyGiveFromISR(worker, &wake);
+    if (wake)
+        portYIELD_FROM_ISR();
+}
+void IRAM_ATTR onSwitch()
+{
+    BaseType_t wake = pdFALSE;
+    vTaskNotifyGiveFromISR(worker, &wake);
+    if (wake)
+        portYIELD_FROM_ISR();
+}
+void task(void *)
+{
+    worker = xTaskGetCurrentTaskHandle();
+    phase = readPhase();
+    bool stable = digitalRead(EncoderPins::Switch) == LOW;
+    bool raw = stable, requireRelease = stable;
+    uint32_t changed = millis(), began = changed;
+    int16_t remainder = 0;
+    attachInterrupt(EncoderPins::A, onChange, CHANGE);
+    attachInterrupt(EncoderPins::B, onChange, CHANGE);
+    attachInterrupt(EncoderPins::Switch, onSwitch, CHANGE);
+
+    for (;;)
+    {
+        const uint32_t now = millis();
+        portENTER_CRITICAL(&mux);
+        const int16_t delta = movement;
+        movement = 0;
+        portEXIT_CRITICAL(&mux);
+        remainder += Cfg::EncoderReverse ? -delta : delta;
+        const int8_t detents = remainder / Cfg::EncoderStepsPerDetent;
+        remainder %= Cfg::EncoderStepsPerDetent;
+        if (detents)
+            Comm_Input({Input::Encoder, detents, now, now});
+
+        const bool down = digitalRead(EncoderPins::Switch) == LOW;
+        if (down != raw)
+        {
+            raw = down;
+            changed = now;
+        }
+        if (raw != stable && now - changed >= Cfg::EncoderDebounceMs)
+        {
+            stable = raw;
+            if (stable)
+                began = changed;
+            else
+            {
+                if (!requireRelease && changed - began < Cfg::LeftHoldMs)
+                    Comm_Input({Input::Right, 0, now, began});
+                requireRelease = false;
+            }
+        }
+        ulTaskNotifyTake(pdTRUE, raw == stable ? portMAX_DELAY :
+                         pdMS_TO_TICKS(Cfg::EncoderDebounceMs));
+    }
+}
+}
+void Encoder_Begin()
+{
+    pinMode(EncoderPins::A, INPUT_PULLUP);
+    pinMode(EncoderPins::B, INPUT_PULLUP);
+    pinMode(EncoderPins::Switch, INPUT_PULLUP);
+}
+bool Encoder_Start() { return Sch_Start("Encoder", task, 2304, 5, 1); }
+
+
+FILE: TechQuest-main/src/Buttons/Encoder/Encoder.hpp
+#pragma once
+#include <stdint.h>
+namespace EncoderPins
+{
+constexpr uint8_t A = 16;
+constexpr uint8_t B = 17;
+constexpr uint8_t Switch = 4;
+}
+void Encoder_Begin();
+bool Encoder_Start();
+
+
+FILE: TechQuest-main/src/Buttons/PushButtons/PushButtons.cpp
+#include "PushButtons.hpp"
+#include "../../CFG.h"
+#include "../../App/Communication/Communication.hpp"
+#include "../../SchMgr/SchMgr.hpp"
+#include <Arduino.h>
+
+namespace
+{
+struct Button
+{
+    uint8_t pin;
+    Input shortPress, hold;
+    uint32_t holdMs;
+    uint32_t changed = 0, pressed = 0;
+    bool raw = false, stable = false, consumed = false;
+
+    void update(uint32_t now)
+    {
+        const bool down = digitalRead(pin) == LOW;
+        if (down != raw)
+        {
+            raw = down;
+            changed = now;
+        }
+        if (raw != stable && now - changed >= Cfg::EncoderDebounceMs)
+        {
+            stable = raw;
+            if (stable)
+            {
+                pressed = changed;
+                consumed = false;
+            }
+            else if (!consumed)
+            {
+                const Input type = holdMs && changed - pressed >= holdMs ? hold : shortPress;
+                Comm_Input({type, 0, now, pressed});
+            }
+        }
+        if (stable && raw && !consumed && holdMs && now - pressed >= holdMs)
+        {
+            consumed = true;
+            Comm_Input({hold, 0, now, pressed});
+        }
+    }
+};
+Button buttons[] = {
+    {PushButtonPins::Left, Input::Left, Input::LeftHold, Cfg::LeftHoldMs},
+    {PushButtonPins::Ok, Input::Ok, Input::OkHold, Cfg::TamperAckMs},
+    {PushButtonPins::Right, Input::Right, Input::None, 0}
+};
+
+void task(void *)
+{
+    TickType_t tick = xTaskGetTickCount();
+    for (;;)
+    {
+        const uint32_t now = millis();
+        for (auto &button : buttons)
+            button.update(now);
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(Cfg::ButtonIntervalMs));
+    }
+}
+}
+void PushButtons_Begin()
+{
+    for (auto &button : buttons)
+    {
+        pinMode(button.pin, INPUT_PULLUP);
+        button.raw = button.stable = button.consumed = digitalRead(button.pin) == LOW;
+    }
+}
+bool PushButtons_Start() { return Sch_Start("PushButtons", task, 2304, 5, 1); }
+
+
+FILE: TechQuest-main/src/Buttons/PushButtons/PushButtons.hpp
+#pragma once
+#include <stdint.h>
+
+namespace PushButtonPins
+{
+constexpr uint8_t Left = 32;
+constexpr uint8_t Ok = 14;
+constexpr uint8_t Right = 13;
+}
+void PushButtons_Begin();
+bool PushButtons_Start();
+
+
+FILE: TechQuest-main/src/CFG.h
+#pragma once
+#include <stdint.h>
+
+#if __has_include("PrivateConfig.h")
+#include "PrivateConfig.h"
+#endif
+#ifndef TECHQUEST_PIN_CODE
+#define TECHQUEST_PIN_CODE ""
+#endif
+#ifndef TECHQUEST_WIFI_SSID
+#define TECHQUEST_WIFI_SSID ""
+#define TECHQUEST_WIFI_PASSWORD ""
+#endif
+#ifndef TECHQUEST_WIFI_PASSWORD
+#define TECHQUEST_WIFI_PASSWORD ""
+#endif
+#ifndef TECHQUEST_HTTP_CA
+#define TECHQUEST_HTTP_CA ""
+#endif
+#ifndef TECHQUEST_DEFAULT_LDR_BASELINE
+#define TECHQUEST_DEFAULT_LDR_BASELINE -1
+#endif
+#ifndef TECHQUEST_DEV_BUILD
+#define TECHQUEST_DEV_BUILD 0
+#endif
+#ifndef WIFI_MODULE
+#define WIFI_MODULE 1
+#endif
+#ifndef MQTT_CLIENT_MODULE
+#define MQTT_CLIENT_MODULE 1
+#endif
+#ifndef HTTP_TELEMETRY_MODULE
+#define HTTP_TELEMETRY_MODULE 1
+#endif
+#define TELEMETRY_ENABLED (WIFI_MODULE && (MQTT_CLIENT_MODULE || HTTP_TELEMETRY_MODULE))
+
+namespace Cfg
+{
+constexpr bool FsmEnabled = true;
+constexpr bool PushButtonsEnabled = true;
+constexpr bool StorageEnabled = true;
+constexpr bool EncoderEnabled = true;
+constexpr bool PirEnabled = true;
+constexpr bool LdrEnabled = true;
+constexpr bool ImuEnabled = true;
+constexpr bool ServoEnabled = true;
+constexpr bool OledEnabled = true;
+constexpr bool BuzzerEnabled = true;
+constexpr bool WatchdogEnabled = true;
+constexpr bool RgbEnabled = false;
+constexpr bool MicrophoneEnabled = false;
+constexpr uint32_t SerialStatusMs = 5000;
+constexpr uint32_t SerialMemoryMs = 15000;
+constexpr bool SerialStackDetails = false;
+constexpr bool CanAuthenticate = !TECHQUEST_DEV_BUILD && FsmEnabled && EncoderEnabled &&
+    PushButtonsEnabled && StorageEnabled && PirEnabled && LdrEnabled && ImuEnabled &&
+    ServoEnabled && OledEnabled && WatchdogEnabled;
+
+constexpr uint8_t PIN_LENGTH = 4;
+constexpr char PIN_CODE[] = TECHQUEST_PIN_CODE;
+constexpr uint8_t TEAM_NUMBER = 11;
+
+template <unsigned N>
+constexpr bool decimal(const char (&text)[N], unsigned length)
+{
+    if (N != length + 1)
+        return false;
+    for (unsigned i = 0; i < length; ++i)
+        if (text[i] < '0' || text[i] > '9')
+            return false;
+    return text[length] == '\0';
+}
+static_assert(TECHQUEST_DEV_BUILD || decimal(PIN_CODE, PIN_LENGTH),
+              "Set TECHQUEST_PIN_CODE to four decimal digits in src/PrivateConfig.h");
+
+constexpr uint32_t PinInactivityMs = 15000;
+constexpr uint32_t AmbientTimeoutMs = 10000;
+constexpr uint32_t UnlockDurationMs = 15000;
+constexpr uint32_t LockoutDurationMs = 60000;
+constexpr uint8_t MaxFailedAttempts = 3;
+constexpr uint32_t EncoderDebounceMs = 30;
+constexpr uint32_t LeftHoldMs = 1000;
+constexpr uint32_t ButtonIntervalMs = 5;
+constexpr uint32_t TamperAckMs = 3000;
+constexpr uint8_t EncoderStepsPerDetent = 4; // TUNE_ON_BENCH
+constexpr bool EncoderReverse = false; // TUNE_ON_BENCH
+constexpr uint32_t PirWarmupMs = 60000;
+constexpr uint32_t PirPresenceMs = 30000;
+constexpr uint32_t PirIntervalMs = 50;
+constexpr uint32_t LdrIntervalMs = 20;
+constexpr uint8_t LdrAverageSamples = 8;
+constexpr uint32_t LdrQualificationMs = 500;
+constexpr uint8_t LdrCalibrationSamples = 50;
+constexpr uint8_t LdrCalibrationAttempts = 3;
+constexpr int LdrBaselineMin = 200;
+constexpr int LdrBaselineMax = 3800;
+constexpr int LdrMaxSpread = 50;
+constexpr int LdrMargin = 600; // TUNE_ON_BENCH
+constexpr int LdrHysteresis = 200; // TUNE_ON_BENCH
+constexpr int DefaultLdrBaseline = TECHQUEST_DEFAULT_LDR_BASELINE; // Required if no usable measured/stored baseline exists.
+constexpr int AdcFaultLow = 10;
+constexpr int AdcFaultHigh = 4085;
+constexpr uint8_t AdcFaultSamples = 3;
+constexpr uint32_t ImuIntervalMs = 50;
+constexpr uint32_t ImuTamperSustainMs = 100;
+constexpr uint32_t ImuServoIgnoreMs = 1000;
+constexpr float ImuAccelDeviation = 0.30f; // TUNE_ON_BENCH, g
+constexpr float ImuGyroLimit = 60.0f; // TUNE_ON_BENCH, deg/s
+constexpr uint32_t WatchdogIntervalMs = 100;
+constexpr uint8_t I2cFaultChecks = 2;
+constexpr uint32_t I2cClockHz = 400000;
+constexpr uint16_t I2cTimeoutMs = 20;
+constexpr uint32_t OledChunkMs = 5;
+constexpr uint8_t ServoLockAngle = 0;
+constexpr uint8_t ServoUnlockAngle = 90;
+constexpr uint32_t ServoHoldAfterMoveMs = 500;
+constexpr bool ServoHoldLocked = false; // TUNE_ON_BENCH
+constexpr uint16_t ServoMinUs = 544; // ESP32Servo default. TUNE_ON_BENCH.
+constexpr uint16_t ServoMaxUs = 2400;
+static_assert(ServoMinUs >= 500 && ServoMinUs < ServoMaxUs && ServoMaxUs <= 2500);
+constexpr uint32_t RgbIntervalMs = 20;
+constexpr uint32_t TelemetryPeriodMs = 3000;
+constexpr uint32_t ReconnectMs = 5000;
+constexpr char StorageNamespace[] = "techquest-safe";
+constexpr char WifiSsid[] = TECHQUEST_WIFI_SSID;
+constexpr char WifiPassword[] = TECHQUEST_WIFI_PASSWORD;
+constexpr char MqttHost[] = "broker.hivemq.com";
+constexpr uint16_t MqttPort = 1883;
+constexpr char HttpBaseUrl[] = "https://techquest-portal-production.up.railway.app/api/telemetry/";
+constexpr char HttpRootCa[] = TECHQUEST_HTTP_CA;
+}
+
+
+FILE: TechQuest-main/src/MqttClient/MqttClient.cpp
+#include "MqttClient.hpp"
+#include "../CFG.h"
+
+#if TELEMETRY_ENABLED && MQTT_CLIENT_MODULE
+#include "../SchMgr/SchMgr.hpp"
+#include "../WIFI/WIFI.hpp"
+#include "../Telemetry/Telemetry.hpp"
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <freertos/queue.h>
+#include <atomic>
+
+namespace
+{
+QueueHandle_t pending;
+std::atomic<uint32_t> delivered{0};
+std::atomic<int> brokerCode{MQTT_DISCONNECTED};
+std::atomic<bool> publishFailed{false};
+
+void task(void *)
+{
+    WiFiClient transport;
+    PubSubClient client(transport);
+    char clientId[24];
+    const uint64_t mac = ESP.getEfuseMac();
+    snprintf(clientId, sizeof(clientId), "tq-%04x%08lx",
+             static_cast<unsigned>((mac >> 32) & 0xffff),
+             static_cast<unsigned long>(mac & 0xffffffff));
+    char topic[48];
+    Telemetry_Topic(topic, sizeof(topic));
+    client.setServer(Cfg::MqttHost, Cfg::MqttPort);
+    client.setSocketTimeout(2);
+    if (!client.setBufferSize(384))
+    {
+        brokerCode.store(MQTT_CONNECT_FAILED);
+        Serial.println("MQTT BUFFER ALLOCATION FAILED");
+        for (;;)
+            vTaskDelay(portMAX_DELAY);
+    }
+    uint32_t lastAttempt = millis() - Cfg::ReconnectMs;
+    for (;;)
+    {
+        if (WIFI_Connected())
+        {
+            const uint32_t now = millis();
+            if (!client.connected() && now - lastAttempt >= Cfg::ReconnectMs)
+            {
+                lastAttempt = now;
+                client.connect(clientId);
+            }
+            TelemetryPacket packet;
+            if (client.connected() && client.loop() &&
+                xQueuePeek(pending, &packet, 0) == pdTRUE &&
+                !MqttClient_Delivered(packet.sequence))
+            {
+                const bool sent = client.publish(topic, packet.json, false);
+                publishFailed.store(!sent);
+                if (sent)
+                    delivered.store(packet.sequence);
+            }
+            brokerCode.store(client.state());
+        }
+        else
+            brokerCode.store(MQTT_DISCONNECTED);
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+}
+bool MqttClient_Start()
+{
+    pending = xQueueCreate(1, sizeof(TelemetryPacket));
+    return pending && Sch_Start("MQTT", task, 6144, 2, 0);
+}
+bool MqttClient_Offer(const TelemetryPacket &packet)
+{
+    return pending && xQueueOverwrite(pending, &packet) == pdTRUE;
+}
+bool MqttClient_Delivered(uint32_t sequence) { return delivered.load() == sequence; }
+MqttStatus MqttClient_Status()
+{
+    return {brokerCode.load(), delivered.load(), publishFailed.load()};
+}
+#endif
+
+
+FILE: TechQuest-main/src/MqttClient/MqttClient.hpp
+#pragma once
+#include <stdint.h>
+
+struct TelemetryPacket { uint32_t sequence; char json[240]; };
+bool MqttClient_Start();
+bool MqttClient_Offer(const TelemetryPacket &packet);
+bool MqttClient_Delivered(uint32_t sequence);
+struct MqttStatus
+{
+    int brokerCode;
+    uint32_t lastSent;
+    bool publishFailed;
+};
+MqttStatus MqttClient_Status();
+
+
+FILE: TechQuest-main/src/Oled/Oled.cpp
+#include "Oled.hpp"
+#include "../CFG.h"
+#include "../App/Communication/Communication.hpp"
+#include "../SchMgr/I2c.hpp"
+#include "../SchMgr/SchMgr.hpp"
+#include <Wire.h>
+#include <string.h>
+#include <stdio.h>
+
+namespace
+{
+constexpr uint8_t Width = 128;
+constexpr uint8_t TextWidth = 21;
+constexpr uint8_t Chunk = 16;
+
+constexpr uint8_t letters[][5] = {
+    {0x7e,0x11,0x11,0x11,0x7e}, {0x7f,0x49,0x49,0x49,0x36}, {0x3e,0x41,0x41,0x41,0x22},
+    {0x7f,0x41,0x41,0x22,0x1c}, {0x7f,0x49,0x49,0x49,0x41}, {0x7f,0x09,0x09,0x09,0x01},
+    {0x3e,0x41,0x49,0x49,0x7a}, {0x7f,0x08,0x08,0x08,0x7f}, {0x00,0x41,0x7f,0x41,0x00},
+    {0x20,0x40,0x41,0x3f,0x01}, {0x7f,0x08,0x14,0x22,0x41}, {0x7f,0x40,0x40,0x40,0x40},
+    {0x7f,0x02,0x0c,0x02,0x7f}, {0x7f,0x04,0x08,0x10,0x7f}, {0x3e,0x41,0x41,0x41,0x3e},
+    {0x7f,0x09,0x09,0x09,0x06}, {0x3e,0x41,0x51,0x21,0x5e}, {0x7f,0x09,0x19,0x29,0x46},
+    {0x46,0x49,0x49,0x49,0x31}, {0x01,0x01,0x7f,0x01,0x01}, {0x3f,0x40,0x40,0x40,0x3f},
+    {0x1f,0x20,0x40,0x20,0x1f}, {0x3f,0x40,0x38,0x40,0x3f}, {0x63,0x14,0x08,0x14,0x63},
+    {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43}
+};
+constexpr uint8_t star[] = {0x14,0x08,0x3e,0x08,0x14};
+constexpr uint8_t question[] = {0x02,0x01,0x51,0x09,0x06};
+constexpr uint8_t two[] = {0x42,0x61,0x51,0x49,0x46};
+
+char lines[4][TextWidth + 1];
+uint8_t page;
+uint8_t column;
+uint32_t lastChunk;
+uint8_t dirtyPages;
+
+bool send(uint8_t type, const uint8_t *bytes, size_t size)
+{
+    const I2cGuard guard;
+    if (!guard)
+        return false;
+    Wire.beginTransmission(OledAddress);
+    Wire.write(type);
+    Wire.write(bytes, size);
+    return Wire.endTransmission() == 0;
+}
+
+uint8_t columnBits(char character, uint8_t offset)
+{
+    if (offset == 5)
+        return 0;
+    if (character >= 'A' && character <= 'Z')
+        return letters[character - 'A'][offset];
+    if (character == '_')
+        return 0x40;
+    if (character == ':')
+        return offset == 2 ? 0x24 : 0;
+    if (character == '?')
+        return question[offset];
+    if (character == '2')
+        return two[offset];
+    return character == '*' ? star[offset] : 0;
+}
+
+bool Oled_Init()
+{
+    // SSD1306, 128x64, internal charge pump, page addressing.
+    constexpr uint8_t init[] = {0xae, 0xd5, 0x80, 0xa8, 0x3f, 0xd3, 0x00, 0x40,
+                                0x8d, 0x14, 0x20, 0x02, 0xa1, 0xc8, 0xda, 0x12,
+                                0x81, 0x7f, 0xd9, 0xf1, 0xdb, 0x40, 0xa4, 0xa6,
+                                0x2e, 0xaf};
+    dirtyPages = 0xff;
+    page = 0;
+    column = 0;
+    return send(0x00, init, sizeof(init));
+}
+
+void Oled_SetLines(const char *const (&text)[4])
+{
+    for (uint8_t line = 0; line < 4; ++line)
+    {
+        if (strncmp(lines[line], text[line], TextWidth) == 0)
+            continue;
+        strncpy(lines[line], text[line], TextWidth);
+        const uint8_t textPage = 1 + line;
+        dirtyPages |= 1U << textPage;
+        if (page == textPage)
+            column = 0;
+    }
+}
+
+bool Oled_Update(uint32_t now)
+{
+    if (!dirtyPages || now - lastChunk < Cfg::OledChunkMs)
+        return true;
+
+    if (column == 0)
+    {
+        // Update text first. Blank the unused pages in the background.
+        for (page = 1; page <= 4 && !(dirtyPages & (1U << page)); ++page) {}
+        if (page > 4)
+            for (page = 0; !(dirtyPages & (1U << page)); ++page) {}
+    }
+    lastChunk = now;
+    const uint8_t address[] = {static_cast<uint8_t>(0xb0 | page),
+                               static_cast<uint8_t>(column & 0x0f),
+                               static_cast<uint8_t>(0x10 | (column >> 4))};
+    uint8_t pixels[Chunk] = {};
+    if (page >= 1 && page <= 4)
+    {
+        const char *line = lines[page - 1];
+        for (uint8_t i = 0; i < Chunk; ++i)
+        {
+            const uint8_t x = column + i;
+            if (x / 6 < TextWidth)
+                pixels[i] = columnBits(line[x / 6], x % 6);
+        }
+    }
+
+    if (!send(0x00, address, sizeof(address)) || !send(0x40, pixels, sizeof(pixels)))
+        return false;
+
+    column += Chunk;
+    if (column == Width)
+    {
+        column = 0;
+        dirtyPages &= ~(1U << page);
+    }
+    return true;
+}
+
+void render(const Snapshot &s)
+{
+    char pin[TextWidth + 1] = "ENTER PIN: ____";
+    char cursor[] = "               ";
+    const char *rows[4] = {"", "", "", ""};
+    if (s.safety.latched || s.safe.state == SafeState::TAMPER_ALARM)
+    {
+        rows[0] = "TAMPER ALARM";
+        const auto faults = s.safety.active ? s.safety.active : s.safety.latched;
+        if (faults & static_cast<uint16_t>(Fault::Adc))
+            rows[1] = "ADC FAULT";
+        else if (faults & (static_cast<uint16_t>(Fault::Oled) | static_cast<uint16_t>(Fault::Imu) |
+                           static_cast<uint16_t>(Fault::Bus) | static_cast<uint16_t>(Fault::ImuData) |
+                           static_cast<uint16_t>(Fault::OledDriver)))
+            rows[1] = "I2C FAULT";
+        else if (s.safety.active)
+            rows[1] = "INITIALIZATION ERROR";
+        else
+            rows[1] = "HOLD OK TO ACK";
+    }
+    else if (s.safe.state == SafeState::LOCKOUT)
+        rows[0] = "LOCKOUT";
+    else if (s.safe.state == SafeState::UNLOCKED)
+        rows[0] = s.angle == Cfg::ServoUnlockAngle && s.safety.unlock ? "UNLOCKED" : "LOCKED";
+    else if (s.safe.state == SafeState::AMBIENT_CHECK)
+        rows[0] = "CHECKING SENSOR";
+    else if (s.safe.state == SafeState::PIN_ENTRY)
+    {
+        for (unsigned i = 0; i < Cfg::PIN_LENGTH; ++i)
+            if (s.safe.mask & (1U << i))
+                pin[11 + i] = '*';
+        cursor[11 + s.safe.cursor] = '_';
+        rows[0] = pin;
+        rows[1] = cursor;
+        if (s.safe.denied)
+            rows[2] = "ACCESS DENIED";
+    }
+    else
+    {
+        rows[0] = "LOCKED";
+        if (!Cfg::CanAuthenticate)
+            rows[1] = "LOCKED TEST MODE";
+        else if (s.sensors.warming)
+            rows[1] = "PIR WARMING UP";
+        else if (s.safe.booting && s.sensors.ldr.source != BaselineSource::Missing)
+            rows[1] = "INITIALIZING";
+        else if (s.sensors.ldr.source != BaselineSource::Missing)
+            rows[1] = "WAITING FOR PRESENCE";
+    }
+    const auto source = s.sensors.ldr.source;
+    if (!s.safety.latched && (source == BaselineSource::Stored ||
+        source == BaselineSource::Default || source == BaselineSource::Missing))
+        rows[3] = "LDR CAL?";
+    Oled_SetLines(rows);
+}
+
+void task(void *)
+{
+    Comm_Listen(Worker::Oled);
+    bool online = false;
+    unsigned failures = 0;
+    uint32_t lastAttempt = millis() - 250;
+    for (;;)
+    {
+        const uint32_t now = millis();
+        const auto snapshot = Comm_Read();
+        if (online && !snapshot.sensors.oledAck)
+        {
+            online = false;
+            Comm_Oled(false);
+        }
+        if (!online && snapshot.sensors.oledAck && now - lastAttempt >= 250)
+        {
+            lastAttempt = now;
+            online = Oled_Init();
+            Comm_Oled(online);
+            if (!online && ++failures >= 2)
+                Comm_Fault(Fault::OledDriver, true);
+        }
+        if (online)
+        {
+            render(snapshot);
+            if (!Oled_Update(now))
+            {
+                online = false;
+                Comm_Oled(false);
+                if (++failures >= 2)
+                    Comm_Fault(Fault::OledDriver, true);
+            }
+            else if (!dirtyPages)
+            {
+                failures = 0;
+                Comm_Fault(Fault::OledDriver, false);
+            }
+        }
+        const uint32_t wait = online && dirtyPages ? Cfg::OledChunkMs : 250;
+        ulTaskNotifyTake(pdTRUE, online && !dirtyPages ? portMAX_DELAY : pdMS_TO_TICKS(wait));
+    }
+}
+}
+
+bool Oled_Start() { return Sch_Start("OLED", task, 4096, 3, 1); }
+
+
+FILE: TechQuest-main/src/Oled/Oled.hpp
+#pragma once
+#include <stdint.h>
+
+constexpr uint8_t OledAddress = 0x3c;
+bool Oled_Start();
+
+
+FILE: TechQuest-main/src/PrivateConfig.example.h
+#pragma once
+// PrivateConfig.h — TechQuest Team 11
+
+// 4-digit PIN — change before final demonstration
+#define TECHQUEST_PIN_CODE "2580"
+
+// Wi-Fi credentials — configure a hotspot with these values
+#define TECHQUEST_WIFI_SSID "JohnWifi"
+#define TECHQUEST_WIFI_PASSWORD "17121999"
+
+// HTTPS root CA certificate
+// Not yet configured — must use the real trusted certificate.
+#define TECHQUEST_HTTP_CA ""
+
+// LDR baseline — automatically calibrated at startup.
+// No numeric fallback is configured yet.
+// #define TECHQUEST_DEFAULT_LDR_BASELINE 2000
+
+FILE: TechQuest-main/src/SchMgr/Diagnostics.cpp
+#include "SchMgr.hpp"
+#include "../CFG.h"
+#include "../App/Communication/Communication.hpp"
+#include "../MqttClient/MqttClient.hpp"
+#include "../Telemetry/Telemetry.hpp"
+#include "../WIFI/WIFI.hpp"
+#include "../eepromMgr/Storage/Storage.hpp"
+#include <Arduino.h>
+
+namespace
+{
+const char *stateName(SafeState state)
+{
+    switch (state)
+    {
+        case SafeState::IDLE: return "IDLE";
+        case SafeState::PIN_ENTRY: return "PIN_ENTRY";
+        case SafeState::AMBIENT_CHECK: return "AMBIENT_CHECK";
+        case SafeState::UNLOCKED: return "UNLOCKED";
+        case SafeState::LOCKOUT: return "LOCKOUT";
+        case SafeState::TAMPER_ALARM: return "TAMPER_ALARM";
+    }
+    return "unknown";
+}
+
+const char *activity(const Snapshot &status)
+{
+    if (status.safety.latched)
+        return status.safety.active ? "Fault active" : "Alarm latched. Hold OK 3 seconds when healthy";
+    switch (status.safe.state)
+    {
+        case SafeState::IDLE:
+            if (!Cfg::CanAuthenticate) return "Authentication disabled";
+            if (status.sensors.warming) return "Waiting for PIR warm-up";
+            if (status.sensors.ldr.source == BaselineSource::Missing) return "Waiting for a usable LDR baseline";
+            return status.safe.booting ? "Waiting for sensors" : "Waiting for PIR presence";
+        case SafeState::PIN_ENTRY: return status.safe.denied ? "Access denied" : "Enter PIN and press OK";
+        case SafeState::AMBIENT_CHECK: return "Waiting for sustained light";
+        case SafeState::UNLOCKED: return "Waiting for OK or auto-relock";
+        case SafeState::LOCKOUT: return "Waiting for lockout to expire";
+        case SafeState::TAMPER_ALARM: return "Alarm recovery in progress";
+    }
+    return "";
+}
+
+const char *baselineName(BaselineSource source)
+{
+    switch (source)
+    {
+        case BaselineSource::Calibrating: return "calibrating";
+        case BaselineSource::Live: return "live";
+        case BaselineSource::Stored: return "NVS fallback";
+        case BaselineSource::Default: return "configured fallback";
+        case BaselineSource::Missing: return "missing";
+    }
+    return "unknown";
+}
+
+void printFaults(const char *label, uint16_t bits)
+{
+    constexpr struct { Fault fault; const char *name; } names[] = {
+        {Fault::Adc, "LDR_ADC"}, {Fault::Oled, "OLED_ACK"}, {Fault::Imu, "MPU_ACK"},
+        {Fault::Bus, "I2C_BUS"}, {Fault::Motion, "MPU_MOTION"}, {Fault::Servo, "SERVO"},
+        {Fault::Storage, "NVS"}, {Fault::Startup, "STARTUP_OR_RESTORED_ALARM"},
+        {Fault::ImuData, "MPU_DATA"}, {Fault::OledDriver, "OLED_DRIVER"}
+    };
+    Serial.printf("[Watchdog] %s:", label);
+    if (!bits)
+        Serial.print(" none");
+    for (const auto &entry : names)
+        if (bits & static_cast<uint16_t>(entry.fault))
+            Serial.printf(" %s", entry.name);
+    Serial.println();
+}
+
+#if TELEMETRY_ENABLED
+const char *httpsName(HttpsStatus status)
+{
+    switch (status)
+    {
+        case HttpsStatus::Disabled: return "disabled";
+        case HttpsStatus::NoCa: return "waiting for CA configuration";
+        case HttpsStatus::WaitingForClock: return "waiting for clock";
+        case HttpsStatus::Standby: return "standby";
+        case HttpsStatus::Sent: return "POST accepted";
+        case HttpsStatus::Failed: return "fallback error";
+    }
+    return "unknown";
+}
+#endif
+}
+
+void SchMgr_Diagnostics()
+{
+    if (!SchMgr_DiagnosticsReady())
+        return;
+
+    static Snapshot previous;
+    static uint32_t lastStatus, lastMemory;
+    static bool reported, previousPending;
+    const uint32_t now = millis();
+    const auto snap = Comm_Read();
+    const auto &safe = snap.safe;
+    const auto &sensors = snap.sensors;
+    const auto &ldr = sensors.ldr;
+    const auto &prior = previous.sensors;
+    const bool heartbeat = !reported || now - lastStatus >= Cfg::SerialStatusMs;
+    if (heartbeat)
+        lastStatus = now;
+
+    if (heartbeat || safe.state != previous.safe.state || safe.denied != previous.safe.denied ||
+        safe.booting != previous.safe.booting || safe.attempts != previous.safe.attempts ||
+        safe.lockout != previous.safe.lockout || snap.safety.active != previous.safety.active ||
+        snap.safety.latched != previous.safety.latched)
+        Serial.printf("[FSM] %s | %s | failed_attempts=%u lockout=%s\n",
+                      stateName(safe.state), activity(snap), unsigned(safe.attempts), safe.lockout ? "yes" : "no");
+
+    if (safe.state == SafeState::PIN_ENTRY &&
+        (heartbeat || previous.safe.state != SafeState::PIN_ENTRY ||
+         safe.mask != previous.safe.mask || safe.cursor != previous.safe.cursor))
+        Serial.printf("[PIN editor] positions_set=%u/%u cursor=%u\n",
+                      unsigned(__builtin_popcount(safe.mask)), unsigned(Cfg::PIN_LENGTH), unsigned(safe.cursor) + 1);
+
+    if (heartbeat || sensors.warming != prior.warming || sensors.presence != prior.presence)
+        Serial.printf("[PIR] %s\n", !Cfg::PirEnabled ? "disabled" : sensors.warming ?
+                      "warming up" : sensors.presence ? "presence detected" : "no presence");
+
+    if (heartbeat || ldr.source != prior.ldr.source || ldr.healthy != prior.ldr.healthy ||
+        ldr.fault != prior.ldr.fault || ldr.qualified != prior.ldr.qualified)
+        Serial.printf("[LDR] %s | baseline=%d average=%d | %s%s\n",
+                      Cfg::LdrEnabled ? baselineName(ldr.source) : "disabled",
+                      int(ldr.baseline), int(ldr.average), ldr.fault ? "ADC line fault" :
+                      ldr.healthy ? "line healthy" : "waiting for valid samples", ldr.qualified ? " | light qualified" : "");
+
+    if (heartbeat || sensors.oledAck != prior.oledAck || sensors.imuAck != prior.imuAck ||
+        sensors.oledReady != prior.oledReady || sensors.imuReady != prior.imuReady || sensors.motion != prior.motion)
+        Serial.printf("[I2C] OLED %s | MPU %s%s\n",
+                      !Cfg::OledEnabled ? "disabled" : sensors.oledReady && sensors.oledAck ? "ready" :
+                      sensors.oledAck ? "initializing" : "no ACK",
+                      !Cfg::ImuEnabled ? "disabled" : sensors.imuReady && sensors.imuAck ? "ready" :
+                      sensors.imuAck ? "initializing" : "no ACK",
+                      sensors.motion ? " | motion alarm" : "");
+
+    if (heartbeat || snap.safety.active != previous.safety.active || snap.safety.latched != previous.safety.latched)
+    {
+        printFaults("active", snap.safety.active);
+        printFaults("latched", snap.safety.latched);
+    }
+
+    if (heartbeat || snap.angle != previous.angle || safe.state != previous.safe.state)
+    {
+        if (snap.angle < 0)
+            Serial.println("[Servo] No angle command recorded");
+        else
+            Serial.printf("[Servo] commanded_angle=%d degrees\n", int(snap.angle));
+        Serial.printf("[Buzzer] %s\n", !Cfg::BuzzerEnabled ? "disabled" :
+                      snap.safety.latched || safe.state == SafeState::TAMPER_ALARM ? "alarm requested" :
+                      safe.state == SafeState::LOCKOUT ? "lockout tone requested" : "event feedback mode");
+    }
+
+    const bool pending = Cfg::StorageEnabled && Storage_WritePending();
+    const auto nvsFault = static_cast<uint16_t>(Fault::Storage);
+    if (heartbeat || pending != previousPending || ((snap.safety.active ^ previous.safety.active) & nvsFault))
+        Serial.printf("[Storage] %s\n", !Cfg::StorageEnabled ? "disabled" : (snap.safety.active & nvsFault) ?
+                      "NVS error" : pending ? "commit pending" : "no pending writes");
+    previousPending = pending;
+
+#if WIFI_MODULE
+    static bool wasConnected;
+    const bool connected = WIFI_Connected();
+    if (heartbeat || connected != wasConnected)
+        Serial.printf("[WiFi] %s\n", !Cfg::WifiSsid[0] ? "credentials absent" :
+                      connected ? "connected" : "disconnected, retrying");
+    wasConnected = connected;
+#endif
+#if TELEMETRY_ENABLED
+#if MQTT_CLIENT_MODULE
+    static MqttStatus previousMqtt{};
+    const auto mqtt = MqttClient_Status();
+    if (heartbeat || mqtt.brokerCode != previousMqtt.brokerCode ||
+        mqtt.publishFailed != previousMqtt.publishFailed || (mqtt.lastSent && !previousMqtt.lastSent))
+        Serial.printf("[MQTT] %s | broker_code=%d last_sent=%lu%s\n",
+                      !Cfg::WifiSsid[0] ? "waiting for Wi-Fi configuration" : !connected ? "waiting for Wi-Fi" :
+                      mqtt.brokerCode == 0 ? "connected" : "broker disconnected", mqtt.brokerCode,
+                      static_cast<unsigned long>(mqtt.lastSent), mqtt.publishFailed ? " | publish failed" : "");
+    previousMqtt = mqtt;
+#endif
+    static TelemetryStatus previousTelemetry{};
+    const auto telemetry = Telemetry_Status();
+    if (heartbeat || telemetry.https != previousTelemetry.https || telemetry.httpCode != previousTelemetry.httpCode)
+        Serial.printf("[Telemetry] last_queued=%lu | HTTPS %s | HTTP result=%d\n",
+                      static_cast<unsigned long>(telemetry.lastQueued), httpsName(telemetry.https), telemetry.httpCode);
+    previousTelemetry = telemetry;
+#endif
+
+    if (!reported || now - lastMemory >= Cfg::SerialMemoryMs)
+    {
+        SchMgr_PrintMemory();
+        lastMemory = now;
+    }
+    previous = snap;
+    reported = true;
+}
+
+
+FILE: TechQuest-main/src/SchMgr/I2c.cpp
+#include "I2c.hpp"
+#include "../CFG.h"
+#include <Wire.h>
+#include <freertos/semphr.h>
+
+namespace
+{
+SemaphoreHandle_t busMutex;
+bool startBus()
+{
+    if (!Wire.begin(I2cPins::Sda, I2cPins::Scl, Cfg::I2cClockHz))
+        return false;
+    Wire.setTimeOut(Cfg::I2cTimeoutMs);
+    return true;
+}
+}
+
+I2cGuard::I2cGuard() : held(busMutex && xSemaphoreTake(busMutex, pdMS_TO_TICKS(25)) == pdTRUE) {}
+I2cGuard::~I2cGuard() { if (held) xSemaphoreGive(busMutex); }
+
+bool I2c_Begin()
+{
+    busMutex = xSemaphoreCreateMutex();
+    return busMutex && startBus();
+}
+
+bool I2c_Restart()
+{
+    const I2cGuard guard;
+    if (!guard)
+        return false;
+    Wire.end();
+    return startBus();
+}
+
+bool I2c_Probe(uint8_t address)
+{
+    const I2cGuard guard;
+    if (!guard)
+        return false;
+    Wire.beginTransmission(address);
+    return Wire.endTransmission() == 0;
+}
+
+
+FILE: TechQuest-main/src/SchMgr/I2c.hpp
+#pragma once
+#include <stdint.h>
+
+namespace I2cPins
+{
+constexpr uint8_t Sda = 21;
+constexpr uint8_t Scl = 22;
+}
+
+bool I2c_Begin();
+bool I2c_Restart();
+bool I2c_Probe(uint8_t address);
+
+class I2cGuard
+{
+public:
+    I2cGuard();
+    ~I2cGuard();
+    explicit operator bool() const { return held; }
+    I2cGuard(const I2cGuard &) = delete;
+    I2cGuard &operator=(const I2cGuard &) = delete;
+private:
+    bool held;
+};
+
+
+FILE: TechQuest-main/src/SchMgr/SchMgr.cpp
+#include "SchMgr.hpp"
+#include "I2c.hpp"
+#include "../CFG.h"
+#include "../Actuators/Buzzer/Buzzer.hpp"
+#include "../Actuators/RGB/RGB.hpp"
+#include "../Actuators/Servo/Servo.hpp"
+#include "../App/Communication/Communication.hpp"
+#include "../App/FSM/FSM.hpp"
+#include "../Buttons/Encoder/Encoder.hpp"
+#include "../Buttons/PushButtons/PushButtons.hpp"
+#include "../MqttClient/MqttClient.hpp"
+#include "../Oled/Oled.hpp"
+#include "../Sensors/IMU/IMU.hpp"
+#include "../Sensors/LDR/LDR.hpp"
+#include "../Sensors/Microphone/Microphone.hpp"
+#include "../Sensors/PIR/PIR.hpp"
+#include "../Telemetry/Telemetry.hpp"
+#include "../WIFI/WIFI.hpp"
+#include "../Watchdog/Watchdog.hpp"
+#include "../eepromMgr/Storage/Storage.hpp"
+#include <Arduino.h>
+#include <esp_arduino_version.h>
+
+static_assert(ESP_ARDUINO_VERSION_MAJOR == 3, "Use Arduino-ESP32 Core 3.x");
+
+namespace
+{
+struct TaskEntry { const char *name; TaskHandle_t handle; };
+TaskEntry tasks[17];
+unsigned count;
+bool diagnosticsReady;
+
+void require(bool success)
+{
+    if (!success)
+        Comm_Fault(Fault::Startup, true);
+}
+bool startOptional(bool success, const char *name)
+{
+    if (!success)
+        Serial.printf("TASK START FAILED: %s\n", name);
+    return success;
+}
+}
+
+bool Sch_Start(const char *name, TaskFunction_t entry, uint32_t stackBytes, unsigned priority, int core)
+{
+    TaskHandle_t handle = nullptr;
+    if (count == sizeof(tasks) / sizeof(tasks[0]) ||
+        xTaskCreatePinnedToCore(entry, name, stackBytes, nullptr, priority, &handle, core) != pdPASS)
+    {
+        Serial.printf("[Boot] %s task could not start\n", name);
+        return false;
+    }
+    tasks[count++] = {name, handle};
+    Serial.printf("[Boot] %s task started\n", name);
+    return true;
+}
+
+void SchMgr_Init()
+{
+    const uint32_t now = millis();
+    const bool servoLocked = Cfg::ServoEnabled && Servo_Begin(now);
+    Serial.printf("[Boot] TechQuest team %u. Authentication %s. RGB %s. Microphone %s.\n",
+                  static_cast<unsigned>(Cfg::TEAM_NUMBER), Cfg::CanAuthenticate ? "enabled" : "disabled",
+                  Cfg::RgbEnabled ? "enabled" : "disabled", Cfg::MicrophoneEnabled ? "enabled" : "disabled");
+    if (!Comm_Begin())
+    {
+        Serial.println("INPUT QUEUE ALLOCATION FAILED");
+        return;
+    }
+    if (Cfg::ServoEnabled)
+    {
+        Comm_Servo(Servo_Angle(), now);
+        Comm_Fault(Fault::Servo, !servoLocked);
+        require(Servo_Start());
+    }
+
+    Security restored;
+    if (Cfg::StorageEnabled)
+    {
+        const bool storageOk = Storage_Begin(restored) && Storage_Start();
+        Comm_Fault(Fault::Storage, !storageOk);
+        Serial.printf("[Storage] %s\n", storageOk ? "Security record loaded" : "Could not initialize NVS");
+        if (restored.alarm)
+            Comm_RestoreAlarm();
+    }
+    if (Cfg::OledEnabled || Cfg::ImuEnabled)
+        Comm_Fault(Fault::Bus, !I2c_Begin());
+
+    if (Cfg::EncoderEnabled)
+    {
+        Encoder_Begin();
+        require(Encoder_Start());
+    }
+    if (Cfg::PushButtonsEnabled)
+    {
+        PushButtons_Begin();
+        require(PushButtons_Start());
+    }
+    if (Cfg::PirEnabled)
+    {
+        Pir_Begin(now);
+        require(Pir_Start());
+    }
+    if (Cfg::LdrEnabled)
+    {
+        Ldr_Begin(now, restored.baseline);
+        require(Ldr_Start());
+    }
+    if (Cfg::WatchdogEnabled)
+        require(Watchdog_Start());
+    else
+        Comm_Checks(Cfg::OledEnabled, Cfg::ImuEnabled);
+
+    if (Cfg::ImuEnabled)
+        require(Imu_Start());
+    if (Cfg::FsmEnabled)
+    {
+        Fsm_Begin(restored);
+        require(Fsm_Start());
+    }
+    if (Cfg::OledEnabled)
+        require(Oled_Start());
+    if (Cfg::BuzzerEnabled)
+    {
+        Buzzer_Begin();
+        startOptional(Buzzer_Start(), "Buzzer");
+    }
+    if (Cfg::RgbEnabled)
+        startOptional(Rgb_Start(), "RGB");
+    if (Cfg::MicrophoneEnabled)
+        startOptional(Microphone_Start(), "Microphone");
+
+#if WIFI_MODULE
+    startOptional(WIFI_Start(), "WiFi");
+#endif
+#if TELEMETRY_ENABLED
+#if MQTT_CLIENT_MODULE
+    if (Cfg::WifiSsid[0])
+        startOptional(MqttClient_Start(), "MQTT");
+#endif
+    if (Cfg::WifiSsid[0])
+        startOptional(Telemetry_Start(), "Telemetry");
+#endif
+    diagnosticsReady = true;
+}
+
+bool SchMgr_DiagnosticsReady() { return diagnosticsReady; }
+
+void SchMgr_PrintMemory()
+{
+    if (!diagnosticsReady)
+        return;
+    Serial.printf("[Memory] heap=%u min_heap=%u dropped_inputs=%u\n",
+                  static_cast<unsigned>(ESP.getFreeHeap()),
+                  static_cast<unsigned>(ESP.getMinFreeHeap()),
+                  static_cast<unsigned>(Comm_DroppedInputs()));
+    if (Cfg::SerialStackDetails)
+        for (unsigned i = 0; i < count; ++i)
+            Serial.printf("[Stack] %s min_free=%u\n", tasks[i].name,
+                          static_cast<unsigned>(uxTaskGetStackHighWaterMark(tasks[i].handle)));
+}
+
+
+FILE: TechQuest-main/src/SchMgr/SchMgr.hpp
+#pragma once
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+bool Sch_Start(const char *name, TaskFunction_t entry, uint32_t stackBytes, unsigned priority, int core);
+void SchMgr_Init();
+void SchMgr_Diagnostics();
+bool SchMgr_DiagnosticsReady();
+void SchMgr_PrintMemory();
+
+
+FILE: TechQuest-main/src/Sensors/IMU/IMU.cpp
+#include "IMU.hpp"
+#include "../../CFG.h"
+#include "../../App/Communication/Communication.hpp"
+#include "../../SchMgr/I2c.hpp"
+#include "../../SchMgr/SchMgr.hpp"
+#include <Wire.h>
+#include <math.h>
+
+namespace
+{
+ImuStatus status;
+uint32_t motionSince;
+bool timing;
+
+bool writeRegister(uint8_t address, uint8_t value)
+{
+    const I2cGuard guard;
+    if (!guard)
+        return false;
+    Wire.beginTransmission(ImuAddress);
+    Wire.write(address);
+    Wire.write(value);
+    return Wire.endTransmission() == 0;
+}
+
+bool readRegisters(uint8_t address, uint8_t *out, uint8_t count)
+{
+    const I2cGuard guard;
+    if (!guard)
+        return false;
+    Wire.beginTransmission(ImuAddress);
+    Wire.write(address);
+    if (Wire.endTransmission(false) || Wire.requestFrom(ImuAddress, count) != count)
+        return false;
+    for (uint8_t i = 0; i < count; ++i)
+        out[i] = Wire.read();
+    return true;
+}
+
+int16_t word(const uint8_t *p)
+{
+    return static_cast<int16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+float magnitude(const uint8_t *p, float units)
+{
+    const float x = word(p), y = word(p + 2), z = word(p + 4);
+    return sqrtf(x * x + y * y + z * z) / units;
+}
+}
+
+bool Imu_Begin()
+{
+    uint8_t id = 0;
+    timing = status.motion = false;
+    status.quiet = false;
+    status.initialized = readRegisters(0x75, &id, 1) && id == 0x68 &&
+        writeRegister(0x6b, 0x01) && // Wake with gyro clock.
+        writeRegister(0x1a, 0x04) && // DLPF setting 4: accelerometer 21 Hz, gyro 20 Hz.
+        writeRegister(0x1b, 0x08) && // Gyroscope +/-500 dps.
+        writeRegister(0x1c, 0x08);   // Accelerometer +/-4 g.
+    status.communicating = false; // Require a successful measurement before declaring recovery.
+    return status.initialized;
+}
+
+void Imu_Update(uint32_t now, bool monitorMotion)
+{
+    if (!monitorMotion)
+        timing = status.motion = false;
+        status.quiet = false;
+    if (!status.initialized)
+        return;
+
+    uint8_t sample[14];
+    status.communicating = readRegisters(0x3b, sample, sizeof(sample));
+    if (!status.communicating)
+    {
+        timing = status.motion = false;
+        return;
+    }
+
+    status.accelG = magnitude(sample, 8192.0f);
+    status.gyroDps = magnitude(sample + 8, 65.5f);
+    const bool moving = fabsf(status.accelG - 1.0f) > Cfg::ImuAccelDeviation ||
+                        status.gyroDps > Cfg::ImuGyroLimit;
+    status.quiet = !moving;
+    if (!monitorMotion || !moving)
+        timing = status.motion = false;
+    else if (!timing)
+    {
+        timing = true;
+        motionSince = now;
+    }
+    else
+        status.motion = now - motionSince >= Cfg::ImuTamperSustainMs;
+}
+
+void Imu_Invalidate()
+{
+    status.initialized = status.communicating = status.motion = status.quiet = timing = false;
+}
+
+ImuStatus Imu_Status() { return status; }
+
+namespace
+{
+void task(void *)
+{
+    uint32_t lastRetry = millis() - 250, lastMovement = 0;
+    unsigned misses = 0;
+    bool movementKnown = false, suppress = false;
+    TickType_t tick = xTaskGetTickCount();
+    for (;;)
+    {
+        const uint32_t now = millis();
+        const auto snapshot = Comm_Read();
+        if (snapshot.moved && (!movementKnown || snapshot.servoMoved != lastMovement))
+        {
+            lastMovement = snapshot.servoMoved;
+            movementKnown = suppress = true;
+        }
+        if (suppress && now - lastMovement >= Cfg::ImuServoIgnoreMs)
+            suppress = false;
+
+        if (!snapshot.sensors.imuAck)
+            Imu_Invalidate();
+        else if (!status.initialized && now - lastRetry >= 250)
+        {
+            lastRetry = now;
+            if (!Imu_Begin())
+                Comm_Fault(Fault::ImuData, true);
+        }
+        else if (status.initialized)
+        {
+            Imu_Update(now, !suppress && snapshot.safe.state != SafeState::UNLOCKED);
+            if (status.communicating)
+            {
+                misses = 0;
+                Comm_Fault(Fault::ImuData, false);
+            }
+            else if (++misses >= 2)
+            {
+                Imu_Invalidate();
+                Comm_Fault(Fault::ImuData, true);
+            }
+        }
+        const auto latest = Comm_Read();
+        // A move or unlock can arrive while the I2C transfer is in flight.
+        const bool motion = status.motion && latest.moved == snapshot.moved &&
+                            latest.servoMoved == snapshot.servoMoved &&
+                            latest.safe.state != SafeState::UNLOCKED;
+        Comm_Fault(Fault::Motion, motion);
+        Comm_Imu(status.initialized && status.communicating, motion, status.quiet);
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(Cfg::ImuIntervalMs));
+    }
+}
+}
+bool Imu_Start() { return Sch_Start("IMU", task, 4096, 5, 1); }
+
+
+FILE: TechQuest-main/src/Sensors/IMU/IMU.hpp
+#pragma once
+#include <stdint.h>
+namespace ImuPins { constexpr uint8_t Interrupt = 23; }
+constexpr uint8_t ImuAddress = 0x68;
+
+struct ImuStatus
+{
+    bool initialized = false;
+    bool communicating = false;
+    float accelG = 0;
+    float gyroDps = 0;
+    bool motion = false;
+    bool quiet = false;
+};
+
+bool Imu_Begin();
+void Imu_Update(uint32_t now, bool monitorMotion);
+void Imu_Invalidate();
+ImuStatus Imu_Status();
+bool Imu_Start();
+
+
+FILE: TechQuest-main/src/Sensors/LDR/LDR.cpp
+#include "LDR.hpp"
+#include "../../CFG.h"
+#include "../../App/Communication/Communication.hpp"
+#include "../../SchMgr/SchMgr.hpp"
+#include "../../Watchdog/Watchdog.hpp"
+#include <Arduino.h>
+
+namespace
+{
+LdrFilter filter;
+
+void task(void *)
+{
+    uint32_t session = 0;
+    TickType_t tick = xTaskGetTickCount();
+    for (;;)
+    {
+        const uint32_t next = Comm_LdrSession();
+        if (next != session)
+        {
+            session = next;
+            filter.arm(session != 0);
+        }
+        filter.sample(analogRead(LdrPins::Analog), millis());
+        const LdrView view = {filter.source(), static_cast<int16_t>(filter.average()),
+                              static_cast<int16_t>(filter.baseline()), session, filter.qualified(),
+                              filter.lineHealthy(), filter.lineFault()};
+        Comm_Ldr(view);
+        // A short confirmed fault must survive recovery before the watchdog's next bus poll.
+        Watchdog_ObserveAdc(view.fault);
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(Cfg::LdrIntervalMs));
+    }
+}
+}
+
+void Ldr_Begin(uint32_t, int storedBaseline)
+{
+    pinMode(LdrPins::Analog, INPUT);
+    analogReadResolution(12);
+    analogSetPinAttenuation(LdrPins::Analog, ADC_11db);
+    filter.setFallbacks(storedBaseline, Cfg::DefaultLdrBaseline);
+}
+bool Ldr_Start() { return Sch_Start("LDR", task, 2304, 5, 1); }
+
+
+FILE: TechQuest-main/src/Sensors/LDR/LDR.hpp
+#pragma once
+#include <stdint.h>
+#include "../../App/Types.hpp"
+namespace LdrPins { constexpr uint8_t Analog = 34; }
+
+class LdrFilter
+{
+public:
+    static bool validBaseline(int baseline);
+    void sample(uint16_t raw, uint32_t now);
+    void setFallbacks(int stored, int configured);
+    void arm(bool enabled);
+    bool lineFault() const;
+    bool lineHealthy() const;
+    bool qualifying() const { return timing; }
+    bool qualified() const { return passed; }
+    int average() const;
+    int baseline() const { return reference; }
+    BaselineSource source() const { return origin; }
+
+private:
+    void calibrate(uint16_t raw, bool valid);
+    int storedBaseline = -1;
+    int defaultBaseline = -1;
+    int reference = -1;
+    BaselineSource origin = BaselineSource::Calibrating;
+    uint32_t sum = 0, squares = 0, rolling = 0, highSince = 0;
+    uint16_t samples[8] = {};
+    uint8_t index = 0, filled = 0, bad = 0, good = 0, count = 0, attempts = 0;
+    bool calibrationClean = true, armed = false, timing = false, passed = false;
+};
+
+void Ldr_Begin(uint32_t now, int storedBaseline);
+bool Ldr_Start();
+
+
+FILE: TechQuest-main/src/Sensors/LDR/LdrFilter.cpp
+#include "LDR.hpp"
+#include "../../CFG.h"
+
+bool LdrFilter::validBaseline(int baseline)
+{
+    return baseline >= Cfg::LdrBaselineMin && baseline <= Cfg::LdrBaselineMax &&
+           baseline + Cfg::LdrMargin < Cfg::AdcFaultHigh &&
+           baseline + Cfg::LdrMargin - Cfg::LdrHysteresis > Cfg::AdcFaultLow;
+}
+
+void LdrFilter::setFallbacks(int stored, int configured)
+{
+    storedBaseline = stored;
+    defaultBaseline = configured;
+}
+
+void LdrFilter::calibrate(uint16_t raw, bool valid)
+{
+    sum += raw;
+    squares += static_cast<uint32_t>(raw) * raw;
+    calibrationClean &= valid;
+    if (++count < Cfg::LdrCalibrationSamples)
+        return;
+
+    const int mean = (sum + count / 2) / count;
+    const uint64_t varianceNumerator = static_cast<uint64_t>(squares) * count -
+                                       static_cast<uint64_t>(sum) * sum;
+    const uint32_t spreadLimit = Cfg::LdrMaxSpread * count;
+    if (calibrationClean && validBaseline(mean) &&
+        varianceNumerator < static_cast<uint64_t>(spreadLimit) * spreadLimit)
+    {
+        reference = mean;
+        origin = BaselineSource::Live;
+    }
+    else if (++attempts == Cfg::LdrCalibrationAttempts)
+    {
+        if (validBaseline(storedBaseline))
+        {
+            reference = storedBaseline;
+            origin = BaselineSource::Stored;
+        }
+        else if (validBaseline(defaultBaseline))
+        {
+            reference = defaultBaseline;
+            origin = BaselineSource::Default;
+        }
+        else
+            origin = BaselineSource::Missing;
+    }
+    sum = squares = count = 0;
+    calibrationClean = true;
+}
+
+void LdrFilter::sample(uint16_t raw, uint32_t now)
+{
+    static_assert(Cfg::LdrAverageSamples == sizeof(samples) / sizeof(samples[0]));
+    const bool valid = raw >= Cfg::AdcFaultLow && raw <= Cfg::AdcFaultHigh;
+    if (origin == BaselineSource::Calibrating)
+        calibrate(raw, valid);
+
+    if (!valid)
+    {
+        if (bad < Cfg::AdcFaultSamples)
+            ++bad;
+        good = 0;
+        rolling = filled = index = 0;
+        timing = passed = false;
+        return;
+    }
+    // Keep a confirmed line fault active until three good raw samples follow it.
+    if (good < Cfg::AdcFaultSamples)
+        ++good;
+    if (bad < Cfg::AdcFaultSamples || good == Cfg::AdcFaultSamples)
+        bad = 0;
+
+    if (filled == Cfg::LdrAverageSamples)
+        rolling -= samples[index];
+    else
+        ++filled;
+    samples[index] = raw;
+    rolling += raw;
+    index = (index + 1) % Cfg::LdrAverageSamples;
+
+    if (!armed || reference < 0 || lineFault() || filled < Cfg::LdrAverageSamples)
+        return;
+
+    const int high = reference + Cfg::LdrMargin;
+    const int light = average();
+    if (passed)
+    {
+        if (light < high - Cfg::LdrHysteresis)
+            passed = timing = false;
+        return;
+    }
+    if (light <= high)
+    {
+        timing = false; // The full initial qualification must be above the high threshold.
+        return;
+    }
+    if (!timing)
+    {
+        timing = true;
+        highSince = now;
+    }
+    else if (now - highSince >= Cfg::LdrQualificationMs)
+        passed = true;
+}
+
+void LdrFilter::arm(bool enabled)
+{
+    armed = enabled;
+    timing = passed = false;
+}
+
+bool LdrFilter::lineFault() const { return bad >= Cfg::AdcFaultSamples; }
+bool LdrFilter::lineHealthy() const { return good >= Cfg::AdcFaultSamples && !lineFault(); }
+int LdrFilter::average() const { return filled ? static_cast<int>(rolling / filled) : -1; }
+
+
+FILE: TechQuest-main/src/Sensors/Microphone/Microphone.cpp
+#include "Microphone.hpp"
+#include "../../SchMgr/SchMgr.hpp"
+#include <Arduino.h>
+#include <atomic>
+
+namespace
+{
+std::atomic<uint32_t> sample{0};
+void task(void *)
+{
+    Microphone_Begin();
+    TickType_t tick = xTaskGetTickCount();
+    for (;;)
+    {
+        sample.store(analogRead(MicrophonePins::Analog) |
+                     ((digitalRead(MicrophonePins::Digital) == HIGH) ? 0x1000U : 0U));
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(50));
+    }
+}
+}
+
+void Microphone_Begin()
+{
+    pinMode(MicrophonePins::Analog, INPUT);
+    pinMode(MicrophonePins::Digital, INPUT);
+    analogReadResolution(12);
+    analogSetPinAttenuation(MicrophonePins::Analog, ADC_11db);
+}
+
+MicrophoneReading Microphone_Read()
+{
+    const auto value = sample.load();
+    return {static_cast<uint16_t>(value & 0xfff), bool(value & 0x1000)};
+}
+bool Microphone_Start() { return Sch_Start("Microphone", task, 2304, 1, 0); }
+
+
+FILE: TechQuest-main/src/Sensors/Microphone/Microphone.hpp
+#pragma once
+#include <stdint.h>
+namespace MicrophonePins
+{
+constexpr uint8_t Analog = 33;
+constexpr uint8_t Digital = 35;
+}
+struct MicrophoneReading { uint16_t analog; bool digital; };
+void Microphone_Begin();
+bool Microphone_Start();
+MicrophoneReading Microphone_Read();
+
+
+FILE: TechQuest-main/src/Sensors/PIR/PIR.cpp
+#include "PIR.hpp"
+#include "../../CFG.h"
+#include "../../App/Communication/Communication.hpp"
+#include "../../SchMgr/SchMgr.hpp"
+#include <Arduino.h>
+
+namespace
+{
+uint32_t boot, lastHigh;
+bool warming = true;
+bool present;
+}
+
+void Pir_Begin(uint32_t now)
+{
+    pinMode(PirPins::Out, INPUT);
+    boot = now;
+}
+
+void Pir_Update(uint32_t now)
+{
+    if (warming)
+    {
+        if (now - boot < Cfg::PirWarmupMs)
+            return;
+        warming = false;
+    }
+    if (digitalRead(PirPins::Out) == HIGH)
+    {
+        lastHigh = now;
+        present = true;
+    }
+    if (present && now - lastHigh >= Cfg::PirPresenceMs)
+        present = false;
+}
+
+bool Pir_Warming(uint32_t now)
+{
+    return warming && now - boot < Cfg::PirWarmupMs;
+}
+
+bool Pir_Present(uint32_t now)
+{
+    return present && now - lastHigh < Cfg::PirPresenceMs;
+}
+
+namespace
+{
+void task(void *)
+{
+    TickType_t tick = xTaskGetTickCount();
+    for (;;)
+    {
+        const uint32_t now = millis();
+        Pir_Update(now);
+        Comm_Pir(Pir_Present(now), Pir_Warming(now));
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(Cfg::PirIntervalMs));
+    }
+}
+}
+bool Pir_Start() { return Sch_Start("PIR", task, 2048, 5, 1); }
+
+
+FILE: TechQuest-main/src/Sensors/PIR/PIR.hpp
+#pragma once
+#include <stdint.h>
+
+namespace PirPins { constexpr uint8_t Out = 36; }
+
+void Pir_Begin(uint32_t now);
+bool Pir_Start();
+void Pir_Update(uint32_t now);
+bool Pir_Warming(uint32_t now);
+bool Pir_Present(uint32_t now);
+
+
+FILE: TechQuest-main/src/Telemetry/Telemetry.cpp
+#include "Telemetry.hpp"
+#include "../CFG.h"
+
+#if TELEMETRY_ENABLED
+#include "../App/Communication/Communication.hpp"
+#include "../MqttClient/MqttClient.hpp"
+#include "../SchMgr/SchMgr.hpp"
+#include "../WIFI/WIFI.hpp"
+#include <Arduino.h>
+#include <atomic>
+#if HTTP_TELEMETRY_MODULE
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <freertos/queue.h>
+#include <time.h>
+#endif
+
+void Telemetry_Topic(char *topic, size_t capacity)
+{
+    snprintf(topic, capacity, "techquest2026/smartsafe/team-%02u/status",
+             static_cast<unsigned>(Cfg::TEAM_NUMBER));
+}
+
+namespace
+{
+std::atomic<uint32_t> lastQueued{0};
+std::atomic<HttpsStatus> httpsStatus{HttpsStatus::Disabled};
+std::atomic<int> httpCode{0};
+#if HTTP_TELEMETRY_MODULE
+struct HttpRequest { TelemetryPacket packet; uint32_t offeredAt; };
+QueueHandle_t httpPending;
+
+bool publishHttp(char *json)
+{
+    if (time(nullptr) < 1700000000)
+    {
+        httpsStatus.store(HttpsStatus::WaitingForClock);
+        return false;
+    }
+
+    WiFiClientSecure connection;
+    connection.setCACert(Cfg::HttpRootCa);
+    connection.setHandshakeTimeout(5);
+    HTTPClient http;
+    http.setConnectTimeout(2000);
+    http.setTimeout(2000);
+    char url[sizeof(Cfg::HttpBaseUrl) + 4];
+    snprintf(url, sizeof(url), "%s%u", Cfg::HttpBaseUrl, static_cast<unsigned>(Cfg::TEAM_NUMBER));
+    if (!http.begin(connection, url))
+    {
+        httpCode.store(0);
+        httpsStatus.store(HttpsStatus::Failed);
+        return false;
+    }
+    http.addHeader("Content-Type", "application/json");
+    const int status = http.POST(reinterpret_cast<uint8_t *>(json), strlen(json));
+    http.end();
+    const bool sent = status >= 200 && status < 300;
+    httpCode.store(status);
+    httpsStatus.store(sent ? HttpsStatus::Sent : HttpsStatus::Failed);
+    return sent;
+}
+
+void httpTask(void *)
+{
+    configTime(0, 0, "pool.ntp.org");
+    uint32_t lastAttempt = millis() - 500, delivered = 0;
+    for (;;)
+    {
+        HttpRequest request;
+        const uint32_t now = millis();
+        if (xQueuePeek(httpPending, &request, 0) == pdTRUE &&
+            request.packet.sequence != delivered && WIFI_Connected() &&
+            now - request.offeredAt >= (MQTT_CLIENT_MODULE ? 350U : 0U) &&
+            now - lastAttempt >= 500)
+        {
+            const bool mqttDelivered =
+#if MQTT_CLIENT_MODULE
+                MqttClient_Delivered(request.packet.sequence);
+#else
+                false;
+#endif
+            if (mqttDelivered)
+                delivered = request.packet.sequence;
+            else
+            {
+                lastAttempt = now;
+                if (publishHttp(request.packet.json))
+                    delivered = request.packet.sequence;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+#endif
+
+const char *publicState(const Snapshot &status)
+{
+    if (status.safety.latched || status.safe.state == SafeState::TAMPER_ALARM)
+        return "TAMPER_ALARM";
+    if (status.safe.state == SafeState::UNLOCKED && status.angle == Cfg::ServoUnlockAngle &&
+        status.safety.unlock)
+        return "UNLOCKED";
+    return "LOCKED";
+}
+
+void task(void *)
+{
+    Comm_Listen(Worker::Telemetry);
+    char topic[48];
+    Telemetry_Topic(topic, sizeof(topic));
+    TelemetryPacket packet{};
+    Snapshot prior;
+    uint32_t periodic = millis() - Cfg::TelemetryPeriodMs;
+    for (;;)
+    {
+        const uint32_t now = millis();
+        const auto snap = Comm_Read();
+        const bool due = now - periodic >= Cfg::TelemetryPeriodMs;
+        const bool changed = snap.safe.state != prior.safe.state || snap.angle != prior.angle ||
+            snap.safe.attempts != prior.safe.attempts || snap.safe.lockout != prior.safe.lockout ||
+            snap.safety.latched != prior.safety.latched || snap.safety.active != prior.safety.active;
+        if (due || changed)
+        {
+            if (due)
+                periodic += ((now - periodic) / Cfg::TelemetryPeriodMs) * Cfg::TelemetryPeriodMs;
+            if (++packet.sequence == 0)
+                ++packet.sequence;
+            snprintf(packet.json, sizeof(packet.json),
+                "{\"safe_state\":\"%s\",\"tamper_alert\":%s,\"failed_attempts\":%u,"
+                "\"ambient_sensor_value\":%d,\"servo_angle\":%d,\"topic\":\"%s\"}",
+                publicState(snap),
+                (snap.safety.latched || snap.safe.state == SafeState::TAMPER_ALARM) ? "true" : "false",
+                static_cast<unsigned>(snap.safe.attempts), snap.sensors.ldr.average, snap.angle, topic);
+            bool queued = false;
+#if MQTT_CLIENT_MODULE
+            queued = MqttClient_Offer(packet);
+#endif
+#if HTTP_TELEMETRY_MODULE
+            if (httpPending)
+            {
+                const HttpRequest request = {packet, now};
+                queued = (xQueueOverwrite(httpPending, &request) == pdTRUE) || queued;
+            }
+#endif
+            if (queued)
+                lastQueued.store(packet.sequence);
+            prior = snap;
+        }
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+    }
+}
+}
+bool Telemetry_Start()
+{
+#if HTTP_TELEMETRY_MODULE
+    if (Cfg::HttpRootCa[0])
+    {
+        httpPending = xQueueCreate(1, sizeof(HttpRequest));
+        httpsStatus.store(HttpsStatus::Standby);
+        if (!httpPending || !Sch_Start("HTTPS", httpTask, 8192, 2, 0))
+        {
+            httpPending = nullptr;
+            httpsStatus.store(HttpsStatus::Failed);
+            Serial.println("HTTPS FALLBACK TASK FAILED");
+        }
+    }
+    else
+        httpsStatus.store(HttpsStatus::NoCa);
+#endif
+    return Sch_Start("Telemetry", task, 4096, 2, 0);
+}
+TelemetryStatus Telemetry_Status()
+{
+    return {lastQueued.load(), httpsStatus.load(), httpCode.load()};
+}
+#endif
+
+
+FILE: TechQuest-main/src/Telemetry/Telemetry.hpp
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+void Telemetry_Topic(char *topic, size_t capacity);
+bool Telemetry_Start();
+enum class HttpsStatus : uint8_t { Disabled, NoCa, WaitingForClock, Standby, Sent, Failed };
+struct TelemetryStatus
+{
+    uint32_t lastQueued;
+    HttpsStatus https;
+    int httpCode;
+};
+TelemetryStatus Telemetry_Status();
+
+
+FILE: TechQuest-main/src/WIFI/WIFI.cpp
+#include "WIFI.hpp"
+#include "../CFG.h"
+
+#if WIFI_MODULE
+#include "../SchMgr/SchMgr.hpp"
+#include <WiFi.h>
+
+namespace
+{
+void task(void *)
+{
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(Cfg::WifiSsid, Cfg::WifiPassword);
+    uint32_t last = millis();
+    for (;;)
+    {
+        const uint32_t now = millis();
+        if (!WIFI_Connected() && now - last >= Cfg::ReconnectMs)
+        {
+            last = now;
+            WiFi.reconnect();
+        }
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+}
+}
+bool WIFI_Start() { return !Cfg::WifiSsid[0] || Sch_Start("WiFi", task, 4096, 2, 0); }
+bool WIFI_Connected() { return Cfg::WifiSsid[0] && WiFi.status() == WL_CONNECTED; }
+#endif
+
+
+FILE: TechQuest-main/src/WIFI/WIFI.hpp
+#pragma once
+bool WIFI_Start();
+bool WIFI_Connected();
+
+
+FILE: TechQuest-main/src/Watchdog/Watchdog.cpp
+#include "Watchdog.hpp"
+#include "../CFG.h"
+#include "../App/Communication/Communication.hpp"
+#include "../SchMgr/SchMgr.hpp"
+#include "../Oled/Oled.hpp"
+#include "../SchMgr/I2c.hpp"
+#include "../Sensors/IMU/IMU.hpp"
+#include <Arduino.h>
+
+namespace
+{
+WatchStatus status;
+}
+
+void DeviceWatch::sample(bool responded)
+{
+    ack = responded;
+    if (responded)
+        misses = 0;
+    else if (misses < Cfg::I2cFaultChecks)
+        ++misses;
+}
+bool DeviceWatch::fault() const { return misses >= Cfg::I2cFaultChecks; }
+
+void Watchdog_ObserveAdc(bool fault)
+{
+    Comm_Fault(Fault::Adc, fault);
+}
+
+namespace
+{
+void pollBus()
+{
+    if (Cfg::OledEnabled)
+        status.oled.sample(I2c_Probe(OledAddress));
+    if (Cfg::ImuEnabled)
+        status.imu.sample(I2c_Probe(ImuAddress));
+}
+
+void task(void *)
+{
+    TickType_t tick = xTaskGetTickCount();
+    uint32_t lastRestart = millis() - 1000;
+    for (;;)
+    {
+        const uint32_t now = millis();
+        pollBus();
+        Comm_Fault(Fault::Oled, status.oled.fault());
+        Comm_Fault(Fault::Imu, status.imu.fault());
+        Comm_Checks(status.oled.healthy(), status.imu.healthy());
+        const bool bothFailed = status.oled.fault() && status.imu.fault();
+        if ((bothFailed || (Comm_Read().safety.active & static_cast<uint16_t>(Fault::Bus))) &&
+            now - lastRestart >= 1000)
+        {
+            lastRestart = now;
+            Comm_Fault(Fault::Bus, !I2c_Restart());
+        }
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(Cfg::WatchdogIntervalMs));
+    }
+}
+}
+bool Watchdog_Start() { return Sch_Start("Watchdog", task, 3072, 7, 1); }
+
+
+FILE: TechQuest-main/src/Watchdog/Watchdog.hpp
+#pragma once
+#include <stdint.h>
+
+class DeviceWatch
+{
+public:
+    void sample(bool responded);
+    bool healthy() const { return ack && misses == 0; }
+    bool fault() const;
+private:
+    uint8_t misses = 0;
+    bool ack = false;
+};
+
+struct WatchStatus
+{
+    DeviceWatch oled;
+    DeviceWatch imu;
+};
+
+void Watchdog_ObserveAdc(bool fault);
+bool Watchdog_Start();
+
+
+FILE: TechQuest-main/src/eepromMgr/Storage/Storage.cpp
+#include "Storage.hpp"
+#include "../../CFG.h"
+#include "../../App/Communication/Communication.hpp"
+#include "../../SchMgr/SchMgr.hpp"
+#include "../../Sensors/LDR/LDR.hpp"
+#include <freertos/queue.h>
+#include <nvs.h>
+#include <atomic>
+
+namespace
+{
+constexpr char Key[] = "safe-v2";
+constexpr char LegacyKey[] = "security";
+constexpr uint32_t Marker = 0xa7000000;
+constexpr uint16_t NoBaseline = 0x0fff;
+nvs_handle_t handle;
+QueueHandle_t requests, replies;
+Security stored, requested;
+std::atomic<uint32_t> issued{0}, committed{0};
+uint32_t persisted;
+bool failed;
+
+struct Request { Security record; uint32_t sequence; };
+
+uint32_t pack(const Security &record)
+{
+    return Marker | (static_cast<uint32_t>(record.attempts) << 16) |
+           (record.alarm ? 0x8000U : 0U) | (record.lockout ? 0x4000U : 0U) |
+           (record.baseline < 0 ? NoBaseline : static_cast<uint16_t>(record.baseline));
+}
+bool decode(uint32_t data, Security &record)
+{
+    if ((data & 0xff003000U) != Marker)
+        return false;
+    record.attempts = (data >> 16) & 0xff;
+    record.alarm = data & 0x8000U;
+    record.lockout = data & 0x4000U;
+    const uint16_t baseline = data & NoBaseline;
+    record.baseline = baseline == NoBaseline ? -1 : baseline;
+    return record.attempts <= Cfg::MaxFailedAttempts &&
+           record.lockout == (record.attempts == Cfg::MaxFailedAttempts) &&
+           (record.baseline == -1 || LdrFilter::validBaseline(record.baseline));
+}
+bool write(const Security &record)
+{
+    return nvs_set_u32(handle, Key, pack(record)) == ESP_OK && nvs_commit(handle) == ESP_OK;
+}
+bool restore(Security &record)
+{
+    uint32_t data;
+    const auto result = nvs_get_u32(handle, Key, &data);
+    if (result == ESP_OK)
+        return decode(data, record);
+    if (result != ESP_ERR_NVS_NOT_FOUND)
+        return false;
+
+    uint16_t legacy;
+    const auto old = nvs_get_u16(handle, LegacyKey, &legacy);
+    if (old == ESP_OK)
+    {
+        const uint8_t lock = (legacy >> 2) & 3;
+        if ((legacy & 0xf3U) != 0x51U || lock > 2)
+            return false;
+        const unsigned count = legacy >> 8;
+        record.lockout = lock == 1 || count >= Cfg::MaxFailedAttempts;
+        record.attempts = record.lockout ? Cfg::MaxFailedAttempts : count;
+        record.alarm = lock == 2;
+    }
+    else if (old != ESP_ERR_NVS_NOT_FOUND)
+        return false;
+
+    return write(record);
+}
+void task(void *)
+{
+    bool healthy = true;
+    Request request;
+    for (;;)
+    {
+        xQueueReceive(requests, &request, portMAX_DELAY);
+        if (healthy && !(request.record == stored))
+        {
+            healthy = write(request.record);
+            if (healthy)
+                stored = request.record;
+        }
+        if (healthy)
+        {
+            xQueueOverwrite(replies, &request.sequence);
+            committed.store(request.sequence);
+        }
+        else
+            Comm_Fault(Fault::Storage, true);
+        Comm_Wake(Worker::Fsm);
+    }
+}
+}
+
+bool Storage_Begin(Security &restored)
+{
+    if (nvs_open(Cfg::StorageNamespace, NVS_READWRITE, &handle) != ESP_OK ||
+        !restore(restored))
+        return false;
+    requests = xQueueCreate(1, sizeof(Request));
+    replies = xQueueCreate(1, sizeof(uint32_t));
+    requested = stored = restored;
+    return requests && replies;
+}
+bool Storage_Start() { return Sch_Start("Storage", task, 4096, 3, 0); }
+
+bool Storage_Offer(const Security &record)
+{
+    if (record == requested)
+        return true;
+    if (failed || !requests)
+        return false;
+    const Request request = {record, ++issued};
+    if (xQueueOverwrite(requests, &request) != pdTRUE)
+    {
+        failed = true;
+        return false;
+    }
+    requested = record;
+    return true;
+}
+bool Storage_Ready()
+{
+    if (!replies || failed)
+        return false;
+    xQueueReceive(replies, &persisted, 0);
+    return issued == persisted;
+}
+bool Storage_WritePending() { return issued.load() != committed.load(); }
+
+
+FILE: TechQuest-main/src/eepromMgr/Storage/Storage.hpp
+#pragma once
+#include "../../App/Types.hpp"
+
+bool Storage_Begin(Security &restored);
+bool Storage_Start();
+bool Storage_Offer(const Security &record);
+bool Storage_Ready();
+bool Storage_WritePending();
+
+
+FILE: TechQuest-main/tests/SecurityTests.cpp
+// Host tests. This test PIN is never compiled into the firmware.
+#include "../src/App/FSM/FSM.hpp"
+#include "../src/Sensors/LDR/LDR.hpp"
+#include "../src/CFG.h"
+#include <cassert>
+#include <cstdio>
+#include <initializer_list>
+
+namespace
+{
+constexpr char FixturePin[] = "0429";
+static_assert(Cfg::decimal(FixturePin, 4) && !Cfg::decimal("12x4", 4) &&
+              !Cfg::decimal("123", 4));
+constexpr FsmConditions ready = {true, true, true, true, false};
+
+Sound drive(SafeFsm &fsm, uint32_t &now, Input input, int8_t detents = 0)
+{
+    ++now;
+    return fsm.step(now, ready, {input, detents, now, now}, FixturePin);
+}
+void type(SafeFsm &fsm, uint32_t &now, const char *pin)
+{
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        drive(fsm, now, Input::Encoder, 1 + pin[i] - '0');
+        if (i != 3)
+            drive(fsm, now, Input::Right);
+    }
+}
+void pinAndRelock()
+{
+    SafeFsm fsm;
+    uint32_t now = 10;
+    fsm.begin(now, {});
+    auto conditions = ready;
+    conditions.present = false;
+    fsm.step(now, conditions, {}, FixturePin);
+    assert(fsm.view().state == SafeState::IDLE);
+    drive(fsm, now, Input::None);
+    assert(fsm.view().state == SafeState::PIN_ENTRY);
+    assert(drive(fsm, now, Input::Ok) == Sound::Error && fsm.record().attempts == 0);
+    drive(fsm, now, Input::Left);
+    assert(fsm.view().cursor == 0);
+    drive(fsm, now, Input::Encoder, -1);
+    drive(fsm, now, Input::Right);
+    assert(fsm.view().mask == 1 && fsm.view().cursor == 1);
+    drive(fsm, now, Input::LeftHold);
+    assert(fsm.view().mask == 0 && fsm.view().cursor == 0);
+    type(fsm, now, FixturePin);
+    drive(fsm, now, Input::Right);
+    assert(fsm.view().cursor == 3 && fsm.view().mask == 15);
+    assert(fsm.view().state == SafeState::PIN_ENTRY);
+    drive(fsm, now, Input::Ok);
+    assert(fsm.view().state == SafeState::AMBIENT_CHECK && fsm.ldrSession() != 0);
+    conditions = ready;
+    conditions.qualified = true;
+    conditions.storageReady = false;
+    fsm.step(++now, conditions, {}, FixturePin);
+    assert(fsm.view().state == SafeState::AMBIENT_CHECK);
+    conditions.storageReady = true;
+    assert(fsm.step(++now, conditions, {}, FixturePin) == Sound::Success);
+    assert(fsm.view().state == SafeState::UNLOCKED && fsm.ldrSession() == 0);
+    drive(fsm, now, Input::Ok);
+    assert(fsm.view().state == SafeState::IDLE);
+
+    drive(fsm, now, Input::None);
+    type(fsm, now, FixturePin);
+    drive(fsm, now, Input::Ok);
+    fsm.step(++now, conditions, {}, FixturePin);
+    fsm.step(now + Cfg::UnlockDurationMs, conditions, {}, FixturePin);
+    assert(fsm.view().state == SafeState::IDLE);
+}
+void failuresAndRecovery()
+{
+    SafeFsm fsm;
+    uint32_t now = UINT32_MAX - 8000;
+    fsm.begin(now, {});
+    drive(fsm, now, Input::None);
+    drive(fsm, now, Input::Encoder, 1);
+    now += Cfg::PinInactivityMs;
+    drive(fsm, now, Input::None);
+    assert(fsm.view().mask == 0 && fsm.record().attempts == 0);
+    type(fsm, now, FixturePin);
+    drive(fsm, now, Input::Ok);
+    auto conditions = ready;
+    conditions.present = false;
+    fsm.step(++now, conditions, {}, FixturePin);
+    assert(fsm.view().state == SafeState::IDLE && fsm.record().attempts == 0);
+    drive(fsm, now, Input::None);
+    type(fsm, now, FixturePin);
+    drive(fsm, now, Input::Ok);
+    now += Cfg::AmbientTimeoutMs;
+    assert(drive(fsm, now, Input::None) == Sound::Error);
+    assert(fsm.record().attempts == 1);
+    for (unsigned count = 2; count <= 3; ++count)
+    {
+        type(fsm, now, "0000");
+        drive(fsm, now, Input::Ok);
+        assert(fsm.record().attempts == count);
+    }
+    assert(fsm.view().state == SafeState::LOCKOUT && fsm.record().lockout);
+    SafeFsm reboot;
+    reboot.begin(++now, fsm.record());
+    reboot.fault(++now);
+    conditions = ready;
+    conditions.qualified = true;
+    reboot.step(now + Cfg::LockoutDurationMs, conditions, {}, FixturePin);
+    assert(reboot.view().state == SafeState::TAMPER_ALARM && reboot.record().lockout);
+    now += Cfg::LockoutDurationMs + 1;
+    reboot.recover(now);
+    reboot.step(now + Cfg::LockoutDurationMs - 1, conditions, {}, FixturePin);
+    assert(reboot.record().lockout);
+    reboot.step(now + Cfg::LockoutDurationMs, conditions, {}, FixturePin);
+    assert(reboot.view().state == SafeState::LOCKOUT && !reboot.record().lockout);
+    conditions.storageReady = false;
+    reboot.step(now + Cfg::LockoutDurationMs + 1, conditions, {}, FixturePin);
+    assert(reboot.view().state == SafeState::LOCKOUT);
+    conditions.storageReady = true;
+    reboot.step(now + Cfg::LockoutDurationMs + 2, conditions, {}, FixturePin);
+    assert(reboot.view().state == SafeState::IDLE && reboot.record().attempts == 0);
+}
+void light()
+{
+    LdrFilter filter;
+    uint32_t now = UINT32_MAX - 600;
+    const auto sample = [&](unsigned value) { filter.sample(value, now += Cfg::LdrIntervalMs); };
+    for (unsigned i = 0; i < 50; ++i)
+        sample(1000);
+    assert(filter.source() == BaselineSource::Live && filter.baseline() == 1000);
+    filter.arm(true);
+    for (unsigned i = 0; i < 8; ++i)
+        sample(1650);
+    assert(filter.qualifying() && !filter.qualified());
+    for (unsigned i = 0; i < 24; ++i)
+        sample(1650);
+    assert(!filter.qualified());
+    sample(1650);
+    assert(filter.qualified());
+    for (unsigned i = 0; i < 8; ++i)
+        sample(1500);
+    assert(filter.qualified());
+    filter.arm(true);
+    assert(!filter.qualified());
+    sample(0);
+    sample(4095);
+    assert(!filter.lineFault());
+    sample(0);
+    assert(filter.lineFault() && !filter.qualified());
+    for (unsigned i = 0; i < 3; ++i)
+        sample(1000);
+    assert(!filter.lineFault() && filter.lineHealthy());
+}
+void calibrationFallbacks()
+{
+    for (const auto expected : {BaselineSource::Stored, BaselineSource::Default,
+                                BaselineSource::Missing})
+    {
+        LdrFilter ldr;
+        ldr.setFallbacks(expected == BaselineSource::Stored ? 1200 : -1,
+                         expected == BaselineSource::Default ? 1400 : -1);
+        for (unsigned i = 0; i < 150; ++i)
+            ldr.sample(i % 2 ? 2000 : 800, i * 20);
+        assert(ldr.source() == expected);
+    }
+    assert(!LdrFilter::validBaseline(3800)); // The configured margin must fit below the rail.
+}
+}
+
+int main()
+{
+    pinAndRelock();
+    failuresAndRecovery();
+    light();
+    calibrationFallbacks();
+    std::puts("PASS PIN-01, FSM-01, LOCKOUT-01, LDR-01, LDR-02");
+}

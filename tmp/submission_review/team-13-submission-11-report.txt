@@ -1,0 +1,189 @@
+PAGE 1
+Smart IoT Multi-Factor Safe Lock: Technical 
+Report
+TechQuest Competition 2026, Team 13
+1. Project Overview
+The project is an open-frame cyber-physical safe built around an ESP32. Unlocking needs
+two independent factors: a 4-button PIN sequence, then an analog light-sensor condition.
+The firmware supervises its own sensors and locks the safe if a wire is cut, the unit is hit,
+or the PIN is guessed wrong three times. State survives power loss through the ESP32
+flash (NVS), and live telemetry goes to the TechQuest portal over MQTT.
+2. Pin Mapping
+I2C addresses: OLED 0x3C, MPU6050 0x68.
+Function Component ESP32
+pin
+Notes
+PIN key 1
+(Blue)
+Push button GPIO25 INPUT_PULLUP, 50 ms software
+debounce
+PIN key 2
+(Gray)
+Push button GPIO26 INPUT_PULLUP
+PIN key 3
+(Black)
+Push button GPIO27 INPUT_PULLUP
+Ambient light LDR divider GPIO34 ADC1, safe to use with Wi-Fi
+Latch
+actuator
+SG90 servo signal GPIO18 0° locked, 90° unlocked (calibrated
+physical angles)
+Audio
+feedback
+HW-508 buzzer GPIO19 Driven with tone() at different
+frequencies
+I2C SDA MPU6050 + SSD1306
+OLED
+GPIO21 Shared bus
+I2C SCL MPU6050 + SSD1306
+OLED
+GPIO22 Shared bus
+1 / 51 / 7
+
+PAGE 2
+3. Component Selection and Justification
+Design rules applied against the decoy categories in the rulebook: no ADC2 pins, no 5 V-
+only I2C modules, a positional (not continuous) servo, and buzzer sounds that are
+distinguishable from each other.
+4. Finite State Machine
+The whole firmware is non-blocking and runs on millis() timers. There is no delay() in
+the main loop.
+Component Why it was chosen
+ESP32 (ESP-32S) Built-in Wi-Fi for MQTT, 3.3 V logic, flash memory
+for NVS persistence
+LDR on GPIO34 (ADC1) ADC2 pins conflict with Wi-Fi on the ESP32, so the
+analog factor uses an ADC1 pin
+MPU6050 (I2C) 3.3 V I2C accelerometer used for shock detection
+and as an I2C wire-cut probe
+SSD1306 0.96" OLED (I2C) Shows masked PIN progress, lock state and alarm
+countdown; also acts as a second I2C wire-cut
+probe
+SG90 positional servo Deterministic 0° / 90° latch position (a continuous-
+rotation servo cannot hold a position)
+HW-508 buzzer Driven at several frequencies to give distinct tones
+for key press, error and alarm
+3 push buttons Simple digital credential stage with software
+debounce
+State Meaning Moves to
+LOCKED Servo at 0°, waiting for input KEY_ENTRY on first key press
+KEY_ENTRY PIN being typed, shown as * *
+_ _
+ANALOG_REQ on correct PIN (1-3-
+2-1); LOCKED on a wrong PIN or
+after 15 s idle; TAMPER_ALARM on
+the third wrong PIN
+ANALOG_REQ Second factor: cover the LDR
+(reading above 1500)
+UNLOCKED when covered;
+LOCKED after 15 s
+2 / 52 / 7
+
+PAGE 3
+Multi-factor sequence
+1. Factor 1: digital credential. Four button presses (Blue, Black, Gray, Blue) with a 50 ms
+debounce.
+2. Factor 2: environmental condition. The LDR must read above 1500 (sensor covered)
+while in ANALOG_REQ.
+3. Only after both factors does the servo move to 90°.
+5. Fault Defense and Tamper Lockout
+The sensors are polled every 70 ms, well inside the 500 ms requirement.
+On any trigger the firmware immediately:
+moves the servo to 0° (fail-secure lock),
+disables the buttons,
+starts an alternating two-tone buzzer alarm,
+starts a 30 s lockout shown on the OLED,
+publishes tamper_alert: true to the portal.
+State Meaning Moves to
+UNLOCKED Servo at 90° LOCKED on any key press
+TAMPER_ALARM 30 s lockout LOCKED after the lockout ends, if
+all sensors are healthy
+Trigger Detection method
+I2C wire cut Wire.endTransmission() NACK on the MPU6050
+(0x68) or the OLED (0x3C), or a failed read from
+the MPU6050
+LDR wire cut ADC reading at the extreme low or high end of the
+range (open or shorted line)
+Shock / vibration Total acceleration from the MPU6050 above 1.85 g
+(±2 g range)
+Wrong PIN Three wrong PIN attempts in a row
+3 / 53 / 7
+
+PAGE 4
+When the 30 s end, the firmware re-checks the MPU6050, the OLED and the LDR. If any of
+them is still faulty, the lockout is extended in 1 s steps, so a cut wire cannot be waited out.
+The servo is ignored by the shock detector for 1 s after every movement, which prevents
+false alarms from the servo's own vibration.
+6. Power-Loss Recovery (NVS)
+The firmware uses Preferences.h (ESP32 NVS flash) to store the following keys:
+The state is written on every state change, and the remaining lockout time is written once
+per second during an alarm.
+At boot, the firmware reads these values before it moves the servo:
+If the safe was UNLOCKED, it comes back UNLOCKED with the servo at 90°, without
+closing and reopening.
+If an alarm was active, it comes back in TAMPER_ALARM with the servo at 0° and the
+remaining lockout time continues, so cutting the power does not bypass the lock.
+After a recovery, the first published telemetry packet carries the extra field "event":
+"NVS_RECOVERY".
+7. IoT Telemetry
+Broker: broker.hivemq.com:1883
+Topic: techquest2026/smartsafe/team-13/status
+Publish rate: every 3 s, plus an immediate packet on every state change.
+Wi-Fi reconnect is retried every 5 s and MQTT reconnect every 2.5 s, both without
+blocking the loop.
+Example payload:
+Key Content
+state Current safe state
+fails Failed PIN attempts
+tamper Tamper flag
+reason Tamper reason
+rem_ms Remaining lockout time in ms
+4 / 54 / 7
+
+PAGE 5
+{
+  "safe_state": "LOCKED",
+  "tamper_alert": false,
+  "failed_attempts": 0,
+  "ambient_sensor_value": 742,
+  "servo_angle": 0
+}
+safe_state takes the values LOCKED, KEY_ENTRY, ANALOG_REQ, UNLOCKED or
+TAMPER_ALARM.
+8. Servo and Power Handling
+The SG90 is powered from the 5 V rail and only its signal wire is connected to the 3.3 V
+GPIO.
+The servo is detached 900 ms after each move, which removes idle current and jitter.
+The buzzer is held silent while the servo is moving, so the two never draw current at
+the same moment, which avoids brownout resets.
+9. Verification Procedure
+1. Enter 1-3-2-1, cover the LDR and check that the servo goes from 0° to 90° and the
+OLED shows UNLOCKED.
+2. Enter three wrong PINs and check the 30 s lockout, the closed servo and the disabled
+buttons.
+3. Pull the SDA or SCL wire and check that the alarm starts in under 500 ms.
+4. Pull the LDR wire and check the same response.
+5. Shake the board hard and check the shock alarm.
+6. Unplug the USB while the safe is UNLOCKED, wait 3 s and re-plug. The safe must
+return to UNLOCKED.
+7. Unplug the USB during an alarm and re-plug. The alarm must resume.
+8. Watch the topic on the HiveMQ web client and on the portal's live status check for
+team 13.
+5 / 55 / 7
+
+PAGE 6
+10. Live Portal Verification (Team 13)
+Screenshots of the TechQuest portal's live status check for team 13. The portal reports
+"CONNECTED — Live Telemetry Received" on topic techquest2026/smartsafe/team-13/status.
+LOCKED
+State LOCKED, servo at 0°, tamper false, 0 failed attempts, LDR 497 (uncovered). Last update
+3:04:33 PM.
+UNLOCKED
+After the correct PIN and the covered LDR (2411 > 1500): state UNLOCKED, servo at 90°. Last
+update 3:04:51 PM.
+ 6 / 7
+
+PAGE 7
+TAMPER_ALARM
+After three wrong PINs: state TAMPER_ALARM, tamper true, 3 failed attempts, servo back at 0°. Last
+update 3:05:31 PM.
+7 / 7

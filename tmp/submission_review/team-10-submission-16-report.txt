@@ -1,0 +1,82 @@
+Documntation draft 
+
+
+
+ctreate_pin ()
+Update-pin()
+Verify_pin ()
+
+Wire_cut-detection-function(){
+If wire cut detected {
+Lockout_function()
+Alert the IoT side 
+Buzzer full sound 
+}
+
+
+Lockout_function(){
+If doe is not locked : lock it 
+Start a timer 
+User cant do any thing until the timer finishes }
+
+
+IOT_confermation{
+Wait for the hot confirmation 
+Set a timer 
+If timer exceeded return sales}
+
+pir_detecte_motion_function(){
+Read the pir sensor 
+if some one is in a x distance 
+return true }
+else {
+return false}
+}
+
+
+Main {
+
+Set up {
+create_pin()}
+
+}
+
+Loop {
+Wire_cut-detection-function()
+
+ If ( wrong_pin_counter >= the allow attempts){
+Lockout_function()} 
+
+
+
+user_input = Take user input
+if (verify_pin (user_input)) {\\ the input is correct  
+if ( pir_detecte_motion_function ){
+IOT_confermation ()
+if confirmed {
+Servo (90) }
+Else {
+Contnuioe \\ to the beginning of the loop }
+}
+else { 
+alarm the Iot 
+Lockout_function()
+}
+}
+Else {
+Wrong_pin_counter ++;
+Notify IOT
+}
+
+If (close_door_button is clicked )
+servo(0)
+}
+
+} 
+
+
+
+Finiaite state machine 
+
+
+

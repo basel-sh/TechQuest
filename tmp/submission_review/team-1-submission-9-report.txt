@@ -1,0 +1,128 @@
+PAGE 1
++5 V (USB VBUS, servo rail)
++3.3 V (board regulator: OLED, MPU6050, LDR divider)
+GND (single common ground, star point at the board)
+ESP32 DEVKIT V1
+30-pin · 3.3 V logic · dual core
+GPIO21 SDA
+GPIO22 SCL
+GPIO34 ADC1_CH6
+GPIO18 PWM 50 Hz
+GPIO26 TONE
+GPIO32/33/25/27
+GPIO23 TILT
+3V3 · 5V · GND
+SSD1306 OLED 128x64
+addr 0x3C (probed at boot)
+SDA 21 · SCL 22 · 3V3 · GND
+MPU6050
+addr 0x68 · shares the bus
+4.7 kΩ pull-ups to 3V3
+LDR + 10 kΩ divider
+node to GPIO34, 0 to 4095
+3V3 - LDR - node - 10k - GND
+SG90 servo latch
+0° locked · 90° open · 1°/20 ms
+signal 18 · +5 V · GND
+passive buzzer · 100 Ω series
+4 PANEL BUTTONS
+B1 GPIO32 = digit 1
+B2 GPIO33 = digit 2
+B3 GPIO25 = digit 3
+B4 GPIO27 = clear
+each button to GND, INPUT_PULLUP
+no external resistors
+TILT SWITCH
+GPIO23 to GND · active HIGH · 300 ms
+USB 5 V (bench supply)
+feeds VBUS and the 3V3 LDO
+470 to 1000 µF across servo rail
+470-1000 µF
+across the servo rail
+signal lines are logic-level only. The servo is the single high-current load and never draws through the 3.3 V regulator.
+READING THE RAILS
+Orange is the 5 V rail: USB VBUS, the servo supply and the buzzer. Teal is the 3.3
+V rail from the board regulator, feeding the OLED, the MPU6050 and the LDR
+divider. Black is signal. The single thick ground line is the star point at the board.
+WHY THE CAPACITOR
+The SG90 can pull about 700 mA at stall. Across a bench USB cable that dip
+browns out the ESP32 and looks like a crash. A 470 to 1000 uF electrolytic across
+the servo's own 5 V and ground absorbs the step, and the 1 degree per 20 ms
+ramp keeps the peak current low.
+WHAT IS SUPERVISED
+Three wires can be cut without changing a reading: the I2C pair and the LDR
+node. Each is checked on a ﬁxed cadence (100 ms ping, every analog sample)
+and each has a written detection path that ﬁnishes inside the 500 ms contract on
+sheet 14 of the dossier.
+TRIAXIS · SMART SAFE · TECHQUEST 2026 · ENGINEERING DIAGRAM
+Wiring and power architecture
+One 5 V rail from USB, one 3.3 V rail from the board regulator, one common ground. The servo is the only load that can move the rail, so it gets its own bulk capacitance. Signal lines
+are logic-level only.
+DWG TQ-2026-SAFE
+REV B  ·  10 DEC 2026
+SHEET 1 / 2
+TRIAXIS · SMART SAFE · TECHQUEST 2026 DWG TQ-2026-SAFE · REV B · SHEET 1 / 2
+PAGE 2
+ESP-WROOM-32
+ESP32
+DEVKIT V1
+30 pin
+USB
+INPUTS
+LDR / light condition
+analog · 12-bit · attenuated 11 dB GPIO34
+Panel buttons · 4
+B1 digit 1 · B2 digit 2 · B3 digit 3
+B4 clear (wipes the entry, never judged)
+to GND, INPUT_PULLUP, 25 ms debounce
+all four on non-strapping pins
+GPIO32
+GPIO33
+GPIO25
+GPIO27
+Tilt / case switch
+digital · active HIGH · 300 ms confirm GPIO23
+BUS AND OUTPUTS
+I2C bus · 2 devices
+SSD1306 OLED at 0x3C (display)
+MPU6050 at 0x68 (motion)
+pinged every 100 ms, fault after 2 misses
+Wire.setTimeOut(50) so a dead bus cannot hang
+OLED address is probed at boot, 0x3C or 0x3D
+GPIO21
+GPIO22
+SG90 latch servo
+50 Hz · 500 to 2400 µs · 1° per 20 ms
+target 0° locked, 90° open, ramped not stepped
+GPIO18
+Passive buzzer
+tone() / noTone() · four cue patterns
+key 1.2 kHz · accept chord · reject · fault
+GPIO26
+RESERVED / NOT USED
+0, 2, 5, 12, 15 are strapping pins, avoided
+ADC2 pins stay free, they die when Wi-Fi is up
+6, 7, 8, 9, 10, 11 are the flash bus on the module
+surprise task pin is chosen on the day, see sheet 22
+LEGEND
+digital input to the MCU
+analog or PWM signal
+shared I2C bus
+PIN ASSIGNMENT USED BY THE FIRMWARE
+SIGNAL GPIO DIRECTION NOTES
+OLED SDA 21 bidirectional SSD1306 at 0x3C, address probed with a 0x3D fallback at boot
+OLED SCL 22 output shared bus with the MPU6050, 4.7 kOhm pull-ups on both modules
+MPU6050 SDA/SCL 21 / 22 bidirectional address 0x68, pinged every 100 ms as the second supervised device
+LDR divider 34 analog in ADC1 channel 6, 12 bit, 11 dB attenuation, bands 500-1000 / 1000-1500 / 1500-2100, 4095 open wire
+Servo signal 18 PWM out 50 Hz, 500 us at 0 degrees and 2400 us at 90 degrees, 1 degree per 20 ms
+Buzzer 26 PWM out passive buzzer driven by a cue table, 100 Ohm series resistor
+Button 1 / 2 / 3 32 / 33 / 25 digital in INPUT_PULLUP, active LOW, 25 ms debounce, digits 1 to 3
+Button 4 (clear) 27 digital in INPUT_PULLUP, wipes the entry without judging it
+Tilt switch 23 digital in active HIGH when ﬂipped, LOW upright, conﬁrmed after 300 ms at that level
+TRIAXIS · SMART SAFE · TECHQUEST 2026 · ENGINEERING DIAGRAM
+Signal map and pin assignment
+Every wire the ﬁrmware depends on, in the order it appears in the pin map. ADC1 only, because ADC2 is unavailable while Wi-Fi is on.
+DWG TQ-2026-SAFE
+REV B  ·  10 DEC 2026
+SHEET 2 / 2
+TRIAXIS · SMART SAFE · TECHQUEST 2026 DWG TQ-2026-SAFE · REV B · SHEET 2 / 2

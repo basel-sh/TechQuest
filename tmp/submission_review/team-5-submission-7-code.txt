@@ -1,0 +1,326 @@
+
+FILE: firmware_code/SmartSafe_No_Flame.ino
+#include <Arduino.h>
+#include <Wire.h>
+#include <initializer_list>
+#include <string.h>
+#include <Preferences.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ESP32Servo.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+// Same wiring as the original sketch.
+constexpr int PUSH_PIN=18, CONFIRM_PIN=19, STATE_PIN=23;
+constexpr int BUZZER_PIN=26, SDA_PIN=21, SCL_PIN=22;
+constexpr int SHOCK_PIN=14;
+constexpr int RED_LED=32, BLUE_LED=33, GREEN_LED=13;
+constexpr int SERVO_PIN=25, LDR_PIN=34;
+constexpr bool COMMON_ANODE=false;
+constexpr bool SHOCK_ACTIVE_LOW=true;
+constexpr int LIGHT_THRESHOLD=2000, HYSTERESIS=150;
+constexpr bool BRIGHT_TO_UNLOCK=false;
+constexpr int LOCK_ANGLE=0, UNLOCK_ANGLE=90;
+constexpr uint32_t ALARM_MS=30000;
+
+// Fill in the lab Wi-Fi credentials locally; do not share them in submissions.
+const char* WIFI_SSID="Yossef's iPhone";
+const char* WIFI_PASS="Yy298200";
+const char* MQTT_HOST="broker.hivemq.com";
+const char* MQTT_TOPIC="techquest2026/smartsafe/team-05/status";
+const char* PASSWORD="000";
+
+Adafruit_SSD1306 display(128,64,&Wire,-1);
+Servo servo;
+Preferences prefs;
+WiFiClient wifi;
+PubSubClient mqtt(wifi);
+
+enum State : uint8_t { LOCKED, AUTHENTICATED, UNLOCKED, ALARM };
+State state=LOCKED;
+bool persist(State s);
+void setState(State next);
+bool oledOK=false, nvsOK=false, lightOK=false;
+uint8_t oledAddr=0;
+uint8_t failures=0, digits=0, selected=0, railCount=0;
+char entered[4]={};
+const char* reason="NONE";
+int ambient=0, shockValue=0, angle=0, target=0;
+uint32_t alarmStart=0, lastSensor=0, lastBus=0, lastUI=0, lastServo=0, lastDebug=0;
+int lastTone=-1;
+volatile bool shockPulse=false;
+portMUX_TYPE eventMux=portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE telemetryMux=portMUX_INITIALIZER_UNLOCKED;
+struct Telemetry {
+  State state;
+  uint8_t failures;
+  int ambient, angle, shock;
+  uint32_t recoveryId;
+  bool unlockedByMFA;
+};
+Telemetry snapshot={LOCKED,0,0,0,0,0,false};
+uint32_t recoveryId=0;
+bool unlockedByMFA=false;
+
+void IRAM_ATTR shockISR(){
+  portENTER_CRITICAL_ISR(&eventMux); shockPulse=true; portEXIT_CRITICAL_ISR(&eventMux);
+}
+
+struct Button { int pin; bool raw; bool stable; uint32_t changed; };
+bool pressed(Button &b);
+Button push={PUSH_PIN,HIGH,HIGH,0}, confirm={CONFIRM_PIN,HIGH,HIGH,0}, action={STATE_PIN,HIGH,HIGH,0};
+bool pressed(Button &b){
+  bool r=digitalRead(b.pin); uint32_t now=millis();
+  if(r!=b.raw){ b.raw=r; b.changed=now; }
+  if(r!=b.stable && now-b.changed>=40){ b.stable=r; return r==LOW; }
+  return false;
+}
+bool ping(uint8_t address){
+  if(!address) return false;
+  Wire.beginTransmission(address);
+  return Wire.endTransmission()==0;
+}
+bool initOLED(){
+  const uint8_t addresses[]={0x3C,0x3D};
+  for(uint8_t a:addresses){
+    if(!ping(a)) continue;
+    if(display.begin(SSD1306_SWITCHCAPVCC,a,true,false)){
+      oledAddr=a;
+      display.clearDisplay();
+      display.setTextColor(SSD1306_WHITE);
+      display.setTextSize(1);
+      display.setCursor(0,0);
+      display.println("SMART SAFE");
+      display.println("OLED READY");
+      display.display();
+      Serial.printf("[OLED] initialized 0x%02X\n",a);
+      return true;
+    }
+  }
+  Serial.println("[OLED] NOT FOUND / initialization failed");
+  return false;
+}
+void led(int pin,bool on){ digitalWrite(pin,(on!=COMMON_ANODE)?HIGH:LOW); }
+void updateLED(){
+  led(RED_LED,state==LOCKED || (state==ALARM && (millis()/250)%2==0));
+  led(GREEN_LED,state==UNLOCKED);
+  led(BLUE_LED,state==AUTHENTICATED);
+}
+void resetPIN(){ digits=0; selected=0; memset(entered,0,sizeof entered); }
+
+// Persist lock state and failure counter in one NVS value.
+// AUTHENTICATED is intentionally restored as LOCKED, not partially authenticated.
+bool persist(State s){
+  if(!nvsOK) return false;
+  uint32_t v=0x53410000UL | ((uint32_t)failures<<8) | (uint8_t)(s==AUTHENTICATED?LOCKED:s);
+  return prefs.putUInt("record",v)==sizeof(v);
+}
+void setAlarm(const char* why){
+  if(state==ALARM) return;
+  state=ALARM; reason=why; alarmStart=millis();
+  target=angle=LOCK_ANGLE; servo.write(LOCK_ANGLE);
+  resetPIN(); lastTone=-1; unlockedByMFA=false;
+  if(!persist(ALARM)) Serial.println("[NVS] alarm save failed");
+  Serial.printf("[ALARM] %s\n",why);
+}
+void setState(State next){
+  if(!persist(next)){ setAlarm("NVS WRITE ERROR"); return; }
+  state=next; reason="NONE";
+  target=next==UNLOCKED?UNLOCK_ANGLE:LOCK_ANGLE;
+  if(next!=UNLOCKED) unlockedByMFA=false;
+}
+void checkBus(){
+  if(!ping(oledAddr)){
+    oledOK=false;
+    setAlarm("OLED I2C FAULT");
+  } else if(!oledOK) oledOK=initOLED();
+
+}
+void readSensors(){
+  ambient=analogRead(LDR_PIN);
+  if(ambient<LIGHT_THRESHOLD-HYSTERESIS) lightOK=false;
+  else if(ambient>LIGHT_THRESHOLD+HYSTERESIS) lightOK=true;
+  if(ambient<10 || ambient>4085){
+    if(railCount<2) railCount++;
+  } else railCount=0;
+  if(railCount>=2) setAlarm("LDR WIRE FAULT");
+
+  bool sp;
+  portENTER_CRITICAL(&eventMux);
+  sp=shockPulse; shockPulse=false;
+  portEXIT_CRITICAL(&eventMux);
+  bool shock=sp || digitalRead(SHOCK_PIN)==(SHOCK_ACTIVE_LOW?LOW:HIGH);
+  shockValue=shock?1:0;
+  if(shock) setAlarm("DOOR SHOCK");
+
+
+}
+bool faultsClear(){
+  if(!oledOK || !nvsOK || railCount!=0) return false;
+  if(digitalRead(SHOCK_PIN)==(SHOCK_ACTIVE_LOW?LOW:HIGH)) return false;
+  return true;
+}
+void handleAlarm(){
+  uint32_t elapsed=millis()-alarmStart;
+  int frequency=(elapsed/250)%2?1800:2600;
+  if(lastTone!=frequency){ tone(BUZZER_PIN,frequency); lastTone=frequency; }
+  if(elapsed>=ALARM_MS && faultsClear()){
+    failures=0;
+    if(!persist(LOCKED)) return;
+    noTone(BUZZER_PIN); digitalWrite(BUZZER_PIN,LOW); lastTone=-1; state=LOCKED; reason="NONE"; resetPIN();
+    Serial.println("[ALARM] timeout complete");
+  }
+}
+void handleButtons(){
+  bool p=pressed(push), c=pressed(confirm);
+  if(state==ALARM) return;
+  if(state==LOCKED){
+    if(p){ selected=(selected+1)%10; Serial.printf("[PIN] Selected digit: %u\n",(unsigned)selected); }
+    if(c){
+      entered[digits++]='0'+selected; selected=0;
+      Serial.printf("[PIN] Confirmed %u/3 digits\n",(unsigned)digits);
+      if(digits==3){
+        if(strcmp(entered,PASSWORD)==0){
+          failures=0; setState(AUTHENTICATED);
+          if(state!=ALARM) Serial.println("[PIN] Correct");
+        } else {
+          failures++;
+          if(failures>=3) setAlarm("3 WRONG PINS");
+          else if(!persist(LOCKED)) setAlarm("NVS WRITE ERROR");
+          else Serial.println("[PIN] Incorrect");
+        }
+        resetPIN();
+      }
+    }
+  } else if(state==AUTHENTICATED && c){
+    if(lightOK==BRIGHT_TO_UNLOCK){
+      setState(UNLOCKED);
+      if(state==UNLOCKED){ unlockedByMFA=true; Serial.println("[SAFE] Unlocked"); }
+    } else Serial.println("[LIGHT] Unlock blocked");
+  } else if(state==UNLOCKED && c){
+    setState(LOCKED); resetPIN();
+  }
+}
+void drawOLED(){
+  if(!oledOK || !ping(oledAddr)) return;
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0,0);
+  if(state==ALARM){
+    display.println("TAMPER ALARM!");
+    display.println(reason);
+    uint32_t e=millis()-alarmStart;
+    display.printf("Lockout: %lus\n",(unsigned long)(e>=ALARM_MS?0:(ALARM_MS-e+999)/1000));
+    if(e>=ALARM_MS) display.println("Check sensors");
+  } else if(state==LOCKED){
+    display.println("ENTER PIN");
+    for(int i=0;i<3;i++) display.print(i<digits?"* ":"_ ");
+    display.println();
+    display.printf("Select: %u\n",selected);
+    display.println("PUSH / CONFIRM");
+    display.printf("Failed: %u/3\n",failures);
+  } else if(state==AUTHENTICATED){
+    display.println("PIN CORRECT");
+    display.printf("Light: %d\n",ambient);
+    display.println(lightOK==BRIGHT_TO_UNLOCK?"Press STATE":"Light blocked");
+  } else {
+    display.println("UNLOCKED");
+    display.println("Press STATE to lock");
+  }
+  display.display();
+}
+void captureTelemetry(){
+  portENTER_CRITICAL(&telemetryMux);
+  snapshot={state,failures,ambient,angle,shockValue,recoveryId,unlockedByMFA};
+  portEXIT_CRITICAL(&telemetryMux);
+}
+void networkTask(void*){
+  WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true); WiFi.begin(WIFI_SSID,WIFI_PASS);
+  mqtt.setServer(MQTT_HOST,1883); mqtt.setBufferSize(512); mqtt.setSocketTimeout(3);
+  char id[40]; snprintf(id,sizeof id,"smartsafe-%06X",(unsigned)(ESP.getEfuseMac()&0xFFFFFF));
+  uint32_t retry=0,lastPub=0,lastRecovery=0;
+  for(;;){
+    uint32_t now=millis();
+    if(WiFi.status()==WL_CONNECTED){
+      if(!mqtt.connected() && now-retry>=5000){ retry=now; mqtt.connect(id); }
+      if(mqtt.connected()){
+        mqtt.loop();
+        Telemetry t;
+        portENTER_CRITICAL(&telemetryMux); t=snapshot; portEXIT_CRITICAL(&telemetryMux);
+        bool recovered=t.recoveryId!=lastRecovery;
+        if(recovered || now-lastPub>=500){
+          char payload[350];
+          const char* s=t.state==ALARM?"TAMPER_ALARM":t.state==UNLOCKED?"UNLOCKED":"LOCKED";
+          int n=snprintf(payload,sizeof payload,
+            "{\"safe_state\":\"%s\",\"tamper_alert\":%s,\"failed_attempts\":%u,\"ambient_sensor_value\":%d,\"servo_angle\":%d,\"shock_sensor_value\":%d,\"last_unlock_method\":\"%s\",\"recovery_event\":%s}",
+            s,t.state==ALARM?"true":"false",(unsigned)t.failures,t.ambient,t.angle,t.shock,t.unlockedByMFA?"MULTI_FACTOR":"NONE",recovered?"true":"false");
+          if(n>0 && n<(int)sizeof payload && mqtt.publish(MQTT_TOPIC,(const uint8_t*)payload,(unsigned)n,true)){
+            lastRecovery=t.recoveryId; lastPub=now;
+          }
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+void setup(){
+  Serial.begin(115200);
+  for(int p:{PUSH_PIN,CONFIRM_PIN,STATE_PIN,SHOCK_PIN}) pinMode(p,INPUT);
+  for(int p:{RED_LED,GREEN_LED,BLUE_LED,BUZZER_PIN}) pinMode(p,OUTPUT);
+  digitalWrite(BUZZER_PIN,LOW);
+  analogReadResolution(12);
+  analogSetPinAttenuation(LDR_PIN,ADC_11db);
+  servo.setPeriodHertz(10); servo.attach(SERVO_PIN,500,2400); servo.write(LOCK_ANGLE);
+  nvsOK=prefs.begin("safe-lock",false);
+  uint32_t stored=nvsOK?prefs.getUInt("record",0):0;
+  State saved=LOCKED;
+  if((stored&0xFFFF0000UL)==0x53410000UL){
+    failures=(stored>>8)&0xFF;
+    uint8_t old=stored&0xFF;
+    if(old==ALARM || old==UNLOCKED) saved=(State)old;
+  } else if(nvsOK){
+    // Migrate the old sketch's lockout and attempts without silently clearing them.
+    failures=prefs.getUChar("failures",0);
+    if(prefs.getBool("lockout",false) || failures>=3) saved=ALARM;
+  }
+  Wire.begin(SDA_PIN,SCL_PIN); Wire.setClock(100000); Wire.setTimeOut(20);
+  for(uint8_t a=1;a<127;a++) if(ping(a)) Serial.printf("[I2C] 0x%02X\n",a);
+  oledOK=initOLED();
+  attachInterrupt(digitalPinToInterrupt(SHOCK_PIN),shockISR,SHOCK_ACTIVE_LOW?FALLING:RISING);
+  if(!nvsOK || !oledOK) setAlarm(!nvsOK?"NVS ERROR":"OLED INIT ERROR");
+  else if(saved==ALARM) { setAlarm("RECOVERED LOCKOUT"); recoveryId++; }
+  else if(saved==UNLOCKED){
+    // Restore only if present sensor checks do not report a fault.
+    readSensors();
+    if(state!=ALARM){ state=UNLOCKED; target=angle=UNLOCK_ANGLE; servo.write(angle); unlockedByMFA=true; recoveryId++; }
+  }
+  captureTelemetry();
+  xTaskCreatePinnedToCore(networkTask,"network",8192,nullptr,1,nullptr,0);
+}
+void loop(){
+  uint32_t now=millis();
+  if(now-lastBus>=100){
+    lastBus=now;
+    if(!oledAddr && !oledOK) oledOK=initOLED();
+    checkBus();
+  }
+  if(now-lastSensor>=20){ lastSensor=now; readSensors(); }
+  handleButtons();
+  if(state==ALARM) handleAlarm();
+  else if(now-lastServo>=12){
+    lastServo=now;
+    if(angle!=target){ angle+=constrain(target-angle,-2,2); servo.write(angle); }
+  }
+  if(now-lastUI>=200){
+    lastUI=now; updateLED(); drawOLED();
+  }
+  if(now-lastDebug>=500){
+    lastDebug=now;
+    Serial.printf("[DIAG] OLED=%d state=%d LDR=%d SHOCK=%d servo=%d\n",
+      oledOK,state,ambient,digitalRead(SHOCK_PIN),angle);
+  }
+  captureTelemetry();
+  delay(1);
+}

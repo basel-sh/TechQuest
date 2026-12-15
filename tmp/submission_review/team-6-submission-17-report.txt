@@ -1,0 +1,148 @@
+PAGE 1
+TECHQUEST 2026  |  TEAM 06
+Page 1
+ TECHNICAL REPORT & ENGINEERING
+ DESIGN
+ Smart IoT Multi-Factor Safe Lock
+TECHQUEST COMPETITION 2026 | TEAM 06
+Prepared as a technical design and implementation report from the supplied Team 06 firmware and official competition
+documents.
+
+PAGE 2
+TECHQUEST 2026  |  TEAM 06
+Page 2
+Executive Summary
+This report documents the design and firmware structure of Team 06’s Smart IoT Multi-Factor Safe Lock prototype for
+TechQuest Competition 2026. The system is built around an ESP32-S microcontroller and combines sequential
+button-based credential entry, an analog light-sensor condition, servo-controlled locking, motion/tamper monitoring, local
+OLED feedback, non-volatile state storage, and MQTT telemetry.
+The report is based on the supplied Team 06 firmware archive, the official TechQuest Competition 2026 Rulebook, and the
+Student Portal & MQTT Telemetry Guide. It describes the implementation visible in the submitted source files and
+separately identifies compliance items that require correction or physical verification. No live hardware test results are
+claimed in this document.
+1. Project Objectives and Competition Context
+The project objective is to implement an open-frame cyber-physical safe whose access decision depends on more than
+one factor. The official competition brief requires a digital credential stage followed by an independent analog sensor
+condition, a fail-secure servo response, local status feedback, and live cloud telemetry.
+The competition also evaluates non-blocking state-machine behavior, component selection, fault detection, submission
+deliverables, and the ability of each team member to explain the assigned subsystem. Team 06 is identified throughout this
+report as the submitting team.
+2. System Architecture
+The ESP32-S is the central controller. It coordinates three pushbuttons, an LDR analog input, an MPU6050 motion sensor,
+an SSD1306 OLED display, a servo latch, and an acoustic buzzer. A separate telemetry task manages Wi-Fi connectivity
+and publishes JSON status messages to the HiveMQ public MQTT broker.
+The firmware is organized into separate modules: SafeFSM for application states and supervision; Button for debounced
+input; LdrSensor for ADC sampling and threshold hysteresis; Mpu6050 for motion measurement; ServoLatch for controlled
+actuator movement; Buzzer for feedback and alarm patterns; OledUi for local status; VaultStorage for Preferences-based
+persistence; and Telemetry for MQTT publishing.
+3. Engineering Block Diagram
+The following diagram shows the logical relationships between the controller, sensors, user interface, actuator, alarm, and
+cloud telemetry path. It is a functional architecture diagram rather than a verified physical wiring schematic. Confirm the
+actual breadboard connections and power distribution against the assembled prototype before submission.
+4. Hardware Interface and Pin Assignment
+Pin assignments below are taken directly from the supplied Team 06 Config.h file. The table documents configured signal
+interfaces; it does not assert unprovided details such as exact LDR divider resistance, servo supply wiring, or breadboard
+rail layout.
+5. Firmware Design and Operating Sequence
+The application is implemented as a finite-state-machine style controller. The principal states are LOCKED, KEY_ENTRY,
+ANALOG_REQ, UNLOCKED, ACCESS_DENIED, and TAMPER_ALARM. The main loop calls the update routine
+repeatedly; button handling, state processing, servo updates, buzzer updates, display refresh, and periodic telemetry are
+scheduled without long delay calls in the main control flow.
+Access sequence: (1) the user enters a two-symbol credential using UP and DOWN; (2) ENTER checks the credential; (3)
+a valid credential advances the system to ANALOG_REQ; (4) the LDR condition must remain satisfied for the configured
+hold interval; (5) the servo target is changed to 90 degrees and the state becomes UNLOCKED. Pressing ENTER while
+unlocked commands the servo back to 0 degrees.
+An incorrect credential increments the failed-attempt counter. After three failures, the controller enters TAMPER_ALARM.
+The alarm state also responds to configured sensor and bus fault conditions. The servo is commanded to the locked
+
+PAGE 3
+TECHQUEST 2026  |  TEAM 06
+Page 3
+position and an acoustic alarm pattern is activated.
+6. Sensor Processing and Fault Supervision
+The LDR is sampled four times per reading and averaged. The firmware uses 12-bit ADC resolution and a hysteresis band
+with configured thresholds of 2200 and 1800. In the current configuration, a brighter reading is treated as the unlock
+condition and must remain active for 500 ms. ADC values below 10 or above 4085 are treated as out-of-range fault
+indications; three consecutive fault observations trigger the tamper response.
+The MPU6050 is initialized over I²C and its acceleration vector magnitude is calculated from the three accelerometer axes.
+A magnitude above the configured 1.85 g threshold triggers a shock/tamper event. Repeated unsuccessful MPU reads
+also trigger a fault response.
+The OLED is probed periodically on the I²C bus. Repeated probe failures mark the display as unavailable and trigger a
+tamper fault. The firmware therefore supervises the MPU6050 and OLED communication paths as well as the LDR analog
+range.
+7. Actuation, User Interface, and Persistent Storage
+The servo is attached to GPIO 18 and commanded between 0 degrees (locked) and 90 degrees (unlocked). Normal
+movement is stepped in increments of three degrees with a minimum update interval of 15 ms. On a tamper event, the
+firmware uses an immediate command to the locked angle.
+The SSD1306 OLED uses I²C address 0x3C and displays the current safe state, Wi-Fi and MQTT indicators, masked PIN
+progress, failed attempts, LDR reading, servo angle, and remaining alarm time. The buzzer on GPIO 19 provides button
+feedback, access feedback, and distinct alarm patterns.
+The supplied VaultStorage.cpp currently opens the Preferences namespace named 'vault'. It stores safe state,
+failed-attempt count, and tamper flag so selected state can be restored after reboot.
+8. IoT Connectivity and Portal Telemetry
+Team 06’s configured MQTT topic is techquest2026/smartsafe/team-06/status. The configured broker is
+broker.hivemq.com on TCP port 1883. The telemetry task connects the ESP32 to Wi-Fi, reconnects when required, and
+publishes JSON fields for safe_state, tamper_alert, failed_attempts, ambient_sensor_value, and servo_angle. An event
+field may also be included when an event is available.
+The firmware queues snapshots from the control logic and sends them from a separate FreeRTOS task. It also publishes a
+periodic status update approximately every three seconds. The official student guide instructs teams to verify reception
+using the portal’s Live Cloud IoT Safe Telemetry Dashboard and the Check Live Status control with team number 6.
+The official guide also documents a direct HTTP POST alternative at /api/telemetry/6 if MQTT port 1883 is blocked. The
+reviewed Team 06 firmware does not currently implement this HTTP fallback.
+9. Firmware Configuration Summary
+Configured credential sequence: UP followed by DOWN, then ENTER to submit. The configured light threshold is 2200
+with hysteresis reset at 1800; the condition hold time is 500 ms. The failed-attempt limit is three, the entry timeout is 10
+seconds, the analog-stage timeout is 20 seconds, and the configured tamper alarm duration is 30 seconds.
+The Wi-Fi SSID and password are intentionally omitted from this report for security. Network credentials should remain in a
+private local configuration file and should not be included in public submissions or screenshots.
+10. Compliance Review and Items Requiring Attention
+The supplied source code provides a substantial implementation of the core safe behavior, but the following differences
+from the official competition specification should be addressed before claiming full compliance:
+ The rulebook specifies the Preferences NVS namespace 'ois-vault-nvs'; the reviewed VaultStorage.cpp uses 'vault'.
+Update the namespace if the official autograder requirement remains applicable.
+
+PAGE 4
+TECHQUEST 2026  |  TEAM 06
+Page 4
+ The rulebook specifies a default MQTT client ID of 'techquest-vault-994'. The current telemetry task generates a
+randomized client ID in the form 'TechQuest-Team06-XXXX'. Confirm whether the fixed ID is mandatory for the current
+portal validator and update accordingly if required.
+ The rulebook specifies the calibration-token declaration OIS_CALIBRATION_TOKEN with the value
+OIS-EME-TRAP-2026. This declaration was not found in the reviewed Team 06 source archive. Confirm the organizer’s
+current validation requirements and add the declaration only as required by the official firmware specification.
+ The official brief calls for live wire-cut detection of I²C and ADC sensor lines. The reviewed code probes the OLED and
+checks MPU6050 read failures, and it checks LDR ADC values against configured bounds. Bench-test each required
+disconnect scenario and confirm detection within the specified 500 ms response time.
+ The official portal guide documents HTTP POST as a fallback when TCP port 1883 is blocked. The reviewed firmware
+contains MQTT publishing but no direct HTTP fallback.
+ The official competition requires physical hardware demonstration and a live portal telemetry screenshot. These results
+must be captured from the actual assembled prototype; they cannot be inferred from source-code inspection.
+11. Test and Verification Plan
+Before final submission, Team 06 should perform and record the following bench tests:
+1. Power-on test: confirm the ESP32 boots, the OLED initializes, the servo starts in the locked position, and the initial
+telemetry message is published.
+2. Credential test: verify the correct UP–DOWN sequence advances to the analog stage and incorrect sequences
+increment the failed-attempt counter.
+3. Analog test: verify the LDR threshold and 500 ms hold condition using measured ADC readings; verify the timeout
+returns the system to a locked state.
+4. Actuator test: verify repeatable 0-degree and 90-degree movement without ESP32 brownout or unintended reset.
+5. Tamper test: verify shock detection, three failed attempts, LDR line fault, MPU6050 communication loss, and OLED I²C
+disconnection produce the intended fail-secure response.
+6. Connectivity test: verify Wi-Fi and MQTT indicators, subscribe to the exact Team 06 topic, and confirm that the portal
+reports live telemetry for team number 6.
+7. Recovery test: verify behavior after power cycling during locked, unlocked, and alarm conditions, including the stored
+Preferences data.
+Record actual outcomes, measured response times, photographs, and any deviations in the final competition evidence
+package.
+12. Conclusion
+Team 06’s firmware is structured around an ESP32-based multi-factor safe concept with a sequential digital credential,
+analog light condition, servo latch, local display, acoustic feedback, sensor supervision, persistent state, and MQTT
+telemetry. The modular source structure supports subsystem-level testing and explanation.
+Full competition readiness depends on completing the compliance actions in Section 10 and documenting the physical
+bench tests in Section 11. In particular, the NVS namespace, MQTT client identifier, calibration-token requirement, wire-cut
+response timing, and HTTP fallback should be checked against the organizer’s current autograder and portal behavior.
+References
+[1] TechQuest Competition 2026 — Smart IoT Multi-Factor Safe Lock, Official Rulebook, especially pp. 2–4 and 6–8.
+[2] TechQuest 2026 — Student Portal & MQTT Telemetry Guide, especially pp. 1–4.
+[3] Team 06 firmware source archive: TechQuestVault_Team06_NoComments.zip, including Config.h, SafeFSM.cpp,
+Telemetry.cpp, VaultStorage.cpp, and associated module files.

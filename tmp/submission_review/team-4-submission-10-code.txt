@@ -1,0 +1,760 @@
+
+FILE: SmartSafe/SmartSafe.ino
+/*
+  SMARTSAFE - ESP32
+  ESP32 Arduino Core 3.3.8
+*/
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <ESP32Servo.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <PubSubClient.h>
+#include <time.h>
+
+#include "Config.h"
+#include "SystemState.h"
+#include "Hardware.h"
+#include "NetworkMQTT.h"
+#include "Security.h"
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  Serial.println();
+  Serial.println("===== SMARTSAFE STARTING =====");
+
+  initTopics();
+  initHardware();
+
+  preferences.begin("smartsafe", false);
+  loadState();
+  Serial.println("NVS LOADED");
+
+  if (tamperAlert) {
+    safeUnlocked = false;
+    latchServo.write(SERVO_LOCKED);
+    alarmStart = millis();
+    saveState();
+    Serial.println("TAMPER ALARM RESTORED");
+  } else {
+    latchServo.write(safeUnlocked ? SERVO_UNLOCKED : SERVO_LOCKED);
+    Serial.println(safeUnlocked ? "RECOVERY: SAFE UNLOCKED" : "RECOVERY: SAFE LOCKED");
+  }
+
+  refreshDisplay();
+  initNetwork();
+
+  Serial.println("===== SMARTSAFE READY =====");
+  Serial.println("PIN: 32123");
+}
+
+void loop() {
+  connectWiFi();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    connectMQTT();
+  }
+
+  if (mqtt.connected()) {
+    mqtt.loop();
+  }
+
+  if (tamperAlert) {
+    serviceTamperAlarm();
+  } else {
+    scanButtons();
+  }
+
+  publishStatus();
+}
+
+
+FILE: SmartSafe/Config.h
+#ifndef CONFIG_H
+#define CONFIG_H
+
+#include <stdint.h>
+
+// =================================================
+// 1. USER CONFIGURATION
+// =================================================
+
+constexpr const char* WIFI_SSID = "Giza-Creativa";
+constexpr const char* WIFI_PASSWORD = "Cer@@cce$$44";
+
+constexpr const char* TEAM_ID = "team-04";
+
+constexpr const char* MQTT_HOST = "broker.hivemq.com";
+constexpr uint16_t MQTT_PORT = 1883;
+
+// DEMO ONLY: Change this token.
+// Public MQTT is not secure.
+constexpr const char* REMOTE_UNLOCK_TOKEN = "CHANGE_ME_SECRET";
+
+constexpr const char* PASSWORD = "32123";
+
+// =================================================
+// 2. GPIO CONFIGURATION
+// =================================================
+
+#define BUTTON_1 32
+#define BUTTON_2 33
+#define BUTTON_3 25
+
+#define SERVO_PIN 18
+#define BUZZER_PIN 26
+
+#define SERVO_LOCKED 0
+#define SERVO_UNLOCKED 90
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_ADDRESS 0x3C
+
+// =================================================
+// 3. SECURITY & TIMING CONFIGURATION
+// =================================================
+
+#define MAX_FAILED_ATTEMPTS 3
+#define TAMPER_DURATION 30000UL
+#define SIREN_STEP_MS 350UL
+#define DEBOUNCE_DELAY 50UL
+#define MQTT_INTERVAL 5000UL
+#define WIFI_RETRY_INTERVAL 10000UL
+#define MQTT_RETRY_INTERVAL 4000UL
+
+#endif
+
+
+FILE: SmartSafe/SystemState.h
+#ifndef SYSTEM_STATE_H
+#define SYSTEM_STATE_H
+
+#include <Arduino.h>
+#include <Preferences.h>
+
+extern Preferences preferences;
+
+extern String topicBase;
+extern String topicStatus;
+extern String topicCommand;
+extern String topicEvents;
+
+extern bool safeUnlocked;
+extern bool tamperAlert;
+extern bool oledReady;
+extern bool waitingForConfirmation;
+extern bool sirenState;
+
+extern uint8_t failedAttempts;
+extern String enteredPIN;
+extern String lastUnlockMethod;
+
+// No ambient sensor is present in the supplied wiring.
+extern bool ambientSensorAvailable;
+extern int ambientSensorValue;
+
+extern uint32_t alarmStart;
+extern uint32_t lastMQTT;
+extern uint32_t lastWiFi;
+extern uint32_t lastStatus;
+extern uint32_t lastAlarmTone;
+
+void initTopics();
+void saveState();
+void loadState();
+
+#endif
+
+
+FILE: SmartSafe/SystemState.cpp
+#include "SystemState.h"
+#include "Config.h"
+
+Preferences preferences;
+
+String topicBase;
+String topicStatus;
+String topicCommand;
+String topicEvents;
+
+bool safeUnlocked = false;
+bool tamperAlert = false;
+bool oledReady = false;
+bool waitingForConfirmation = false;
+bool sirenState = false;
+
+uint8_t failedAttempts = 0;
+String enteredPIN = "";
+String lastUnlockMethod = "NONE";
+
+bool ambientSensorAvailable = false;
+int ambientSensorValue = 0;
+
+uint32_t alarmStart = 0;
+uint32_t lastMQTT = 0;
+uint32_t lastWiFi = 0;
+uint32_t lastStatus = 0;
+uint32_t lastAlarmTone = 0;
+
+void initTopics() {
+  topicBase = "techquest2026/smartsafe/" + String(TEAM_ID);
+  topicStatus = topicBase + "/status";
+  topicCommand = topicBase + "/command";
+  topicEvents = topicBase + "/events";
+}
+
+void saveState() {
+  preferences.putBool("unlocked", safeUnlocked);
+  preferences.putBool("tamper", tamperAlert);
+  preferences.putUChar("failed", failedAttempts);
+  preferences.putString("method", lastUnlockMethod);
+}
+
+void loadState() {
+  safeUnlocked = preferences.getBool("unlocked", false);
+  tamperAlert = preferences.getBool("tamper", false);
+  failedAttempts = preferences.getUChar("failed", 0);
+  lastUnlockMethod = preferences.getString("method", "NONE");
+}
+
+
+FILE: SmartSafe/Hardware.h
+#ifndef HARDWARE_H
+#define HARDWARE_H
+
+#include <Arduino.h>
+#include <ESP32Servo.h>
+#include <Adafruit_SSD1306.h>
+
+extern Servo latchServo;
+extern Adafruit_SSD1306 display;
+
+void initHardware();
+
+void lockSafe();
+void unlockSafe(const String& method);
+
+void shortBeep();
+void successBeep();
+void errorBeep();
+
+void updateDisplay(
+  String line1,
+  String line2 = "",
+  String line3 = "",
+  String line4 = ""
+);
+void refreshDisplay();
+
+void scanButtons();
+
+#endif
+
+
+FILE: SmartSafe/Hardware.cpp
+#include "Hardware.h"
+#include "Config.h"
+#include "SystemState.h"
+#include "NetworkMQTT.h"
+#include "Security.h"
+
+Servo latchServo;
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+namespace {
+  const int buttonPins[3] = {BUTTON_1, BUTTON_2, BUTTON_3};
+  const char buttonDigits[3] = {'1', '2', '3'};
+  bool lastReading[3] = {HIGH, HIGH, HIGH};
+  bool stableState[3] = {HIGH, HIGH, HIGH};
+  uint32_t debounceTime[3] = {0, 0, 0};
+}
+
+void initHardware() {
+  pinMode(BUZZER_PIN, OUTPUT);
+  noTone(BUZZER_PIN);
+
+  for (int i = 0; i < 3; i++) {
+    pinMode(buttonPins[i], INPUT_PULLUP);
+    stableState[i] = digitalRead(buttonPins[i]);
+    lastReading[i] = stableState[i];
+  }
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(100000);
+
+  oledReady = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS);
+
+  latchServo.setPeriodHertz(50);
+  latchServo.attach(SERVO_PIN, 500, 2400);
+}
+
+void lockSafe() {
+  safeUnlocked = false;
+  preferences.putBool("unlocked", false);
+  latchServo.write(SERVO_LOCKED);
+  Serial.println("SAFE LOCKED");
+}
+
+void unlockSafe(const String& method) {
+  if (tamperAlert) {
+    Serial.println("UNLOCK DENIED: TAMPER ALARM");
+    return;
+  }
+
+  safeUnlocked = true;
+  lastUnlockMethod = method;
+
+  // Save state before moving the servo.
+  saveState();
+  latchServo.write(SERVO_UNLOCKED);
+
+  Serial.println("SAFE UNLOCKED");
+  Serial.println("Method: " + lastUnlockMethod);
+
+  publishEvent("safe_unlocked", method);
+  publishStatus(true);
+
+  updateDisplay(
+    "ACCESS GRANTED",
+    "SAFE UNLOCKED",
+    "Servo: 90 degrees",
+    method
+  );
+
+  successBeep();
+}
+
+void shortBeep() {
+  tone(BUZZER_PIN, 1000, 100);
+}
+
+void successBeep() {
+  tone(BUZZER_PIN, 1800, 250);
+}
+
+void errorBeep() {
+  tone(BUZZER_PIN, 400, 450);
+}
+
+void updateDisplay(
+  String line1,
+  String line2,
+  String line3,
+  String line4
+) {
+  if (!oledReady) {
+    Serial.println(line1);
+    Serial.println(line2);
+    Serial.println(line3);
+    Serial.println(line4);
+    return;
+  }
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+
+  display.println("SMARTSAFE");
+  display.println("---------------------");
+  display.println(line1);
+  display.println(line2);
+  display.println(line3);
+  display.println(line4);
+
+  display.display();
+}
+
+void refreshDisplay() {
+  if (tamperAlert) {
+    updateDisplay(
+      "!!! TAMPER ALARM !!!",
+      "SAFE LOCKED",
+      "KEYPAD DISABLED",
+      "WAIT 30 SECONDS"
+    );
+  } else if (waitingForConfirmation) {
+    updateDisplay(
+      "PIN ACCEPTED",
+      "PRESS ENTER AGAIN",
+      "GPIO25",
+      "CONFIRM ACCESS"
+    );
+  } else {
+    updateDisplay(
+      safeUnlocked ? "SAFE: UNLOCKED" : "SAFE: LOCKED",
+      "ENTER PIN",
+      "Digits: " + String(enteredPIN.length()) + "/5",
+      "1=32  2=33  3=25"
+    );
+  }
+}
+
+void scanButtons() {
+  if (tamperAlert) return;
+
+  for (int i = 0; i < 3; i++) {
+    bool reading = digitalRead(buttonPins[i]);
+
+    if (reading != lastReading[i]) {
+      debounceTime[i] = millis();
+      lastReading[i] = reading;
+    }
+
+    if (millis() - debounceTime[i] >= DEBOUNCE_DELAY) {
+      if (reading != stableState[i]) {
+        stableState[i] = reading;
+
+        if (stableState[i] == LOW) {
+          processDigit(buttonDigits[i], i);
+        }
+      }
+    }
+  }
+}
+
+
+FILE: SmartSafe/NetworkMQTT.h
+#ifndef NETWORK_MQTT_H
+#define NETWORK_MQTT_H
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+extern WiFiClient wifiClient;
+extern PubSubClient mqtt;
+
+void initNetwork();
+void connectWiFi();
+void connectMQTT();
+
+void publishEvent(const String& eventName, const String& details);
+void publishStatus(bool force = false);
+
+#endif
+
+
+FILE: SmartSafe/NetworkMQTT.cpp
+#include "NetworkMQTT.h"
+#include "Config.h"
+#include "SystemState.h"
+#include "Hardware.h"
+#include <time.h>
+
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+
+namespace {
+  void mqttCallback(char* incomingTopic, byte* payload, unsigned int length) {
+    String message = "";
+    for (unsigned int i = 0; i < length; i++) {
+      message += (char)payload[i];
+    }
+    message.trim();
+
+    if (String(incomingTopic) != topicCommand) return;
+
+    Serial.println("MQTT COMMAND: " + message);
+
+    if (message == "LOCK") {
+      lockSafe();
+      publishEvent("remote_lock", "MQTT LOCK");
+      publishStatus(true);
+      refreshDisplay();
+      return;
+    }
+
+    if (message.startsWith("UNLOCK:")) {
+      String token = message.substring(7);
+      if (token == REMOTE_UNLOCK_TOKEN && !tamperAlert) {
+        unlockSafe("REMOTE_MQTT");
+      } else {
+        publishEvent("remote_unlock_denied", "Invalid token or tamper alarm active");
+      }
+      return;
+    }
+
+    if (message == "STATUS") {
+      publishStatus(true);
+    }
+  }
+}
+
+void initNetwork() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  lastWiFi = millis();
+
+  configTime(2 * 3600, 0, "pool.ntp.org", "time.google.com");
+
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setCallback(mqttCallback);
+  mqtt.setBufferSize(512);
+}
+
+void connectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (millis() - lastWiFi < WIFI_RETRY_INTERVAL) return;
+
+  lastWiFi = millis();
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.println("Connecting WiFi...");
+}
+
+void connectMQTT() {
+  if (mqtt.connected()) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (millis() - lastMQTT < MQTT_RETRY_INTERVAL) return;
+
+  lastMQTT = millis();
+
+  uint64_t chip = ESP.getEfuseMac();
+  char clientID[32];
+  snprintf(clientID, sizeof(clientID), "SmartSafe-%08X", (uint32_t)chip);
+
+  Serial.println("Connecting MQTT...");
+
+  if (mqtt.connect(clientID)) {
+    Serial.println("MQTT CONNECTED");
+    mqtt.subscribe(topicCommand.c_str());
+
+    publishStatus(true);
+    publishEvent("device_online", "SmartSafe connected");
+
+    if (tamperAlert) {
+      publishEvent("tamper_restored", "Alarm restored from NVS after reboot");
+    } else if (safeUnlocked) {
+      publishEvent("power_recovery", "Restored UNLOCKED from NVS");
+    } else {
+      publishEvent("power_recovery", "Restored LOCKED from NVS");
+    }
+  } else {
+    Serial.print("MQTT ERROR: ");
+    Serial.println(mqtt.state());
+  }
+}
+
+void publishEvent(const String& eventName, const String& details) {
+  if (!mqtt.connected()) return;
+
+  String payload = "{";
+  payload += "\"event\":\"" + eventName + "\",";
+  payload += "\"details\":\"" + details + "\",";
+  payload += "\"tamper_alert\":";
+  payload += tamperAlert ? "true" : "false";
+  payload += "}";
+
+  mqtt.publish(topicEvents.c_str(), payload.c_str(), true);
+}
+
+void publishStatus(bool force) {
+  if (!mqtt.connected()) return;
+  if (!force && millis() - lastStatus < MQTT_INTERVAL) return;
+
+  lastStatus = millis();
+
+  int servoAngle = safeUnlocked ? SERVO_UNLOCKED : SERVO_LOCKED;
+
+  String payload = "{";
+  payload += "\"safe_state\":\"";
+  payload += safeUnlocked ? "UNLOCKED" : "LOCKED";
+  payload += "\",";
+
+  payload += "\"tamper_alert\":";
+  payload += tamperAlert ? "true" : "false";
+  payload += ",";
+
+  payload += "\"failed_attempts\":";
+  payload += String(failedAttempts);
+  payload += ",";
+
+  payload += "\"ambient_sensor_value\":";
+  if (ambientSensorAvailable) {
+    payload += String(ambientSensorValue);
+  } else {
+    payload += "null";
+  }
+  payload += ",";
+
+  payload += "\"servo_angle\":";
+  payload += String(servoAngle);
+  payload += ",";
+
+  payload += "\"last_unlock_method\":\"";
+  payload += lastUnlockMethod;
+  payload += "\",";
+
+  payload += "\"broker\":\"mqtt://";
+  payload += MQTT_HOST;
+  payload += ":";
+  payload += String(MQTT_PORT);
+  payload += "\",";
+
+  payload += "\"topic\":\"";
+  payload += topicStatus;
+  payload += "\"";
+  payload += "}";
+
+  mqtt.publish(topicStatus.c_str(), payload.c_str(), true);
+
+  Serial.println("MQTT STATUS:");
+  Serial.println(payload);
+}
+
+
+FILE: SmartSafe/Security.h
+#ifndef SECURITY_H
+#define SECURITY_H
+
+#include <Arduino.h>
+#include <stdint.h>
+
+void resetPIN();
+void processDigit(char digit, uint8_t buttonIndex);
+
+void activateTamper(const String& reason);
+void serviceTamperAlarm();
+
+#endif
+
+
+FILE: SmartSafe/Security.cpp
+#include "Security.h"
+#include "Config.h"
+#include "SystemState.h"
+#include "Hardware.h"
+#include "NetworkMQTT.h"
+
+void resetPIN() {
+  enteredPIN = "";
+  waitingForConfirmation = false;
+  refreshDisplay();
+}
+
+void processDigit(char digit, uint8_t buttonIndex) {
+  if (tamperAlert) return;
+
+  // Second physical confirmation.
+  if (waitingForConfirmation) {
+    if (buttonIndex == 2) {
+      waitingForConfirmation = false;
+      failedAttempts = 0;
+      saveState();
+      unlockSafe("MULTI_FACTOR");
+    } else {
+      resetPIN();
+      errorBeep();
+    }
+    return;
+  }
+
+  // Don't accept a new PIN while unlocked.
+  if (safeUnlocked) return;
+  if (enteredPIN.length() >= 5) return;
+
+  enteredPIN += digit;
+  shortBeep();
+  refreshDisplay();
+
+  if (enteredPIN.length() == 5) {
+    if (enteredPIN == PASSWORD) {
+      waitingForConfirmation = true;
+      tone(BUZZER_PIN, 1500, 150);
+      refreshDisplay();
+      Serial.println("PIN CORRECT");
+    } else {
+      failedAttempts++;
+      preferences.putUChar("failed", failedAttempts);
+      enteredPIN = "";
+      errorBeep();
+
+      publishEvent("failed_pin", "Incorrect PIN");
+
+      if (failedAttempts >= MAX_FAILED_ATTEMPTS) {
+        activateTamper("3 failed PIN attempts");
+      } else {
+        updateDisplay(
+          "WRONG PIN",
+          "FAILED: " + String(failedAttempts),
+          "TRY AGAIN"
+        );
+      }
+
+      publishStatus(true);
+    }
+  }
+}
+
+void activateTamper(const String& reason) {
+  if (tamperAlert) return;
+
+  Serial.println("!!! TAMPER DETECTED !!!");
+
+  tamperAlert = true;
+  safeUnlocked = false;
+  waitingForConfirmation = false;
+  enteredPIN = "";
+  failedAttempts = MAX_FAILED_ATTEMPTS;
+
+  // Persist the alarm before operating the latch.
+  saveState();
+  latchServo.write(SERVO_LOCKED);
+
+  alarmStart = millis();
+  lastAlarmTone = 0;
+  sirenState = false;
+
+  updateDisplay(
+    "TAMPER ALARM!",
+    reason,
+    "SERVO: 0 DEGREES",
+    "LOCKOUT: 30 SECONDS"
+  );
+
+  publishEvent("tamper_alert", reason);
+  publishStatus(true);
+}
+
+void serviceTamperAlarm() {
+  if (!tamperAlert) return;
+
+  // Alternating siren tones.
+  if (millis() - lastAlarmTone >= SIREN_STEP_MS) {
+    lastAlarmTone = millis();
+    sirenState = !sirenState;
+    tone(BUZZER_PIN, sirenState ? 1900 : 850);
+  }
+
+  // Re-lock continuously during alarm.
+  latchServo.write(SERVO_LOCKED);
+
+  if (millis() - alarmStart >= TAMPER_DURATION) {
+    noTone(BUZZER_PIN);
+    tamperAlert = false;
+    failedAttempts = 0;
+    safeUnlocked = false;
+    saveState();
+
+    publishEvent("tamper_cleared", "30-second lockout completed");
+    publishStatus(true);
+
+    updateDisplay(
+      "ALARM CLEARED",
+      "SAFE LOCKED",
+      "ENTER PIN"
+    );
+
+    refreshDisplay();
+  }
+}

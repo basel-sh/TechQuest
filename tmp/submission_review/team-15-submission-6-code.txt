@@ -1,0 +1,2542 @@
+
+FILE: src/apps/app_manual.cpp
+#include <Arduino.h>
+#include <string.h>
+#include "apps.h"
+
+void ManualOverrideApp::begin(HardwareDrivers& hw, SharedState& st) {
+  hw.buzzer.setSiren(false);
+  st.tamperAlert = false;
+  st.pinDigitsIn = 0;
+  strncpy(st.faultReason, "OK", sizeof(st.faultReason));
+  Serial.println(F("[APP] ManualOverrideApp active (Web Dashboard Direct Demo Control)"));
+}
+
+void ManualOverrideApp::tick(uint32_t now, HardwareDrivers& hw, SharedState& st) {
+  (void)now;
+  // Hardware safety interlock still overrides manual control on wire-cut/hazards
+  const char* flt = hw.activeCriticalFault();
+  if (flt != nullptr) {
+    hw.servo.emergencyLockNow();
+    hw.setRelaySafe(false);
+    hw.buzzer.setSiren(true);
+    if (!st.tamperAlert || strcmp(st.faultReason, flt) != 0) {
+      st.urgentTelemetry = true;
+      Serial.printf("[MANUAL] SAFETY OVERRIDE: %s -> Fail-Secure 0 deg\n", flt);
+    }
+    st.safetyState = SafetyState::TAMPER_ALARM;
+    st.tamperAlert = true;
+    st.machineEnabled = false;
+    strncpy(st.faultReason, flt, sizeof(st.faultReason) - 1);
+    st.faultReason[sizeof(st.faultReason) - 1] = '\0';
+    return;
+  }
+
+  hw.buzzer.setSiren(false);
+  st.tamperAlert = false;
+  strncpy(st.faultReason, "OK", sizeof(st.faultReason));
+
+  bool open = (hw.servo.angle() >= 45);
+  st.safetyState = open ? SafetyState::UNLOCKED : SafetyState::LOCKED;
+  st.machineEnabled = open;
+  hw.setRelaySafe(open);
+}
+
+void ManualOverrideApp::stop(HardwareDrivers& hw, SharedState& st) {
+  hw.buzzer.setSiren(false);
+  hw.servo.setTarget(SERVO_ANGLE_LOCKED);
+  hw.setRelaySafe(false);
+  st.machineEnabled = false;
+}
+
+
+FILE: src/apps/app_auto.cpp
+#include <Arduino.h>
+#include <string.h>
+#include "apps.h"
+
+namespace {
+
+uint8_t portalStateCode(SafetyState st) {
+  if (st == SafetyState::UNLOCKED) return static_cast<uint8_t>(SafetyState::UNLOCKED);
+  if (st == SafetyState::TAMPER_ALARM) return static_cast<uint8_t>(SafetyState::TAMPER_ALARM);
+  return static_cast<uint8_t>(SafetyState::LOCKED);
+}
+
+bool physicalFaultLatched(const HardwareDrivers& hw) {
+  return hw.i2cFault || hw.adcFault || hw.flameHazard ||
+         hw.overheatFault || hw.irDanger || hw.doorOpen;
+}
+
+}  // namespace
+
+void AutoSmartApp::seedRecoveryCache(const SharedState& st, uint32_t now) {
+  cacheState_ = portalStateCode(st.safetyState);
+  cacheTries_ = st.failedAttempts;
+  cacheTamper_ = st.tamperAlert;
+  cacheRem_ = st.alarmRemMs;
+  cacheReady_ = true;
+  lastRemPersistMs_ = now;
+}
+
+void AutoSmartApp::persistRecovery(uint32_t now, const SharedState& st) {
+  if (!nvsOpen_) return;
+
+  const uint8_t stateCode = portalStateCode(st.safetyState);
+  const bool alarmOn = (stateCode == static_cast<uint8_t>(SafetyState::TAMPER_ALARM));
+  const bool stateChanged = !cacheReady_ || stateCode != cacheState_;
+  const bool triesChanged = !cacheReady_ || st.failedAttempts != cacheTries_;
+  const bool tamperChanged = !cacheReady_ || st.tamperAlert != cacheTamper_;
+  const bool remDue = alarmOn && cacheReady_ &&
+                      ((uint32_t)(now - lastRemPersistMs_) >= TAMPER_NVS_REM_MS);
+  const bool remEdge = !alarmOn && (st.alarmRemMs != cacheRem_);
+
+  if (cacheReady_ && !stateChanged && !triesChanged && !tamperChanged && !remDue && !remEdge) {
+    return;
+  }
+
+  if (stateChanged) {
+    nvs_.putUChar("safe_state", stateCode);
+    cacheState_ = stateCode;
+  }
+  if (triesChanged) {
+    nvs_.putUChar("failed_attempts", st.failedAttempts);
+    cacheTries_ = st.failedAttempts;
+  }
+  if (tamperChanged) {
+    nvs_.putBool("tamper_alert", st.tamperAlert);
+    cacheTamper_ = st.tamperAlert;
+  }
+  if (!cacheReady_ || stateChanged || remDue || remEdge) {
+    const uint32_t rem = alarmOn ? st.alarmRemMs : 0;
+    nvs_.putUInt("alarm_rem_ms", rem);
+    cacheRem_ = rem;
+    lastRemPersistMs_ = now;
+  }
+  cacheReady_ = true;
+}
+
+void AutoSmartApp::begin(HardwareDrivers& hw, SharedState& st) {
+  pinIdx_ = 0;
+  st.pinDigitsIn = 0;
+  lastPir_ = hw.pirApproach;
+  comboHandled_ = false;
+  lastKeyMs_ = 0;
+
+  if (!nvsOpen_) {
+    nvsOpen_ = nvs_.begin("orbit_safe", false);
+    if (nvsOpen_) {
+      Serial.println(F("[NVS] orbit_safe opened (read/write)"));
+    } else {
+      Serial.println(F("[NVS] orbit_safe open failed"));
+    }
+  }
+
+  uint8_t savedState = static_cast<uint8_t>(SafetyState::LOCKED);
+  uint8_t savedTries = st.failedAttempts;
+  bool savedTamper = false;
+  uint32_t savedRem = TAMPER_ALARM_MS;
+  if (nvsOpen_) {
+    savedState = nvs_.getUChar("safe_state", static_cast<uint8_t>(SafetyState::LOCKED));
+    savedTries = nvs_.getUChar("failed_attempts", st.failedAttempts);
+    savedTamper = nvs_.getBool("tamper_alert", false);
+    savedRem = nvs_.getUInt("alarm_rem_ms", TAMPER_ALARM_MS);
+  }
+  st.failedAttempts = savedTries;
+
+  const uint32_t now = millis();
+  const bool recoverTamper =
+      savedTamper ||
+      savedState == static_cast<uint8_t>(SafetyState::TAMPER_ALARM) ||
+      (savedState != static_cast<uint8_t>(SafetyState::UNLOCKED) &&
+       savedTries >= MAX_FAILED_ATTEMPTS);
+
+  if (recoverTamper) {
+    const uint32_t rawRem = savedRem;
+    if (savedRem < TAMPER_ALARM_MIN_MS) savedRem = TAMPER_ALARM_MIN_MS;
+    if (savedRem > TAMPER_ALARM_MS) savedRem = TAMPER_ALARM_MS;
+    if (nvsOpen_ && savedRem != rawRem) {
+      nvs_.putUInt("alarm_rem_ms", savedRem);
+    }
+    alarmEndMs_ = now + savedRem;
+    st.alarmRemMs = savedRem;
+    st.safetyState = SafetyState::TAMPER_ALARM;
+    st.tamperAlert = true;
+    st.machineEnabled = false;
+    strncpy(st.faultReason, "NVS_TAMPER", sizeof(st.faultReason) - 1);
+    st.faultReason[sizeof(st.faultReason) - 1] = '\0';
+    pinIdx_ = 0;
+    st.pinDigitsIn = 0;
+    hw.servo.emergencyLockNow();
+    hw.setRelaySafe(false);
+    hw.buzzer.setSiren(true);
+    hw.rgb.set(true, false, false);
+    st.urgentTelemetry = true;
+    Serial.printf("[NVS] Restored TAMPER_ALARM for %lu ms (attempts=%u)\n",
+                  static_cast<unsigned long>(savedRem), st.failedAttempts);
+  } else if (savedState == static_cast<uint8_t>(SafetyState::UNLOCKED)) {
+    alarmEndMs_ = 0;
+    st.alarmRemMs = 0;
+    st.safetyState = SafetyState::UNLOCKED;
+    st.tamperAlert = false;
+    st.machineEnabled = true;
+    stateEnteredMs_ = now;
+    strncpy(st.faultReason, "OK", sizeof(st.faultReason));
+    pinIdx_ = 0;
+    st.pinDigitsIn = 0;
+    hw.buzzer.setSiren(false);
+    hw.servo.setTarget(SERVO_ANGLE_UNLOCKED);
+    hw.setRelaySafe(true);
+    hw.rgb.set(false, true, false);
+    st.urgentTelemetry = true;
+    Serial.printf("[NVS] Restored UNLOCKED (attempts=%u)\n", st.failedAttempts);
+  } else {
+    alarmEndMs_ = 0;
+    st.alarmRemMs = 0;
+    enterLocked(hw, st);
+    st.failedAttempts = savedTries;
+  }
+
+  seedRecoveryCache(st, now);
+  Serial.println(F("[APP] AutoSmartApp active (Industrial Multi-Factor Machine Guard FSM)"));
+}
+
+void AutoSmartApp::tick(uint32_t now, HardwareDrivers& hw, SharedState& st) {
+  if (st.safetyState != SafetyState::TAMPER_ALARM) {
+    const char* critFault = hw.activeCriticalFault();
+    if (critFault != nullptr) {
+      triggerTamper(now, hw, st, critFault);
+    }
+  }
+
+  // Countdown owns the inputs: PIN, A+B reset, and dashboard clear are ignored
+  // until onSurpriseTaskTick() sees the timer expire and the wire-cut clear.
+  if (st.safetyState == SafetyState::TAMPER_ALARM) {
+    onSurpriseTaskTick(now, hw, st);
+    return;
+  }
+
+  if (hw.pirApproach && !lastPir_ && st.safetyState == SafetyState::LOCKED) {
+    hw.buzzer.beep(1250, 50);
+  }
+  lastPir_ = hw.pirApproach;
+
+  if (hw.btnA.isPressed() && hw.btnB.isPressed() &&
+      hw.btnA.heldMs(now) >= COMBO_RESET_HOLD_MS &&
+      hw.btnB.heldMs(now) >= COMBO_RESET_HOLD_MS) {
+    if (!comboHandled_) {
+      comboHandled_ = true;
+      st.failedAttempts = 0;
+      st.alarmRemMs = 0;
+      st.nvsDirty = true;
+      hw.buzzer.beep(1400, 180);
+      enterLocked(hw, st);
+      Serial.println(F("[FSM] Operator Combo Reset -> LOCKED"));
+    }
+    onSurpriseTaskTick(now, hw, st);
+    return;
+  } else {
+    comboHandled_ = false;
+  }
+
+  switch (st.safetyState) {
+    case SafetyState::TAMPER_ALARM:
+      break;
+
+    case SafetyState::LOCKOUT:
+      hw.servo.setTarget(SERVO_ANGLE_LOCKED);
+      hw.setRelaySafe(false);
+      st.machineEnabled = false;
+      if ((now - stateEnteredMs_) >= LOCKOUT_DURATION_MS) {
+        st.failedAttempts = 0;
+        st.nvsDirty = true;
+        enterLocked(hw, st);
+        hw.buzzer.beep(1200, 120);
+        Serial.println(F("[FSM] Lockout timer expired -> LOCKED"));
+      }
+      break;
+
+    case SafetyState::LOCKED:
+    case SafetyState::PIN_ENTRY:
+      handlePinStage(now, hw, st);
+      break;
+
+    case SafetyState::FACTOR2_WAIT:
+      if (hw.factor2Met) {
+        enterUnlocked(now, hw, st);
+      } else if ((now - stateEnteredMs_) >= FACTOR2_WINDOW_MS) {
+        hw.buzzer.beep(450, 300);
+        enterLocked(hw, st);
+        Serial.println(F("[FSM] Factor 2 (LDR hysteresis) timed out -> LOCKED"));
+      }
+      break;
+
+    case SafetyState::UNLOCKED:
+      if (hw.btnA.fell() || (now - stateEnteredMs_) >= UNLOCK_AUTOLOCK_MS) {
+        hw.buzzer.beep(1000, 120);
+        enterLocked(hw, st);
+        Serial.println(F("[FSM] Machine Guard re-locked -> 0 deg"));
+      }
+      break;
+  }
+
+  onSurpriseTaskTick(now, hw, st);
+}
+
+void AutoSmartApp::stop(HardwareDrivers& hw, SharedState& st) {
+  hw.buzzer.setSiren(false);
+  hw.servo.setTarget(SERVO_ANGLE_LOCKED);
+  hw.setRelaySafe(false);
+  st.machineEnabled = false;
+  persistRecovery(millis(), st);
+}
+
+void AutoSmartApp::clearAlarmOrLockout(HardwareDrivers& hw, SharedState& st) {
+  const uint32_t now = millis();
+  if (st.safetyState == SafetyState::TAMPER_ALARM && (int32_t)(alarmEndMs_ - now) > 0) {
+    Serial.println(F("[FSM] Clear denied: 30s tamper countdown still active"));
+    return;
+  }
+  if (hw.activeCriticalFault() == nullptr && !physicalFaultLatched(hw)) {
+    st.failedAttempts = 0;
+    st.alarmRemMs = 0;
+    alarmEndMs_ = now;
+    st.nvsDirty = true;
+    enterLocked(hw, st);
+    persistRecovery(now, st);
+    Serial.println(F("[FSM] Alarm/Lockout cleared cleanly."));
+  } else {
+    const char* reason = hw.activeCriticalFault();
+    Serial.printf("[FSM] Reset denied: active fault %s\n", reason != nullptr ? reason : "WIRE");
+  }
+}
+
+void AutoSmartApp::handlePinStage(uint32_t now, HardwareDrivers& hw, SharedState& st) {
+  int8_t digit = -1;
+  if (hw.btnA.fell())      digit = 0;
+  else if (hw.btnB.fell()) digit = 1;
+
+  if (st.safetyState == SafetyState::PIN_ENTRY && (now - lastKeyMs_) >= PIN_IDLE_TIMEOUT_MS) {
+    pinIdx_ = 0;
+    st.pinDigitsIn = 0;
+    st.safetyState = SafetyState::LOCKED;
+  }
+  if (digit < 0) return;
+
+  lastKeyMs_ = now;
+  st.safetyState = SafetyState::PIN_ENTRY;
+  enteredPin_[pinIdx_++] = static_cast<uint8_t>(digit);
+  st.pinDigitsIn = pinIdx_;
+  hw.buzzer.beep(digit == 0 ? 1100 : 1450, 60);
+
+  if (pinIdx_ >= PASSCODE_LENGTH) {
+    bool match = true;
+    for (uint8_t i = 0; i < PASSCODE_LENGTH; ++i) {
+      if (enteredPin_[i] != SECRET_PASSCODE[i]) match = false;
+    }
+    pinIdx_ = 0;
+    st.pinDigitsIn = 0;
+
+    if (match) {
+      st.safetyState = SafetyState::FACTOR2_WAIT;
+      stateEnteredMs_ = now;
+      hw.buzzer.beep(1900, 120);
+      Serial.println(F("[FSM] Factor 1 PIN OK -> Waiting Factor 2 (LDR Hysteresis)"));
+    } else {
+      st.failedAttempts++;
+      st.nvsDirty = true;
+      st.urgentTelemetry = true;
+      hw.buzzer.beep(380, 350);
+      Serial.printf("[FSM] Invalid PIN! Attempts=%u/%u\n", st.failedAttempts, MAX_FAILED_ATTEMPTS);
+      if (st.failedAttempts >= MAX_FAILED_ATTEMPTS) {
+        enterLockout(now, hw, st);
+      } else {
+        st.safetyState = SafetyState::LOCKED;
+      }
+    }
+  }
+}
+
+void AutoSmartApp::enterLocked(HardwareDrivers& hw, SharedState& st) {
+  st.safetyState = SafetyState::LOCKED;
+  st.tamperAlert = false;
+  st.machineEnabled = false;
+  st.alarmRemMs = 0;
+  strncpy(st.faultReason, "OK", sizeof(st.faultReason));
+  pinIdx_ = 0;
+  st.pinDigitsIn = 0;
+  hw.buzzer.setSiren(false);
+  hw.servo.setTarget(SERVO_ANGLE_LOCKED);
+  hw.setRelaySafe(false);
+  st.urgentTelemetry = true;
+}
+
+void AutoSmartApp::enterUnlocked(uint32_t now, HardwareDrivers& hw, SharedState& st) {
+  st.safetyState = SafetyState::UNLOCKED;
+  st.tamperAlert = false;
+  st.machineEnabled = true;
+  st.failedAttempts = 0;
+  st.alarmRemMs = 0;
+  st.nvsDirty = true;
+  stateEnteredMs_ = now;
+  hw.buzzer.setSiren(false);
+  hw.servo.setTarget(SERVO_ANGLE_UNLOCKED);
+  hw.setRelaySafe(true);
+  hw.rgb.set(false, true, false);
+  hw.buzzer.beep(2300, 220);
+  st.urgentTelemetry = true;
+  Serial.println(F("[FSM] Multi-Factor VERIFIED -> Machine Guard UNLOCKED (90 deg)"));
+}
+
+void AutoSmartApp::enterLockout(uint32_t now, HardwareDrivers& hw, SharedState& st) {
+  triggerTamper(now, hw, st, "PIN_LOCKOUT");
+  Serial.println(F("[FSM] 3 failed PIN attempts -> 30s TAMPER_ALARM"));
+}
+
+void AutoSmartApp::triggerTamper(uint32_t now, HardwareDrivers& hw, SharedState& st, const char* reason) {
+  const bool fresh = (st.safetyState != SafetyState::TAMPER_ALARM);
+  st.safetyState = SafetyState::TAMPER_ALARM;
+  st.tamperAlert = true;
+  st.machineEnabled = false;
+  strncpy(st.faultReason, reason, sizeof(st.faultReason) - 1);
+  st.faultReason[sizeof(st.faultReason) - 1] = '\0';
+  if (fresh) {
+    alarmEndMs_ = now + TAMPER_ALARM_MS;
+    st.alarmRemMs = TAMPER_ALARM_MS;
+    st.urgentTelemetry = true;
+    Serial.printf("[FAULT] TAMPER_ALARM (%s) -> 30s fail-secure, inputs locked\n", reason);
+  }
+  pinIdx_ = 0;
+  st.pinDigitsIn = 0;
+  hw.servo.emergencyLockNow();
+  hw.setRelaySafe(false);
+  hw.buzzer.setSiren(true);
+}
+
+void AutoSmartApp::onSurpriseTaskTick(uint32_t now, HardwareDrivers& hw, SharedState& st) {
+  if (st.safetyState == SafetyState::TAMPER_ALARM) {
+    uint32_t rem = 0;
+    if ((int32_t)(alarmEndMs_ - now) > 0) rem = alarmEndMs_ - now;
+    st.alarmRemMs = rem;
+
+    hw.servo.emergencyLockNow();
+    hw.setRelaySafe(false);
+    st.machineEnabled = false;
+    hw.buzzer.setSiren(true);
+
+    if (rem == 0 && !physicalFaultLatched(hw)) {
+      st.failedAttempts = 0;
+      st.alarmRemMs = 0;
+      alarmEndMs_ = now;
+      st.nvsDirty = true;
+      enterLocked(hw, st);
+      Serial.println(F("[FSM] 30s TAMPER_ALARM expired, fault clear -> LOCKED"));
+    }
+  } else if (st.alarmRemMs != 0) {
+    st.alarmRemMs = 0;
+  }
+
+  persistRecovery(now, st);
+}
+
+
+FILE: src/apps/app_hw_test.cpp
+#include <Arduino.h>
+#include <string.h>
+#include "apps.h"
+
+void HardwareTestApp::begin(HardwareDrivers& hw, SharedState& st) {
+  st.safetyState = SafetyState::LOCKED;
+  st.tamperAlert = false;
+  st.machineEnabled = false;
+  st.pinDigitsIn = 0;
+  strncpy(st.faultReason, "OK", sizeof(st.faultReason));
+  hw.buzzer.setSiren(false);
+  hw.servo.setTarget(SERVO_ANGLE_LOCKED);
+  hw.setRelaySafe(false);
+  Serial.println(F("[APP] HardwareTestApp active (BtnA=0deg LOCK, BtnB=90deg UNLOCK)"));
+}
+
+void HardwareTestApp::tick(uint32_t now, HardwareDrivers& hw, SharedState& st) {
+  (void)now;
+  const char* flt = hw.activeCriticalFault();
+  if (flt != nullptr) {
+    hw.servo.emergencyLockNow();
+    hw.setRelaySafe(false);
+    hw.buzzer.setSiren(true);
+    if (!st.tamperAlert || strcmp(st.faultReason, flt) != 0) {
+      st.urgentTelemetry = true;
+      Serial.printf("[HW_TEST] FAULT DETECTED: %s -> Fail-Secure 0 deg\n", flt);
+    }
+    st.safetyState = SafetyState::TAMPER_ALARM;
+    st.tamperAlert = true;
+    st.machineEnabled = false;
+    strncpy(st.faultReason, flt, sizeof(st.faultReason) - 1);
+    st.faultReason[sizeof(st.faultReason) - 1] = '\0';
+    return;
+  }
+
+  if (st.tamperAlert) {
+    st.urgentTelemetry = true;
+    Serial.println(F("[HW_TEST] Fault cleared."));
+  }
+  hw.buzzer.setSiren(false);
+  st.tamperAlert = false;
+  strncpy(st.faultReason, "OK", sizeof(st.faultReason));
+
+  if (hw.btnA.fell()) {
+    hw.servo.setTarget(SERVO_ANGLE_LOCKED);
+    hw.setRelaySafe(false);
+    st.safetyState = SafetyState::LOCKED;
+    st.machineEnabled = false;
+    st.urgentTelemetry = true;
+    hw.buzzer.beep(900, 80);
+    Serial.println(F("[HW_TEST] BtnA -> Servo 0 deg (LOCKED)"));
+  }
+
+  if (hw.btnB.fell()) {
+    hw.servo.setTarget(SERVO_ANGLE_UNLOCKED);
+    hw.setRelaySafe(true);
+    st.safetyState = SafetyState::UNLOCKED;
+    st.machineEnabled = true;
+    st.urgentTelemetry = true;
+    hw.buzzer.beep(1800, 120);
+    Serial.println(F("[HW_TEST] BtnB -> Servo 90 deg (UNLOCKED)"));
+  }
+}
+
+void HardwareTestApp::stop(HardwareDrivers& hw, SharedState& st) {
+  hw.buzzer.setSiren(false);
+  hw.servo.setTarget(SERVO_ANGLE_LOCKED);
+  hw.setRelaySafe(false);
+  st.machineEnabled = false;
+}
+
+
+FILE: src/main.cpp
+#include <Arduino.h>
+#include <Preferences.h>
+#include <string.h>
+#include "config.h"
+#include "app_types.h"
+#include "hw_drivers.h"
+#include "apps.h"
+#include "web_iot.h"
+
+// Single definition of extern globals declared in include/app_types.h
+SharedState       gSharedState;
+SemaphoreHandle_t gStateMutex = nullptr;
+
+static HardwareDrivers   gHw;
+static WebIoTService     gIoT;
+static Preferences       gPrefs;
+
+static HardwareTestApp   gAppHwTest;
+static AutoSmartApp      gAppAutoGuard;
+static ManualOverrideApp gAppManual;
+static IFirmwareApp*     gApps[3] = { &gAppHwTest, &gAppAutoGuard, &gAppManual };
+static IFirmwareApp*     gCurrentApp = nullptr;
+
+// ==================== NVS PERSISTENCE (CORE 1 OWNED) ====================
+static void loadConfigFromNvs(SharedState& st) {
+  gPrefs.begin("orbit15", true);
+  uint8_t m = gPrefs.getUChar("mode", static_cast<uint8_t>(AppId::AUTO_SMART));
+  st.activeApp      = (m <= 2) ? static_cast<AppId>(m) : AppId::AUTO_SMART;
+  st.ldrLowTh       = gPrefs.getUShort("ldr_lo", DEFAULT_LDR_LOW);
+  st.ldrHighTh      = gPrefs.getUShort("ldr_hi", DEFAULT_LDR_HIGH);
+  st.ldrBelowMode   = gPrefs.getBool("ldr_bel", DEFAULT_LDR_BELOW);
+  st.maxTempC       = gPrefs.getFloat("tmax", DEFAULT_MAX_TEMP_C);
+  st.failedAttempts = gPrefs.getUChar("tries", 0);
+  gPrefs.end();
+}
+
+static void saveConfigToNvs(const SharedState& st) {
+  gPrefs.begin("orbit15", false);
+  gPrefs.putUChar("mode", static_cast<uint8_t>(st.activeApp));
+  gPrefs.putUShort("ldr_lo", st.ldrLowTh);
+  gPrefs.putUShort("ldr_hi", st.ldrHighTh);
+  gPrefs.putBool("ldr_bel", st.ldrBelowMode);
+  gPrefs.putFloat("tmax", st.maxTempC);
+  gPrefs.putUChar("tries", st.failedAttempts);
+  gPrefs.end();
+}
+
+// True when the persisted AutoSmartApp state says a tamper alarm / lockout was
+// in progress at power loss. Used to force AUTO mode so it cannot be bypassed.
+static bool nvsTamperPending() {
+  Preferences p;
+  if (!p.begin("orbit_safe", true)) return false;   // namespace absent => nothing saved
+  const uint8_t st    = p.getUChar("safe_state", static_cast<uint8_t>(SafetyState::LOCKED));
+  const bool    tamp  = p.getBool("tamper_alert", false);
+  const uint8_t tries = p.getUChar("failed_attempts", 0);
+  p.end();
+  return tamp ||
+         st == static_cast<uint8_t>(SafetyState::TAMPER_ALARM) ||
+         (st != static_cast<uint8_t>(SafetyState::UNLOCKED) && tries >= MAX_FAILED_ATTEMPTS);
+}
+
+static void switchApp(AppId nextId, SharedState& localSt) {
+  // Anti-bypass: no leaving AUTO mode while the tamper alarm is active.
+  if (gCurrentApp == &gAppAutoGuard && nextId != AppId::AUTO_SMART &&
+      localSt.safetyState == SafetyState::TAMPER_ALARM) {
+    Serial.println(F("[FSM] Mode change denied: TAMPER_ALARM active"));
+    return;
+  }
+  if (gCurrentApp != nullptr) {
+    gCurrentApp->stop(gHw, localSt);
+  }
+  localSt.activeApp = nextId;
+  gCurrentApp = gApps[static_cast<uint8_t>(nextId)];
+  gCurrentApp->begin(gHw, localSt);
+  localSt.nvsDirty = true;
+  localSt.urgentTelemetry = true;
+}
+
+// ==================== CORE 1: DETERMINISTIC CONTROL TASK ====================
+static void controlTask(void* pv) {
+  (void)pv;
+  SharedState localSt;
+  loadConfigFromNvs(localSt);
+
+  // Anti-bypass: a tamper alarm that survived a power cut always resumes in AUTO
+  // mode, regardless of the last saved mode or a held button.
+  const bool tamperPending = nvsTamperPending();
+  if (tamperPending) {
+    localSt.activeApp = AppId::AUTO_SMART;
+    localSt.nvsDirty  = true;
+    Serial.println(F("[BOOT] Tamper state in NVS -> forcing AUTO mode"));
+  }
+
+  // Hold BtnA during boot -> Phase 1 HardwareTestApp immediately
+  if (!tamperPending && digitalRead(PIN_BTN_A) == LOW) {
+    localSt.activeApp = AppId::HW_TEST;
+    Serial.println(F("[BOOT] BtnA held -> Entering HardwareTestApp"));
+  }
+
+  localSt.oledPresent = gHw.oledAtBoot;
+  localSt.mpuPresent  = gHw.mpuAtBoot;
+  gCurrentApp = gApps[static_cast<uint8_t>(localSt.activeApp)];
+  gCurrentApp->begin(gHw, localSt);
+
+  {
+    StateLock lock;
+    if (lock.ok()) gSharedState = localSt;
+  }
+
+  uint32_t lastLogMs = 0;
+
+  for (;;) {
+    const uint32_t now = millis();
+
+    // 1. Poll Hardware & <500ms Wire-Cut Watchdog
+    gHw.pollAll(now, localSt.ldrLowTh, localSt.ldrHighTh,
+                localSt.ldrBelowMode, localSt.maxTempC);
+
+    localSt.ambientAdc    = gHw.ldrRaw;
+    localSt.flameAdc      = gHw.flameRaw;
+    localSt.tempC         = gHw.tempC;
+    localSt.pirApproach   = gHw.pirApproach;
+    localSt.irDanger      = gHw.irDanger;
+    localSt.doorOpen      = gHw.doorOpen;
+    localSt.flameHazard   = gHw.flameHazard;
+    localSt.overheatFault = gHw.overheatFault;
+    localSt.mpuTamper     = gHw.mpuTamper;
+    localSt.i2cFault      = gHw.i2cFault;
+    localSt.adcFault      = gHw.adcFault;
+    localSt.factor2Met    = gHw.factor2Met;
+    localSt.servoAngle    = gHw.servo.angle();
+
+    // 2. Consume Validated Remote Commands & Pull Network Status for OLED
+    PendingCommand cmd;
+    {
+      StateLock lock;
+      if (lock.ok()) {
+        cmd = gSharedState.pendingCmd;
+        gSharedState.pendingCmd.type = RemoteCmdType::NONE;
+        localSt.wifiConnected = gSharedState.wifiConnected;
+        localSt.apFallback    = gSharedState.apFallback;
+        localSt.mqttConnected = gSharedState.mqttConnected;
+        localSt.lastHttpCode  = gSharedState.lastHttpCode;
+        strncpy(localSt.ipAddress, gSharedState.ipAddress, sizeof(localSt.ipAddress));
+      }
+    }
+
+    switch (cmd.type) {
+      case RemoteCmdType::SET_APP_MODE:
+        switchApp(static_cast<AppId>(cmd.appMode), localSt);
+        break;
+      case RemoteCmdType::SET_SERVO_ANGLE:
+        if (localSt.activeApp == AppId::MANUAL_OVERRIDE && !localSt.tamperAlert) {
+          gHw.servo.setTarget(cmd.servoAngle);
+          gHw.buzzer.beep(cmd.servoAngle > 0 ? 1800 : 900, 90);
+          localSt.urgentTelemetry = true;
+        }
+        break;
+      case RemoteCmdType::UPDATE_CONFIG:
+        localSt.ldrLowTh     = cmd.ldrLow;
+        localSt.ldrHighTh    = cmd.ldrHigh;
+        localSt.ldrBelowMode = cmd.ldrBelow;
+        localSt.maxTempC     = cmd.maxTempC;
+        localSt.nvsDirty     = true;
+        Serial.printf("[NVS] Updated LDR[%u..%u, below=%d] MaxT=%.1fC\n",
+                      localSt.ldrLowTh, localSt.ldrHighTh,
+                      localSt.ldrBelowMode ? 1 : 0, localSt.maxTempC);
+        break;
+      case RemoteCmdType::CLEAR_ALARM_OR_LOCKOUT:
+        if (localSt.activeApp == AppId::AUTO_SMART) {
+          gAppAutoGuard.clearAlarmOrLockout(gHw, localSt);
+        } else {
+          localSt.failedAttempts = 0;
+          localSt.nvsDirty = true;
+        }
+        break;
+      default:
+        break;
+    }
+
+    // 3. Serial Quick CLI (0=HWTest, 1=Auto, 2=Manual, r=Reset, s=I2C Scan)
+    while (Serial.available()) {
+      char c = static_cast<char>(Serial.read());
+      if (c == '0')      switchApp(AppId::HW_TEST, localSt);
+      else if (c == '1') switchApp(AppId::AUTO_SMART, localSt);
+      else if (c == '2') switchApp(AppId::MANUAL_OVERRIDE, localSt);
+      else if (c == 'r') gAppAutoGuard.clearAlarmOrLockout(gHw, localSt);
+      else if (c == 's') gHw.scanI2C();
+    }
+
+    // 4. Execute Active App Tick & Update RGB Visual Stack
+    gCurrentApp->tick(now, gHw, localSt);
+    localSt.servoAngle = gHw.servo.angle();
+    gHw.rgb.updateFromState(now, localSt);
+
+    // 5. Write NVS Only on State/Config Change (Outside Mutex)
+    if (localSt.nvsDirty) {
+      saveConfigToNvs(localSt);
+      localSt.nvsDirty = false;
+    }
+
+    // 6. Publish Clean Snapshot to Core 0 (Minimal Mutex Hold)
+    {
+      StateLock lock;
+      if (lock.ok()) {
+        gSharedState.safetyState    = localSt.safetyState;
+        gSharedState.tamperAlert    = localSt.tamperAlert;
+        gSharedState.failedAttempts = localSt.failedAttempts;
+        gSharedState.alarmRemMs     = localSt.alarmRemMs;
+        gSharedState.ambientAdc     = localSt.ambientAdc;
+        gSharedState.servoAngle     = localSt.servoAngle;
+        gSharedState.activeApp      = localSt.activeApp;
+        gSharedState.pinDigitsIn    = localSt.pinDigitsIn;
+        gSharedState.machineEnabled = localSt.machineEnabled;
+        gSharedState.pirApproach    = localSt.pirApproach;
+        gSharedState.irDanger       = localSt.irDanger;
+        gSharedState.doorOpen       = localSt.doorOpen;
+        gSharedState.flameHazard    = localSt.flameHazard;
+        gSharedState.flameAdc       = localSt.flameAdc;
+        gSharedState.tempC          = localSt.tempC;
+        gSharedState.overheatFault  = localSt.overheatFault;
+        gSharedState.mpuTamper      = localSt.mpuTamper;
+        gSharedState.i2cFault       = localSt.i2cFault;
+        gSharedState.adcFault       = localSt.adcFault;
+        gSharedState.oledPresent    = localSt.oledPresent;
+        gSharedState.mpuPresent     = localSt.mpuPresent;
+        gSharedState.factor2Met     = localSt.factor2Met;
+        gSharedState.ldrLowTh       = localSt.ldrLowTh;
+        gSharedState.ldrHighTh      = localSt.ldrHighTh;
+        gSharedState.ldrBelowMode   = localSt.ldrBelowMode;
+        gSharedState.maxTempC       = localSt.maxTempC;
+        strncpy(gSharedState.faultReason, localSt.faultReason, sizeof(gSharedState.faultReason));
+        if (localSt.urgentTelemetry) {
+          gSharedState.urgentTelemetry = true;
+          localSt.urgentTelemetry = false;
+        }
+      }
+    }
+
+    // 7. Local OLED HMI & 1 Hz Serial Telemetry
+    gHw.renderOled(now, localSt);
+    if ((now - lastLogMs) >= 1000) {
+      lastLogMs = now;
+      Serial.printf("[%s] %s | LDR:%u(F2:%d) T:%.1fC FLM:%u | IR:%d DR:%d PIR:%d | SRV:%d | FLT:%s | Heap:%lu\n",
+                    toAppName(localSt.activeApp), toPortalSafeState(localSt.safetyState),
+                    localSt.ambientAdc, localSt.factor2Met ? 1 : 0, localSt.tempC, localSt.flameAdc,
+                    localSt.irDanger ? 1 : 0, localSt.doorOpen ? 1 : 0, localSt.pirApproach ? 1 : 0,
+                    localSt.servoAngle, localSt.faultReason, ESP.getFreeHeap());
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10)); // Deterministic 100 Hz control loop
+  }
+}
+
+// ==================== CORE 0: NETWORK & IOT TASK ====================
+static void networkTask(void* pv) {
+  (void)pv;
+  gIoT.begin();
+  for (;;) {
+    gIoT.tick();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  vTaskDelay(pdMS_TO_TICKS(200));
+  Serial.println(F("\n======================================================="));
+  Serial.println(F(" TECHQUEST 2026 | TEAM ORBIT (15) — MACHINE GUARD"));
+  Serial.println(F(" CLI: [0]=HWTest [1]=Auto [2]=Manual [r]=Reset [s]=I2C"));
+  Serial.println(F("======================================================="));
+
+  gStateMutex = xSemaphoreCreateMutex();
+  gHw.begin();
+
+  // Core 1 = Deterministic Hardware Control | Core 0 = Wi-Fi/MQTT/HTTPS/Dashboard
+  xTaskCreatePinnedToCore(controlTask, "controlTask", 6144,  nullptr, 2, nullptr, 1);
+  xTaskCreatePinnedToCore(networkTask, "networkTask", 10240, nullptr, 1, nullptr, 0);
+}
+
+void loop() {
+  vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
+
+FILE: src/hw_drivers.cpp
+#include <Arduino.h>
+#include <math.h>
+#include "driver/rtc_io.h"
+#include "hw_drivers.h"
+
+// ==================== DebouncedButton ====================
+DebouncedButton::DebouncedButton(uint8_t pin) : pin_(pin) {}
+
+void DebouncedButton::begin() {
+  pinMode(pin_, INPUT_PULLUP);
+  stable_ = digitalRead(pin_);
+  lastRaw_ = stable_;
+}
+
+void DebouncedButton::update(uint32_t now) {
+  fellEdge_ = false;
+  bool raw = digitalRead(pin_);
+  if (raw != lastRaw_) {
+    lastRaw_ = raw;
+    lastChangeMs_ = now;
+  }
+  if ((now - lastChangeMs_) >= DEBOUNCE_MS && raw != stable_) {
+    stable_ = raw;
+    if (stable_ == LOW) {
+      fellEdge_ = true;
+      pressStartMs_ = now;
+    }
+  }
+}
+
+uint32_t DebouncedButton::heldMs(uint32_t now) const {
+  return isPressed() ? (now - pressStartMs_) : 0;
+}
+
+// ==================== PassiveBuzzer (LEDC Timer 2 Isolated) ====================
+void PassiveBuzzer::begin() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttachChannel(PIN_BUZZER, 2000, 8, BUZZER_LEDC_CH);
+#else
+  ledcSetup(BUZZER_LEDC_CH, 2000, 8);
+  ledcAttachPin(PIN_BUZZER, BUZZER_LEDC_CH);
+#endif
+  writeFreq(0);
+}
+
+void PassiveBuzzer::writeFreq(uint32_t hz) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWriteTone(PIN_BUZZER, hz);
+#else
+  ledcWriteTone(BUZZER_LEDC_CH, hz);
+#endif
+}
+
+void PassiveBuzzer::beep(uint32_t freqHz, uint32_t durationMs) {
+  sirenActive_ = false;
+  writeFreq(freqHz);
+  stopAtMs_ = millis() + durationMs;
+  active_ = true;
+}
+
+void PassiveBuzzer::setSiren(bool enable) {
+  if (enable && !sirenActive_) {
+    sirenActive_ = true;
+    active_ = false;
+    sirenToggleMs_ = 0;
+  } else if (!enable && sirenActive_) {
+    sirenActive_ = false;
+    writeFreq(0);
+  }
+}
+
+void PassiveBuzzer::tick(uint32_t now) {
+  if (sirenActive_) {
+    if ((now - sirenToggleMs_) >= 180) {
+      sirenToggleMs_ = now;
+      sirenHigh_ = !sirenHigh_;
+      writeFreq(sirenHigh_ ? 2700 : 1650);
+    }
+    return;
+  }
+  if (active_ && (int32_t)(now - stopAtMs_) >= 0) {
+    writeFreq(0);
+    active_ = false;
+  }
+}
+
+// ==================== SmoothServo (Native LEDC Timer 0 Exclusive) ====================
+static void writeServoLedc(int angleDeg) {
+  int a = constrain(angleDeg, 0, 180);
+  uint32_t us = 500UL + (static_cast<uint32_t>(a) * 1900UL) / 180UL;
+  uint32_t duty = (us * 16384UL) / 20000UL; // 14-bit @ 50Hz
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(PIN_SERVO, duty);
+#else
+  ledcWrite(0, duty);
+#endif
+}
+
+void SmoothServo::begin() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttachChannel(PIN_SERVO, 50, 14, 0); // Channel 0 -> Timer 0
+#else
+  ledcSetup(0, 50, 14);
+  ledcAttachPin(PIN_SERVO, 0);
+#endif
+  current_ = SERVO_ANGLE_LOCKED;
+  target_  = SERVO_ANGLE_LOCKED;
+  writeServoLedc(current_);
+}
+
+void SmoothServo::setTarget(int angleDeg) {
+  target_ = constrain(angleDeg, SERVO_ANGLE_LOCKED, SERVO_ANGLE_UNLOCKED);
+}
+
+void SmoothServo::emergencyLockNow() {
+  target_ = SERVO_ANGLE_LOCKED;
+  if (current_ > SERVO_ANGLE_LOCKED) {
+    current_ = max(SERVO_ANGLE_LOCKED, current_ - 30);
+    writeServoLedc(current_);
+  }
+}
+
+void SmoothServo::tick(uint32_t now) {
+  if (current_ == target_) return;
+  if ((now - lastStepMs_) < SERVO_STEP_MS) return;
+  lastStepMs_ = now;
+  if (current_ < target_) {
+    current_ = min(current_ + SERVO_STEP_DEG, target_);
+  } else {
+    current_ = max(current_ - SERVO_STEP_DEG, target_);
+  }
+  writeServoLedc(current_);
+}
+
+// ==================== RgbStackLight ====================
+void RgbStackLight::begin() {
+#if ENABLE_RGB_LED
+  pinMode(PIN_RGB_R, OUTPUT);
+  pinMode(PIN_RGB_G, OUTPUT);
+  pinMode(PIN_RGB_B, OUTPUT);
+  set(false, false, true);
+#endif
+}
+
+void RgbStackLight::set(bool r, bool g, bool b) {
+#if ENABLE_RGB_LED
+  digitalWrite(PIN_RGB_R, RGB_COMMON_ANODE ? !r : r);
+  digitalWrite(PIN_RGB_G, RGB_COMMON_ANODE ? !g : g);
+  digitalWrite(PIN_RGB_B, RGB_COMMON_ANODE ? !b : b);
+#else
+  (void)r; (void)g; (void)b;
+#endif
+}
+
+void RgbStackLight::updateFromState(uint32_t now, const SharedState& st) {
+  if (st.safetyState == SafetyState::TAMPER_ALARM || st.safetyState == SafetyState::LOCKOUT) {
+    bool blink = ((now / 250) % 2) == 0;
+    set(blink, false, false); // Flashing Red Alarm
+  } else if (st.safetyState == SafetyState::UNLOCKED) {
+    set(false, true, false);  // Solid Green Authorized
+  } else if (st.pirApproach || st.safetyState == SafetyState::PIN_ENTRY ||
+             st.safetyState == SafetyState::FACTOR2_WAIT) {
+    set(true, true, false);   // Yellow Approach / Auth Active
+  } else {
+    set(false, false, true);  // Solid Blue Safe Standby
+  }
+}
+
+// ==================== HardwareDrivers ====================
+HardwareDrivers::HardwareDrivers()
+    : btnA(PIN_BTN_A),
+      btnB(PIN_BTN_B),
+      oled_(128, 64, &Wire, -1),
+      dht_(PIN_DHT11, DHT11) {}
+
+void HardwareDrivers::begin() {
+  // I2C0 Init with strict 50ms timeout so wire-pull never hangs >500ms
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 100000);
+  Wire.setTimeOut(I2C_TIMEOUT_MS);
+  scanI2C();
+
+  oledAtBoot = probeI2C(I2C_ADDR_OLED);
+  if (oledAtBoot) {
+    oled_.begin(SSD1306_SWITCHCAPVCC, I2C_ADDR_OLED);
+    oled_.clearDisplay();
+    oled_.setTextColor(SSD1306_WHITE);
+    oled_.setTextSize(1);
+    oled_.setCursor(0, 0);
+    oled_.println(F("TEAM ORBIT (15)"));
+    oled_.println(F("MACHINE GUARD BOOT"));
+    oled_.display();
+  }
+
+#if ENABLE_MPU6050
+  mpuAtBoot = probeI2C(I2C_ADDR_MPU6050);
+  if (mpuAtBoot) {
+    Wire.beginTransmission(I2C_ADDR_MPU6050);
+    Wire.write(0x6B); // PWR_MGMT_1
+    Wire.write(0x00); // Wake up MPU6050/clone
+    uint8_t wakeOk = Wire.endTransmission();
+    Wire.beginTransmission(I2C_ADDR_MPU6050);
+    Wire.write(0x1C); // ACCEL_CONFIG
+    Wire.write(0x08); // AFS_SEL = 1 => ±4g (8192 LSB/g), so >1.85g does not clip
+    uint8_t cfgOk = Wire.endTransmission();
+    if (wakeOk == 0 && cfgOk == 0) {
+      Serial.println(F("[MPU6050] Detected at 0x68, awake, ACCEL_CONFIG ±4g."));
+    } else if (wakeOk == 0) {
+      Serial.println(F("[MPU6050] Wake OK at 0x68; ACCEL_CONFIG write failed."));
+    } else {
+      mpuAtBoot = false;
+    }
+  }
+#endif
+
+  // ADC1 Init + Hardware RTC Pulldown (deterministic <10 on wire pull)
+  analogReadResolution(12);
+  (void)analogRead(PIN_ADC_LDR);
+  analogSetPinAttenuation(PIN_ADC_LDR, ADC_11db);
+  rtc_gpio_pulldown_en(GPIO_NUM_32);
+  rtc_gpio_pullup_dis(GPIO_NUM_32);
+
+#if ENABLE_FLAME_SENSOR
+  (void)analogRead(PIN_ADC_FLAME);
+  analogSetPinAttenuation(PIN_ADC_FLAME, ADC_11db);
+  rtc_gpio_pulldown_en(GPIO_NUM_33);
+  rtc_gpio_pullup_dis(GPIO_NUM_33);
+#endif
+
+#if ENABLE_DHT11
+  dht_.begin();
+#endif
+
+  pinMode(PIN_PIR, INPUT);
+#if ENABLE_IR_ZONE
+  pinMode(PIN_IR_ZONE, INPUT_PULLUP);
+#endif
+#if ENABLE_REED_DOOR
+  pinMode(PIN_REED_DOOR, INPUT_PULLUP);
+#endif
+
+#if ENABLE_RELAY
+  pinMode(PIN_RELAY_OPTIONAL, OUTPUT);
+  setRelaySafe(false);
+#endif
+
+  btnA.begin();
+  btnB.begin();
+  servo.begin();
+  buzzer.begin();
+  rgb.begin();
+}
+
+bool HardwareDrivers::probeI2C(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return (Wire.endTransmission() == 0);
+}
+
+void HardwareDrivers::scanI2C() {
+  Serial.println(F("[I2C] Scanning bus (SDA=21, SCL=22)..."));
+  uint8_t found = 0;
+  for (uint8_t addr = 1; addr < 127; ++addr) {
+    if (probeI2C(addr)) {
+      Serial.printf("  -> Found 0x%02X", addr);
+      if (addr == I2C_ADDR_OLED)    Serial.print(F(" (SSD1306 OLED)"));
+      if (addr == I2C_ADDR_MPU6050) Serial.print(F(" (MPU6050 IMU)"));
+      Serial.println();
+      ++found;
+    }
+  }
+  if (found == 0) {
+    Serial.println(F("  -> WARNING: No I2C devices found!"));
+  }
+}
+
+void HardwareDrivers::setRelaySafe(bool machineEnable) {
+#if ENABLE_RELAY
+  bool level = RELAY_ACTIVE_LOW ? !machineEnable : machineEnable;
+  digitalWrite(PIN_RELAY_OPTIONAL, level);
+#else
+  (void)machineEnable;
+#endif
+}
+
+const char* HardwareDrivers::activeCriticalFault() const {
+  if (i2cFault)      return "I2C_WIRECUT";
+  if (adcFault)      return "ADC_LINE_FLT";
+  if (flameHazard)   return "FIRE_HAZARD";
+  if (overheatFault) return "OVERHEAT_FLT";
+  if (irDanger)      return "IR_DANGER_ZONE";
+  if (doorOpen)      return "DOOR_OPEN";
+  if (mpuTamper)     return "MPU_TAMPER";
+  return nullptr;
+}
+
+void HardwareDrivers::pollAll(uint32_t now, uint16_t ldrLow, uint16_t ldrHigh,
+                              bool ldrBelow, float maxTempC) {
+  // Fast 100 Hz tasks
+  btnA.update(now);
+  btnB.update(now);
+  servo.tick(now);
+  buzzer.tick(now);
+
+  // 10 Hz Watchdog & Fast Safety Interlocks (~200 ms wire-cut detection)
+  if ((now - lastWatchdogMs_) >= WATCHDOG_PERIOD_MS) {
+    lastWatchdogMs_ = now;
+
+    // 1. I2C Wire-Cut Watchdog
+    bool busOk = true;
+    if (oledAtBoot && !probeI2C(I2C_ADDR_OLED))    busOk = false;
+    if (mpuAtBoot  && !probeI2C(I2C_ADDR_MPU6050)) busOk = false;
+
+    if (!busOk) {
+      if (i2cFailStreak_ < 2) ++i2cFailStreak_;
+      if (i2cFailStreak_ >= 2) i2cFault = true;
+    } else {
+      if (i2cFault && oledAtBoot) {
+        oled_.begin(SSD1306_SWITCHCAPVCC, I2C_ADDR_OLED);
+      }
+      i2cFailStreak_ = 0;
+      i2cFault = false;
+    }
+
+    // 2. MPU6050 shock (>1.85 g at ±4g / 8192 LSB/g). Polled with the
+    //    100 ms watchdog so a wire-cut is still flagged well under 500 ms.
+    //    The 1000 ms grace applies only to the shock flag, not to I2C/ADC.
+#if ENABLE_MPU6050
+    if (mpuAtBoot && !i2cFault) {
+      static uint32_t mpuReadyMs = 0;
+      if (mpuReadyMs == 0) mpuReadyMs = now + MPU_BOOT_GRACE_MS;
+      const bool shockArmed = ((int32_t)(now - mpuReadyMs) >= 0);
+
+      Wire.beginTransmission(I2C_ADDR_MPU6050);
+      Wire.write(0x3B); // ACCEL_XOUT_H
+      if (Wire.endTransmission(false) == 0 &&
+          Wire.requestFrom((uint8_t)I2C_ADDR_MPU6050, (uint8_t)6) == 6) {
+        int16_t rx = (int16_t)((Wire.read() << 8) | Wire.read());
+        int16_t ry = (int16_t)((Wire.read() << 8) | Wire.read());
+        int16_t rz = (int16_t)((Wire.read() << 8) | Wire.read());
+
+        float axG = rx / MPU_ACCEL_LSB_PER_G;
+        float ayG = ry / MPU_ACCEL_LSB_PER_G;
+        float azG = rz / MPU_ACCEL_LSB_PER_G;
+        float totalG = sqrtf(axG * axG + ayG * ayG + azG * azG);
+        mpuTamper = shockArmed && (totalG > MPU_SHOCK_G);
+      } else if (!shockArmed) {
+        mpuTamper = false;
+      }
+    } else {
+      mpuTamper = false;
+    }
+#else
+    mpuTamper = false;
+#endif
+
+    // 3. ADC1 Line Supervision (LDR: <10 or >4085) + Hysteresis Filter
+    uint32_t acc = 0;
+    for (int i = 0; i < 4; ++i) acc += analogRead(PIN_ADC_LDR);
+    ldrRaw = static_cast<uint16_t>(acc >> 2);
+    adcFault = (ldrRaw < ADC_FAULT_LOW || ldrRaw > ADC_FAULT_HIGH);
+
+    if (!adcFault) {
+      if (ldrBelow) {
+        if (!factor2Met && ldrRaw <= ldrLow)       factor2Met = true;
+        else if (factor2Met && ldrRaw >= ldrHigh)  factor2Met = false;
+      } else {
+        if (!factor2Met && ldrRaw >= ldrHigh)      factor2Met = true;
+        else if (factor2Met && ldrRaw <= ldrLow)   factor2Met = false;
+      }
+    } else {
+      factor2Met = false;
+    }
+
+    // 4. Fire Detection (Flame AO drops below FLAME_ALARM_TH under IR flame)
+#if ENABLE_FLAME_SENSOR
+    uint32_t facc = 0;
+    for (int i = 0; i < 4; ++i) facc += analogRead(PIN_ADC_FLAME);
+    flameRaw = static_cast<uint16_t>(facc >> 2);
+    flameHazard = (flameRaw < FLAME_ALARM_TH);
+#else
+    flameHazard = false;
+#endif
+
+    // 5. Digital Safety Interlocks
+    pirApproach = (digitalRead(PIN_PIR) == HIGH);
+#if ENABLE_IR_ZONE
+    irDanger = (digitalRead(PIN_IR_ZONE) == IR_TRIGGER_LEVEL);
+#else
+    irDanger = false;
+#endif
+#if ENABLE_REED_DOOR
+    doorOpen = (digitalRead(PIN_REED_DOOR) != REED_CLOSED_LEVEL);
+#else
+    doorOpen = false;
+#endif
+  }
+
+  // DHT11 Overheating Poll (every 2.5 s)
+#if ENABLE_DHT11
+  if ((now - lastDhtMs_) >= DHT_POLL_PERIOD_MS) {
+    lastDhtMs_ = now;
+    float t = dht_.readTemperature();
+    if (!isnan(t) && t > -10.0f && t < 100.0f) {
+      tempC = t;
+      if (!overheatFault && tempC >= maxTempC) {
+        overheatFault = true;
+      } else if (overheatFault && tempC <= (maxTempC - TEMP_HYSTERESIS_C)) {
+        overheatFault = false;
+      }
+    }
+  }
+#else
+  overheatFault = false;
+#endif
+}
+
+void HardwareDrivers::renderOled(uint32_t now, const SharedState& snap) {
+  if (!oledAtBoot || i2cFault) return;
+  if ((now - lastOledMs_) < OLED_REFRESH_MS) return;
+  lastOledMs_ = now;
+
+  oled_.clearDisplay();
+  oled_.setTextSize(1);
+  oled_.setTextColor(SSD1306_WHITE);
+
+  // Header
+  oled_.setCursor(0, 0);
+  oled_.printf("ORBIT15 %s %s",
+               snap.activeApp == AppId::AUTO_SMART ? "AUTO" :
+               (snap.activeApp == AppId::MANUAL_OVERRIDE ? "MAN " : "TEST"),
+               snap.mqttConnected ? "MQTT" : (snap.apFallback ? "AP" : "NET"));
+  oled_.drawFastHLine(0, 10, 128, SSD1306_WHITE);
+
+  // State + Masked PIN
+  oled_.setCursor(0, 13);
+  oled_.printf("%s PIN:", toPortalSafeState(snap.safetyState));
+  for (uint8_t i = 0; i < PASSCODE_LENGTH; ++i) {
+    oled_.print(i < snap.pinDigitsIn ? '*' : '_');
+  }
+
+  // Analog Sensors
+  oled_.setCursor(0, 25);
+  oled_.printf("LDR:%4u%c T:%.1fC", snap.ambientAdc, snap.factor2Met ? '+' : '-', snap.tempC);
+
+  // Safety Matrix
+  oled_.setCursor(0, 37);
+  oled_.printf("IR:%d DR:%d FR:%d PR:%d",
+               snap.irDanger ? 1 : 0, snap.doorOpen ? 1 : 0,
+               snap.flameHazard ? 1 : 0, snap.pirApproach ? 1 : 0);
+
+  // Fault Diagnosis or Servo + IP
+  oled_.setCursor(0, 50);
+  if (snap.tamperAlert) {
+    oled_.printf("FLT:%s", snap.faultReason);
+  } else {
+    oled_.printf("S:%2d %s", snap.servoAngle, snap.ipAddress);
+  }
+  oled_.display();
+}
+
+
+FILE: src/web_iot.cpp
+#include <Arduino.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <string.h>
+#include "web_iot.h"
+
+static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0a0f1a">
+<title>Team Orbit (15) — Machine Guard Dashboard</title>
+<style>
+  :root{
+    --bg:#0a0f1a; --bg2:#0e1524; --card:#121b2d; --card2:#16213a; --line:#22304a;
+    --txt:#e6edf7; --mut:#8a9bb8; --acc:#3b9eff; --acc2:#6dbbff;
+    --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --idle:#64748b;
+    --r:14px; --shadow:0 1px 0 rgba(255,255,255,.03) inset,0 8px 24px rgba(0,0,0,.28);
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:14px;line-height:1.4;
+       color:var(--txt);background:radial-gradient(1200px 500px at 70% -10%,#14233f 0%,transparent 60%),var(--bg);min-height:100vh}
+  .wrap{max-width:1120px;margin:0 auto;padding:18px 16px 40px}
+
+  /* ---------- header ---------- */
+  header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+  .brand{display:flex;align-items:center;gap:12px}
+  .logo{width:40px;height:40px;border-radius:11px;display:grid;place-items:center;
+        background:linear-gradient(135deg,#1d4ed8,#38bdf8);box-shadow:0 4px 14px rgba(56,189,248,.35)}
+  .logo svg{width:22px;height:22px;stroke:#fff}
+  .brand h1{margin:0;font-size:17px;font-weight:700;letter-spacing:.2px}
+  .brand p{margin:2px 0 0;font-size:12px;color:var(--mut)}
+  .pills{display:flex;flex-wrap:wrap;gap:8px}
+  .pill{display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border-radius:999px;background:var(--card);
+        border:1px solid var(--line);font-size:12px;color:var(--mut);white-space:nowrap}
+  .pill b{color:var(--txt);font-weight:600}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--idle);flex:none}
+  .pill[data-l=ok] .dot{background:var(--ok);box-shadow:0 0 0 3px rgba(52,211,153,.15)}
+  .pill[data-l=warn] .dot{background:var(--warn);box-shadow:0 0 0 3px rgba(251,191,36,.15)}
+  .pill[data-l=bad] .dot{background:var(--bad);box-shadow:0 0 0 3px rgba(248,113,113,.15)}
+  .pill[data-l=ok] #live-dot{animation:pulse 1.6s infinite}
+  @keyframes pulse{50%{opacity:.35}}
+
+  /* ---------- alert banner ---------- */
+  #banner{display:none;align-items:center;gap:12px;margin-bottom:14px;padding:12px 16px;border-radius:var(--r);
+          background:linear-gradient(90deg,rgba(185,28,28,.35),rgba(185,28,28,.12));border:1px solid rgba(248,113,113,.55)}
+  #banner.show{display:flex;animation:flash 1.4s infinite}
+  #banner svg{width:22px;height:22px;stroke:var(--bad);flex:none}
+  #banner b{display:block;font-size:13px}
+  #banner span{font-size:12px;color:#fecaca}
+  @keyframes flash{50%{border-color:rgba(248,113,113,.15)}}
+
+  /* ---------- layout ---------- */
+  .grid{display:grid;gap:14px;grid-template-columns:repeat(12,1fr)}
+  .c4{grid-column:span 4}.c5{grid-column:span 5}.c6{grid-column:span 6}.c7{grid-column:span 7}.c8{grid-column:span 8}.c12{grid-column:span 12}
+  @media(max-width:900px){.c4,.c5,.c6,.c7,.c8{grid-column:span 12}}
+  .card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:var(--r);
+        padding:16px;box-shadow:var(--shadow)}
+  .card h2{margin:0 0 12px;font-size:11px;font-weight:700;letter-spacing:1.1px;text-transform:uppercase;color:var(--mut);
+           display:flex;align-items:center;justify-content:space-between}
+
+  /* ---------- hero ---------- */
+  .hero{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+  .shield{width:72px;height:72px;border-radius:20px;display:grid;place-items:center;flex:none;border:1px solid var(--line);background:var(--bg2)}
+  .shield svg{width:36px;height:36px;display:none}
+  .hero[data-s=LOCKED] .shield{background:rgba(100,116,139,.18);border-color:rgba(148,163,184,.4)}
+  .hero[data-s=LOCKED] .i-lock{display:block;stroke:#cbd5e1}
+  .hero[data-s=UNLOCKED] .shield{background:rgba(52,211,153,.14);border-color:rgba(52,211,153,.5)}
+  .hero[data-s=UNLOCKED] .i-open{display:block;stroke:var(--ok)}
+  .hero[data-s=TAMPER_ALARM] .shield{background:rgba(248,113,113,.16);border-color:rgba(248,113,113,.6)}
+  .hero[data-s=TAMPER_ALARM] .i-alert{display:block;stroke:var(--bad)}
+  .hero-t{flex:1;min-width:160px}
+  .state{font-size:26px;font-weight:800;letter-spacing:.3px}
+  .hero[data-s=UNLOCKED] .state{color:var(--ok)}
+  .hero[data-s=TAMPER_ALARM] .state{color:var(--bad)}
+  .state-d{font-size:12.5px;color:var(--mut);margin-top:2px}
+  .gauge{width:132px;text-align:center}
+  .gauge svg{width:132px;height:76px;display:block}
+  .gauge .bg{stroke:var(--line)} .gauge .fg{stroke:var(--acc);transition:stroke-dashoffset .5s ease}
+  .gauge .gv{font-size:18px;font-weight:700;margin-top:-26px;position:relative}
+  .gauge .gl{font-size:10.5px;color:var(--mut);text-transform:uppercase;letter-spacing:.8px}
+
+  /* ---------- KPI ---------- */
+  .kpis{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:16px}
+  @media(min-width:640px){.kpis{grid-template-columns:repeat(4,1fr)}}
+  .kpi{background:var(--bg2);border:1px solid var(--line);border-radius:11px;padding:11px 12px}
+  .kpi small{display:block;font-size:10.5px;letter-spacing:.8px;text-transform:uppercase;color:var(--mut)}
+  .kpi b{display:block;margin-top:4px;font-size:16px;font-weight:700}
+  .t-ok{color:var(--ok)}.t-warn{color:var(--warn)}.t-bad{color:var(--bad)}
+
+  /* ---------- sensor rows ---------- */
+  .row{display:flex;align-items:center;gap:11px;padding:9px 0;border-bottom:1px solid var(--line)}
+  .row:last-child{border-bottom:0;padding-bottom:0}
+  .row .lbl{flex:1;font-size:13px;min-width:0}
+  .row .lbl small{display:block;font-size:11px;color:var(--mut)}
+  .row b{font-size:13px;font-weight:600;text-align:right}
+  .row[data-l=ok] .dot{background:var(--ok)}
+  .row[data-l=warn] .dot{background:var(--warn)}
+  .row[data-l=bad] .dot{background:var(--bad);animation:pulse 1s infinite}
+  .row[data-l=ok] b{color:var(--ok)} .row[data-l=warn] b{color:var(--warn)} .row[data-l=bad] b{color:var(--bad)}
+  .bar{height:5px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:6px}
+  .bar i{display:block;height:100%;width:0;background:var(--ok);transition:width .4s,background .3s}
+
+  /* ---------- controls ---------- */
+  .seg{display:grid;grid-template-columns:repeat(3,1fr);background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:3px;gap:3px}
+  .seg button{background:transparent;color:var(--mut);padding:9px 6px}
+  .seg button.on{background:var(--acc);color:#fff;box-shadow:0 2px 8px rgba(59,158,255,.4)}
+  .lab{font-size:11px;letter-spacing:.8px;text-transform:uppercase;color:var(--mut);margin:14px 0 7px}
+  .lab:first-of-type{margin-top:0}
+  .btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  button{font:inherit;font-size:13px;font-weight:600;border:0;border-radius:9px;padding:10px 12px;cursor:pointer;color:#fff;
+         background:#2563eb;transition:filter .15s,transform .05s,background .2s}
+  button:hover{filter:brightness(1.1)} button:active{transform:translateY(1px)}
+  button:disabled{opacity:.45;cursor:not-allowed;filter:none}
+  button.go{background:#059669} button.sec{background:#334155} button.danger{background:#dc2626}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--mut)}
+  button.full{grid-column:1/-1}
+  button:focus-visible,input:focus-visible{outline:2px solid var(--acc2);outline-offset:2px}
+
+  /* ---------- config form ---------- */
+  .form{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .f label{display:block;font-size:11px;letter-spacing:.6px;text-transform:uppercase;color:var(--mut);margin-bottom:5px}
+  .f.full{grid-column:1/-1}
+  input[type=number]{width:100%;padding:9px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg2);color:var(--txt);font:inherit}
+  .sw{display:flex;align-items:center;justify-content:space-between;background:var(--bg2);border:1px solid var(--line);border-radius:9px;padding:9px 10px}
+  .sw span{font-size:13px}
+  .sw input{appearance:none;width:38px;height:22px;border-radius:11px;background:#334155;position:relative;cursor:pointer;transition:background .2s;margin:0}
+  .sw input::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .2s}
+  .sw input:checked{background:var(--acc)} .sw input:checked::after{transform:translateX(16px)}
+  .actions{display:flex;gap:8px;margin-top:14px}
+  .actions button:first-child{flex:1}
+
+  /* ---------- payload ---------- */
+  details{margin-top:14px}
+  summary{cursor:pointer;font-size:12px;color:var(--mut);user-select:none}
+  pre{margin:8px 0 0;background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:10px;font:11.5px/1.5 ui-monospace,Consolas,monospace;color:#b6c4dc;overflow:auto}
+
+  /* ---------- toast ---------- */
+  #toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:20;max-width:calc(100vw - 32px)}
+  .toast{padding:11px 14px;border-radius:10px;background:#1b2740;border:1px solid var(--line);border-left:4px solid var(--acc);
+         font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.4);animation:in .2s ease}
+  .toast.ok{border-left-color:var(--ok)} .toast.err{border-left-color:var(--bad)}
+  @keyframes in{from{opacity:0;transform:translateY(8px)}}
+
+  body.offline main{opacity:.55;filter:grayscale(.5);transition:.3s}
+  footer{margin-top:22px;text-align:center;font-size:11.5px;color:var(--mut)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div class="brand">
+    <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></svg></div>
+    <div>
+      <h1>Machine Guard</h1>
+      <p>Team Orbit (15) &middot; Smart Industrial Safety Controller</p>
+    </div>
+  </div>
+  <div class="pills">
+    <div class="pill" id="p-net" data-l=""><i class="dot"></i><span id="netlbl">Network</span> <b id="ipv">-</b></div>
+    <div class="pill" id="p-mqtt" data-l=""><i class="dot"></i>MQTT <b id="mqttv">-</b></div>
+    <div class="pill" id="p-http" data-l=""><i class="dot"></i>HTTP <b id="httpv">-</b></div>
+    <div class="pill" id="p-live" data-l=""><i class="dot" id="live-dot"></i><b id="livev">Connecting</b></div>
+  </div>
+</header>
+
+<div id="banner" role="alert">
+  <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l10 18H2L12 3z"/><path d="M12 10v5M12 18h.01"/></svg>
+  <div><b>Safety alarm active</b><span id="banner-t">-</span></div>
+</div>
+
+<main class="grid">
+
+  <!-- STATUS -->
+  <section class="card c7">
+    <h2>System &amp; Guard Status <span id="upd" style="text-transform:none;letter-spacing:0;font-weight:500">-</span></h2>
+    <div class="hero" id="hero" data-s="LOCKED">
+      <div class="shield">
+        <svg class="i-lock" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg>
+        <svg class="i-open" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 017.5-2"/></svg>
+        <svg class="i-alert" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l10 18H2L12 3z"/><path d="M12 10v5M12 18h.01"/></svg>
+      </div>
+      <div class="hero-t">
+        <div class="state" id="st">LOADING</div>
+        <div class="state-d" id="st-d">Waiting for first telemetry&hellip;</div>
+      </div>
+      <div class="gauge">
+        <svg viewBox="0 0 120 70"><path class="bg" d="M10 62A50 50 0 0 1 110 62" fill="none" stroke-width="9" stroke-linecap="round"/>
+          <path class="fg" id="arc" d="M10 62A50 50 0 0 1 110 62" fill="none" stroke-width="9" stroke-linecap="round" stroke-dasharray="157.1" stroke-dashoffset="157.1"/></svg>
+        <div class="gv" id="srv">0&deg;</div>
+        <div class="gl">Guard servo</div>
+      </div>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi"><small>App mode</small><b id="mode">-</b></div>
+      <div class="kpi"><small>Machine interlock</small><b id="pwr">-</b></div>
+      <div class="kpi"><small>Failed PIN attempts</small><b id="tries">0</b></div>
+      <div class="kpi"><small>Free heap</small><b id="heap">-</b></div>
+    </div>
+    <div class="row" style="margin-top:12px" data-l="ok" id="r-flt">
+      <i class="dot"></i><div class="lbl">Fault diagnosis<small>Latest controller report</small></div><b id="flt">OK</b>
+    </div>
+  </section>
+
+  <!-- CONTROL -->
+  <section class="card c5">
+    <h2>Operator Control</h2>
+    <div class="lab">Operating mode</div>
+    <div class="seg" id="seg">
+      <button data-m="1" onclick="setMode(1)">Auto Guard</button>
+      <button data-m="2" onclick="setMode(2)">Manual</button>
+      <button data-m="0" onclick="setMode(0)">HW Test</button>
+    </div>
+    <div class="lab">Guard actuator</div>
+    <div class="btns">
+      <button class="go" onclick="setServo(90)">Unlock 90&deg;</button>
+      <button class="sec" onclick="setServo(0)">Lock 0&deg;</button>
+    </div>
+    <div class="lab">Alarm</div>
+    <div class="btns"><button class="danger full" id="clr" onclick="clearAlarm()">Clear alarm / lockout</button></div>
+    <div style="font-size:11.5px;color:var(--mut);margin-top:10px">Servo commands switch to Manual automatically and are blocked while a fault is active.</div>
+  </section>
+
+  <!-- SENSORS -->
+  <section class="card c7">
+    <h2>Safety Sensors &amp; Watchdog</h2>
+    <div class="grid" style="gap:0 24px">
+      <div class="c6">
+        <div class="row" data-l=""><i class="dot"></i><div class="lbl">Worker approach<small>PIR</small></div><b id="pir">-</b></div>
+        <div class="row" data-l=""><i class="dot"></i><div class="lbl">Danger zone<small>IR avoidance</small></div><b id="ir">-</b></div>
+        <div class="row" data-l=""><i class="dot"></i><div class="lbl">Safety door<small>Reed switch</small></div><b id="door">-</b></div>
+        <div class="row" data-l=""><i class="dot"></i><div class="lbl">Fire detector<small>Flame sensor (AO)</small></div><b id="flame">-</b></div>
+      </div>
+      <div class="c6">
+        <div class="row" data-l="" id="r-temp" style="display:block">
+          <div style="display:flex;align-items:center;gap:11px"><i class="dot"></i><div class="lbl">Temperature<small>DHT11 &middot; limit <span id="tlim">-</span></small></div><b id="temp">-</b></div>
+          <div class="bar"><i id="tbar"></i></div>
+        </div>
+        <div class="row" data-l=""><i class="dot"></i><div class="lbl">Optical factor 2<small>LDR reading</small></div><b id="adc">-</b></div>
+        <div class="row" data-l=""><i class="dot"></i><div class="lbl">I&sup2;C bus<small>OLED / MPU6050</small></div><b id="i2c">-</b></div>
+        <div class="row" data-l=""><i class="dot"></i><div class="lbl">Motion / tilt tamper<small>MPU6050</small></div><b id="mpu">-</b></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CONFIG -->
+  <section class="card c5">
+    <h2>Thresholds <span style="text-transform:none;letter-spacing:0;font-weight:500">saved to NVS</span></h2>
+    <div class="form">
+      <div class="f"><label for="lo">LDR low</label><input id="lo" type="number" min="20" max="4000" inputmode="numeric"></div>
+      <div class="f"><label for="hi">LDR high</label><input id="hi" type="number" min="50" max="4050" inputmode="numeric"></div>
+      <div class="f"><label for="tmax">Overheat limit (&deg;C)</label><input id="tmax" type="number" step="0.5" min="25" max="80"></div>
+      <div class="f"><label for="bel">Factor 2 logic</label><label class="sw" style="margin:0;text-transform:none;letter-spacing:0;font-size:13px;color:var(--txt)"><span>Below low</span><input id="bel" type="checkbox"></label></div>
+    </div>
+    <div class="actions">
+      <button id="save" onclick="saveCfg()">Save thresholds</button>
+      <button class="ghost" onclick="reloadCfg()" title="Reload values from device">Reset</button>
+    </div>
+    <details>
+      <summary>Portal telemetry payload</summary>
+      <pre id="jsonview">{}</pre>
+    </details>
+  </section>
+
+</main>
+
+<footer>Team Orbit (15) &middot; SoftAP fallback <b>192.168.4.1</b> &middot; refreshes every 0.75 s</footer>
+</div>
+<div id="toasts"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let cfgInit = false, curMode = '', fails = 0, lastD = null, clrTimer = null;
+
+const DESC = {
+  LOCKED: 'Guard engaged. Machine access is secured.',
+  UNLOCKED: 'Authorized access granted. Guard is open.',
+  TAMPER_ALARM: 'Alarm active. Machine is shut down until cleared.'
+};
+
+function setRow(id, text, lvl){
+  const v = $(id); v.textContent = text;
+  const r = v.closest('.row'); if (r) r.dataset.l = lvl;
+}
+function setPill(id, lvl){ $(id).dataset.l = lvl; }
+function setKpi(id, text, cls){ const n = $(id); n.textContent = text; n.className = cls || ''; }
+function toast(msg, type){
+  const t = document.createElement('div');
+  t.className = 'toast ' + (type || '');
+  t.textContent = msg;
+  $('toasts').appendChild(t);
+  setTimeout(() => t.remove(), 3200);
+}
+function modeIndex(name){
+  if (/MAN/i.test(name)) return 2;
+  if (/TEST|HW/i.test(name)) return 0;
+  if (/AUTO|GUARD/i.test(name)) return 1;
+  return -1;
+}
+
+function render(d){
+  curMode = d.app_mode;
+  const s = d.safe_state;
+  $('hero').dataset.s = s;
+  $('st').textContent = s.replace('_', ' ');
+  $('st-d').textContent = DESC[s] || '';
+
+  const alarm = d.tamper_alert || s === 'TAMPER_ALARM';
+  $('banner').classList.toggle('show', alarm);
+  $('banner-t').textContent = d.fault_reason || 'Unspecified fault';
+
+  // network pills
+  $('netlbl').textContent = d.ap_fallback ? 'SoftAP' : 'Wi-Fi';
+  $('ipv').textContent = d.ip_addr || '-';
+  setPill('p-net', d.ap_fallback ? 'warn' : 'ok');
+  $('mqttv').textContent = d.mqtt_ok ? 'Connected' : 'Offline';
+  setPill('p-mqtt', d.mqtt_ok ? 'ok' : 'warn');
+  $('httpv').textContent = d.http_code;
+  setPill('p-http', d.http_code >= 200 && d.http_code < 300 ? 'ok' : (d.http_code ? 'bad' : ''));
+
+  // kpis
+  setKpi('mode', d.app_mode);
+  setKpi('pwr', d.machine_enabled ? 'ENABLED' : 'SHUTDOWN', d.machine_enabled ? 't-ok' : 't-bad');
+  setKpi('tries', d.failed_attempts, d.failed_attempts > 0 ? 't-warn' : '');
+  setKpi('heap', (d.free_heap / 1024).toFixed(1) + ' KB');
+  $('flt').textContent = d.fault_reason;
+  $('r-flt').dataset.l = d.tamper_alert ? 'bad' : 'ok';
+
+  // servo gauge
+  const a = Math.max(0, Math.min(90, d.servo_angle));
+  $('arc').style.strokeDashoffset = (157.1 * (1 - a / 90)).toFixed(1);
+  $('srv').textContent = d.servo_angle + '°';
+
+  // sensors
+  setRow('pir', d.pir_approach ? 'WORKER NEAR' : 'CLEAR', d.pir_approach ? 'warn' : 'ok');
+  setRow('ir', d.ir_danger ? 'BREACH' : 'CLEAR', d.ir_danger ? 'bad' : 'ok');
+  setRow('door', d.door_open ? 'OPEN (TRIP)' : 'CLOSED', d.door_open ? 'bad' : 'ok');
+  setRow('flame', d.flame_adc + (d.flame_hazard ? ' · FIRE' : ' · OK'), d.flame_hazard ? 'bad' : 'ok');
+
+  const tc = Number(d.temp_c), tm = Number(d.max_temp_c) || 1;
+  setRow('temp', tc.toFixed(1) + ' °C' + (d.overheat ? ' HIGH' : ''), d.overheat ? 'bad' : (tc / tm > 0.85 ? 'warn' : 'ok'));
+  $('r-temp').dataset.l = d.overheat ? 'bad' : (tc / tm > 0.85 ? 'warn' : 'ok');
+  $('tlim').textContent = tm.toFixed(1) + ' °C';
+  const pct = Math.max(0, Math.min(100, tc / tm * 100));
+  const tb = $('tbar'); tb.style.width = pct + '%';
+  tb.style.background = d.overheat ? 'var(--bad)' : (pct > 85 ? 'var(--warn)' : 'var(--ok)');
+
+  setRow('adc', d.ambient_sensor_value + (d.factor2_met ? ' · MET' : ''), d.factor2_met ? 'ok' : '');
+  const bus = d.i2c_fault ? 'WIRE CUT' : (d.mpu_present ? 'OK · OLED+MPU' : 'OK · OLED only');
+  setRow('i2c', bus, d.i2c_fault ? 'bad' : 'ok');
+  setRow('mpu', d.mpu_tamper ? 'TAMPER' : (d.mpu_present ? 'ARMED' : 'NO MPU'), d.mpu_tamper ? 'bad' : (d.mpu_present ? 'ok' : 'warn'));
+
+  // mode selector highlight
+  const mi = modeIndex(d.app_mode);
+  document.querySelectorAll('#seg button').forEach(b => b.classList.toggle('on', +b.dataset.m === mi));
+
+  $('jsonview').textContent = JSON.stringify({
+    safe_state: d.safe_state, tamper_alert: d.tamper_alert, failed_attempts: d.failed_attempts,
+    ambient_sensor_value: d.ambient_sensor_value, servo_angle: d.servo_angle, topic: d.topic
+  }, null, 2);
+
+  if (!cfgInit) loadCfg(d);
+  $('upd').textContent = 'Updated ' + new Date().toLocaleTimeString();
+}
+
+function loadCfg(d){
+  $('lo').value = d.ldr_low; $('hi').value = d.ldr_high;
+  $('bel').checked = !!d.ldr_below; $('tmax').value = d.max_temp_c;
+  cfgInit = true;
+}
+function reloadCfg(){ if (lastD) { loadCfg(lastD); toast('Values reloaded from device'); } }
+
+function setLive(ok){
+  document.body.classList.toggle('offline', !ok);
+  $('livev').textContent = ok ? 'Live' : 'Offline';
+  setPill('p-live', ok ? 'ok' : 'bad');
+}
+
+async function poll(){
+  if (document.hidden) { setTimeout(poll, 1000); return; }
+  try{
+    const r = await fetch('/api/state', {cache: 'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    lastD = await r.json();
+    fails = 0; setLive(true); render(lastD);
+  }catch(e){
+    if (++fails >= 2) setLive(false);
+  }
+  setTimeout(poll, 750);   // sequential polling: never queues requests on the ESP32
+}
+
+async function sendRaw(payload){
+  const r = await fetch('/api/command', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((d.err || ('HTTP ' + r.status)).replace(/_/g, ' '));
+  return d;
+}
+const refresh = ms => setTimeout(async () => {
+  try { lastD = await (await fetch('/api/state', {cache: 'no-store'})).json(); render(lastD); } catch(e){}
+}, ms);
+
+async function setMode(v){
+  try{ await sendRaw({cmd: 'mode', val: v}); toast('Mode updated', 'ok'); refresh(180); }
+  catch(e){ toast('Mode error: ' + e.message, 'err'); }
+}
+async function setServo(angle){
+  try{
+    if (curMode !== 'MANUAL_OVR') { await sendRaw({cmd: 'mode', val: 2}); await new Promise(r => setTimeout(r, 140)); }
+    await sendRaw({cmd: 'servo', val: angle});
+    toast('Servo set to ' + angle + '°', 'ok'); refresh(200);
+  }catch(e){ toast('Blocked: ' + e.message, 'err'); }
+}
+async function clearAlarm(){
+  const b = $('clr');
+  if (!clrTimer) {                       // first click arms, second click confirms
+    b.textContent = 'Tap again to confirm';
+    clrTimer = setTimeout(() => { clrTimer = null; b.textContent = 'Clear alarm / lockout'; }, 3000);
+    return;
+  }
+  clearTimeout(clrTimer); clrTimer = null; b.textContent = 'Clear alarm / lockout';
+  try{ await sendRaw({cmd: 'reset'}); toast('Clear-alarm command sent', 'ok'); refresh(200); }
+  catch(e){ toast('Error: ' + e.message, 'err'); }
+}
+async function saveCfg(){
+  const lo = +$('lo').value, hi = +$('hi').value, tm = +$('tmax').value;
+  if (lo < 20 || hi > 4050 || lo >= hi) return toast('LDR range invalid (20 ≤ low < high ≤ 4050)', 'err');
+  if (tm < 25 || tm > 80) return toast('Overheat limit must be 25–80 °C', 'err');
+  const b = $('save'); b.disabled = true;
+  try{
+    await sendRaw({cmd: 'config', low: lo, high: hi, below: $('bel').checked, tmax: tm});
+    toast('Thresholds saved to NVS', 'ok'); refresh(250);
+  }catch(e){ toast('Config error: ' + e.message, 'err'); }
+  b.disabled = false;
+}
+
+poll();
+</script>
+</body>
+</html>
+)rawliteral";
+
+WebIoTService::WebIoTService() : server_(80), mqtt_(wifiClient_) {}
+
+void WebIoTService::begin() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(SOFTAP_SSID, SOFTAP_PASS);
+  WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
+
+  wifiClient_.setTimeout(2);
+  mqtt_.setSocketTimeout(2);
+  mqtt_.setServer(MQTT_BROKER_HOST, MQTT_BROKER_PORT);
+  mqtt_.setBufferSize(512);
+
+  setupRoutes();
+  server_.begin();
+  Serial.printf("[IOT] STA -> %s | SoftAP fallback -> %s (%s)\n",
+                WIFI_STA_SSID, SOFTAP_SSID, WiFi.softAPIP().toString().c_str());
+}
+
+void WebIoTService::setupRoutes() {
+  server_.on("/", HTTP_GET, [this]() { handleRoot(); });
+  server_.on("/api/state", HTTP_GET, [this]() { handleGetState(); });
+  server_.on("/api/command", HTTP_POST, [this]() { handlePostCommand(); });
+}
+
+void WebIoTService::handleRoot() {
+  server_.send_P(200, "text/html", DASHBOARD_HTML);
+}
+
+void WebIoTService::handleGetState() {
+  SharedState snap;
+  {
+    StateLock lock;
+    if (lock.ok()) snap = gSharedState;
+  }
+
+  JsonDocument doc;
+  doc["safe_state"]           = toPortalSafeState(snap.safetyState);
+  doc["tamper_alert"]         = snap.tamperAlert;
+  doc["failed_attempts"]      = snap.failedAttempts;
+  doc["ambient_sensor_value"] = snap.ambientAdc;
+  doc["servo_angle"]          = snap.servoAngle;
+  doc["topic"]                = MQTT_TOPIC_STATUS;
+
+  doc["app_mode"]             = toAppName(snap.activeApp);
+  doc["machine_enabled"]      = snap.machineEnabled;
+  doc["pir_approach"]         = snap.pirApproach;
+  doc["ir_danger"]            = snap.irDanger;
+  doc["door_open"]            = snap.doorOpen;
+  doc["flame_hazard"]         = snap.flameHazard;
+  doc["flame_adc"]            = snap.flameAdc;
+  doc["temp_c"]               = snap.tempC;
+  doc["overheat"]             = snap.overheatFault;
+  doc["mpu_tamper"]           = snap.mpuTamper;
+  doc["i2c_fault"]            = snap.i2cFault;
+  doc["mpu_present"]          = snap.mpuPresent;
+  doc["factor2_met"]          = snap.factor2Met;
+  doc["fault_reason"]         = snap.faultReason;
+  doc["ldr_low"]              = snap.ldrLowTh;
+  doc["ldr_high"]             = snap.ldrHighTh;
+  doc["ldr_below"]            = snap.ldrBelowMode;
+  doc["max_temp_c"]           = snap.maxTempC;
+  doc["ip_addr"]              = snap.ipAddress;
+  doc["ap_fallback"]          = snap.apFallback;
+  doc["mqtt_ok"]              = snap.mqttConnected;
+  doc["http_code"]            = snap.lastHttpCode;
+  doc["free_heap"]            = snap.freeHeap;
+
+  char out[832];
+  serializeJson(doc, out, sizeof(out));
+  server_.send(200, "application/json", out);
+}
+
+void WebIoTService::handlePostCommand() {
+  if (!server_.hasArg("plain")) {
+    server_.send(400, "application/json", "{\"err\":\"missing_body\"}");
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, server_.arg("plain")) != DeserializationError::Ok) {
+    server_.send(400, "application/json", "{\"err\":\"invalid_json\"}");
+    return;
+  }
+
+  const char* cmd = doc["cmd"] | "";
+  PendingCommand pc;
+
+  if (strcmp(cmd, "mode") == 0) {
+    int m = doc["val"] | -1;
+    if (m < 0 || m > 2) {
+      server_.send(400, "application/json", "{\"err\":\"mode_out_of_bounds\"}");
+      return;
+    }
+    {
+      SharedState snap;
+      {
+        StateLock lock;
+        if (lock.ok()) snap = gSharedState;
+      }
+      if (snap.activeApp == AppId::AUTO_SMART &&
+          snap.safetyState == SafetyState::TAMPER_ALARM &&
+          m != static_cast<int>(AppId::AUTO_SMART)) {
+        server_.send(409, "application/json", "{\"err\":\"blocked_by_tamper_alarm\"}");
+        return;
+      }
+    }
+    pc.type = RemoteCmdType::SET_APP_MODE;
+    pc.appMode = static_cast<uint8_t>(m);
+  } else if (strcmp(cmd, "servo") == 0) {
+    int a = doc["val"] | -1;
+    if (a < SERVO_ANGLE_LOCKED || a > SERVO_ANGLE_UNLOCKED) {
+      server_.send(400, "application/json", "{\"err\":\"servo_out_of_bounds\"}");
+      return;
+    }
+    SharedState snap;
+    {
+      StateLock lock;
+      if (lock.ok()) snap = gSharedState;
+    }
+    if (snap.activeApp != AppId::MANUAL_OVERRIDE) {
+      server_.send(409, "application/json", "{\"err\":\"switch_to_manual_mode_first\"}");
+      return;
+    }
+    if (snap.tamperAlert) {
+      server_.send(409, "application/json", "{\"err\":\"blocked_by_active_fault\"}");
+      return;
+    }
+    pc.type = RemoteCmdType::SET_SERVO_ANGLE;
+    pc.servoAngle = a;
+  } else if (strcmp(cmd, "config") == 0) {
+    int lo = doc["low"] | -1;
+    int hi = doc["high"] | -1;
+    float tm = doc["tmax"] | DEFAULT_MAX_TEMP_C;
+    if (lo < 20 || hi > 4050 || lo >= hi || tm < 25.0f || tm > 80.0f) {
+      server_.send(400, "application/json", "{\"err\":\"threshold_out_of_bounds\"}");
+      return;
+    }
+    pc.type = RemoteCmdType::UPDATE_CONFIG;
+    pc.ldrLow = static_cast<uint16_t>(lo);
+    pc.ldrHigh = static_cast<uint16_t>(hi);
+    pc.ldrBelow = doc["below"] | DEFAULT_LDR_BELOW;
+    pc.maxTempC = tm;
+  } else if (strcmp(cmd, "reset") == 0) {
+    SharedState snap;
+    {
+      StateLock lock;
+      if (lock.ok()) snap = gSharedState;
+    }
+    if (snap.safetyState == SafetyState::TAMPER_ALARM && snap.alarmRemMs > 0) {
+      server_.send(409, "application/json", "{\"err\":\"tamper_countdown_active\"}");
+      return;
+    }
+    pc.type = RemoteCmdType::CLEAR_ALARM_OR_LOCKOUT;
+  } else {
+    server_.send(400, "application/json", "{\"err\":\"unknown_command\"}");
+    return;
+  }
+
+  {
+    StateLock lock;
+    if (lock.ok()) gSharedState.pendingCmd = pc;
+  }
+  server_.send(200, "application/json", "{\"status\":\"queued\"}");
+}
+
+void WebIoTService::pushPortalTelemetry(const SharedState& snap) {
+  JsonDocument doc;
+  doc["safe_state"]           = toPortalSafeState(snap.safetyState);
+  doc["tamper_alert"]         = snap.tamperAlert;
+  doc["failed_attempts"]      = snap.failedAttempts;
+  doc["ambient_sensor_value"] = snap.ambientAdc;
+  doc["servo_angle"]          = snap.servoAngle;
+  doc["topic"]                = MQTT_TOPIC_STATUS;
+
+  char payload[256];
+  serializeJson(doc, payload, sizeof(payload));
+
+#if ENABLE_MQTT_PUSH
+  if (mqtt_.connected()) {
+    mqtt_.publish(MQTT_TOPIC_STATUS, payload);
+  }
+#endif
+
+#if ENABLE_HTTP_PUSH
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  char url[128];
+  snprintf(url, sizeof(url), "%s%d", PORTAL_HTTP_BASE, TEAM_NUMBER);
+  http.setTimeout(2500);
+  if (http.begin(client, url)) {
+    http.addHeader("Content-Type", "application/json");
+    lastHttpCode_ = http.POST(reinterpret_cast<uint8_t*>(payload), strlen(payload));
+    http.end();
+  }
+#endif
+}
+
+void WebIoTService::tick() {
+  const uint32_t now = millis();
+  server_.handleClient();
+
+  bool staOk = (WiFi.status() == WL_CONNECTED);
+  if (!staOk && (now - lastWifiRetryMs_) >= 10000) {
+    lastWifiRetryMs_ = now;
+    WiFi.reconnect();
+  }
+
+#if ENABLE_MQTT_PUSH
+  if (staOk) {
+    if (!mqtt_.connected() && (now - lastMqttRetryMs_) >= 6000) {
+      lastMqttRetryMs_ = now;
+      char clientId[40];
+      snprintf(clientId, sizeof(clientId), "tq26-%s-%04X",
+               TEAM_SLUG, static_cast<uint16_t>(ESP.getEfuseMac() & 0xFFFF));
+      if (mqtt_.connect(clientId)) {
+        Serial.printf("[MQTT] Connected to %s:%d (%s)\n",
+                      MQTT_BROKER_HOST, MQTT_BROKER_PORT, MQTT_TOPIC_STATUS);
+        lastPushMs_ = 0;
+        StateLock lock;
+        if (lock.ok()) gSharedState.urgentTelemetry = true;
+      }
+    }
+    mqtt_.loop();
+  }
+#endif
+
+  SharedState snap;
+  bool needPush = false;
+  {
+    StateLock lock;
+    if (lock.ok()) {
+      gSharedState.wifiConnected = staOk;
+      gSharedState.apFallback    = !staOk;
+      gSharedState.mqttConnected = mqtt_.connected();
+      gSharedState.lastHttpCode  = lastHttpCode_;
+      gSharedState.freeHeap      = ESP.getFreeHeap();
+
+      IPAddress ip = staOk ? WiFi.localIP() : WiFi.softAPIP();
+      snprintf(gSharedState.ipAddress, sizeof(gSharedState.ipAddress),
+               "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+
+      if (gSharedState.urgentTelemetry || (now - lastPushMs_) >= TELEMETRY_PERIOD_MS) {
+        needPush = true;
+        gSharedState.urgentTelemetry = false;
+      }
+      snap = gSharedState;
+    }
+  }
+
+  if (needPush && staOk) {
+    lastPushMs_ = now;
+    pushPortalTelemetry(snap);
+  }
+}
+
+
+FILE: README.md
+# TechQuest 2026 — Team Orbit (Team 15)
+## Smart Industrial Safety & Machine Guard (ESP32 Multi-Factor Cyber-Physical Vault)
+
+Production-grade dual-core FreeRTOS firmware built for **PlatformIO (Arduino C++)** on **ESP32-D0WD-V3** (`COM4 @ 115200`), engineered strictly around the TechQuest 2026 Rulebook:
+- **Multi-Factor Auth FSM (`AutoSmartApp`):** 4-digit debounced PIN (`A-B-A-B`, masked `****` on OLED, persistent 3-try NVS lockout) + Optical LDR Hysteresis (`Factor 2`).
+- **Live Wire-Cut Watchdog (`<= 250 ms`):** `Wire.setTimeOut(50)` + `100 ms` I2C polling (`0x3C` OLED + auto-detected `0x68` MPU6050) and `ADC1` line supervision (`< 10` or `> 4085` on `D32` with RTC pulldown).
+- **Industrial Safety Interlocks:** IR Danger Zone (`D26`), Reed Safety Door (`D14`), Flame Fire Detector (`D33`), DHT11 Overheating (`D23`), HC-SR501 PIR Worker Approach (`D27`), RGB Visual Stack Light (`D16/17/4`), and Passive Buzzer (`KY-006`, `D25`).
+- **Dual-Channel Live Telemetry (Core 0):** HiveMQ Cloud MQTT (`techquest2026/smartsafe/team-15/status`) + Direct HTTPS Push (`POST /api/telemetry/15`) + Local Web Dashboard (`http://<IP>/` or SoftAP `OrbitGuard_T15` at `192.168.4.1`).
+
+---
+
+## Complete Conflict-Free GPIO Wiring Table (30-Pin ESP32 DevKit V1)
+
+> **POWER WARNING:** Keep the `5V (VIN)` rail strictly isolated from the `3.3V (3V3)` rail, with a **Common GND** jumper tying both rails together. Never feed `5V` into any ESP32 GPIO or into the LDR/Flame modules.
+
+| Subsystem | Component | Module Pin | ESP32 Pin | Power Rail | Electrical & Calibration Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **HMI + I2C Watchdog** | 0.96" OLED (`SSD1306`) | `SDA` / `SCL` | `D21` / `D22` | `3V3` + `GND` | Verify silkscreen `GND VCC SCL SDA`; scanned at boot (`0x3C`) |
+| **Optional I2C Tamper** | MPU6050 IMU | `SDA` / `SCL` | `D21` / `D22` | `3V3` + `GND` | Auto-detected at `0x68`; supervised by `< 500 ms` I2C watchdog |
+| **Factor 2 + ADC1 Watchdog** | Photoresistor (`LDR`) | `S` (Analog) | `D32` (`ADC1`) | `3V3` + `GND` | Add `100kΩ` resistor from `D32` to `GND` at ESP32 side (`< 10` on wire pull) |
+| **Fire Detection** | Flame Sensor (`KY-026`) | `AO` | `D33` (`ADC1`) | `3V3` + `GND` | Idle `~4095`; triggers `FIRE_HAZARD` when `AO < 1800` |
+| **Overheating Detection** | DHT11 Temp Sensor | `DATA` (`S`) | `D23` | `3V3` + `GND` | Polled every `2500 ms`; triggers `OVERHEAT_FLT` at `>= 38.0°C` |
+| **Danger Zone Detection** | IR Obstacle (`Avoid`) | `OUT` (`DO`) | `D26` | `3V3` + `GND` | Active-LOW on detection; tune pot to ~5–8 cm |
+| **Safety Door Interlock** | Reed Switch | `S` / `DO` | `D14` | `3V3` + `GND` | `INPUT_PULLUP`; magnet close = `LOW` (safe), away = `DOOR_OPEN` |
+| **Worker Approach** | HC-SR501 PIR | `OUT` (Middle) | `D27` | `VIN` (`5V`) + `GND` | Native `3.3V` output; delay pot min CCW (~3 s), jumper `H` |
+| **Guard Latch Actuator** | SG90 Micro Servo | `Orange` | `D13` | `VIN` (`5V`) + `GND` | Timer 0 exclusive; stepped `5°/15ms` (`0°` LOCKED / `90°` UNLOCKED) |
+| **Audio Warning** | Passive Buzzer (`KY-006`) | `S` / `-` | `D25` / `GND` | — | LEDC Ch 4 (Timer 2); distinct tones + siren (**Active Buzzer rejected**) |
+| **Visual Stack Light** | RGB LED | `R` / `G` / `B` | `D16` / `D17` / `D4` | `GND` | Verify onboard SMD resistors (or add `220Ω` per channel) |
+| **PIN `0` & Manual Lock** | Pushbutton A | Diagonal Legs | `D18` / `GND` | — | `INPUT_PULLUP` + `30 ms` debounce; hold at boot for `HardwareTestApp` |
+| **PIN `1` & Manual Reset** | Pushbutton B | Diagonal Legs | `D19` / `GND` | — | `INPUT_PULLUP`; hold `A + B` for `2.5 s` to clear alarm/lockout |
+
+### Decoy Components Rejected (Day 2 Defense)
+- **Active Buzzer:** Rejected (rulebook decoy, `-2 pts`, fixed single tone cannot produce diagnostic/siren tones).
+- **5V Mechanical Relay:** Disabled by default (`ENABLE_RELAY 0` in `include/config.h`) to avoid 5V coil inrush brownouts on USB and decoy penalties.
+- **Shock / Sound Sensors:** Rejected to eliminate false alarms from servo mechanical vibration and hackathon hall noise.
+- **ADC2 & Strapping Pins (`0, 2, 12, 15`):** Strictly unused to preserve Wi-Fi stability and reliable COM4 flashing.
+
+---
+
+## Build, Flash & Monitor Commands (Cursor / PlatformIO)
+
+Open the extracted `esp32_hackathon_project/` folder in **Cursor**, open the terminal (`Ctrl + ~`), and run:
+
+```bash
+# 1. Compile and verify zero warnings/errors
+pio run
+
+# 2. Flash to ESP32 on COM4 and open 115200 Serial Monitor
+pio run -t upload -t monitor
+```
+
+### Quick Serial CLI Commands (`115200` baud)
+- `0` — Switch to `HardwareTestApp` (Phase 1 bring-up)
+- `1` — Switch to `AutoSmartApp` (Industrial Machine Guard FSM)
+- `2` — Switch to `ManualOverrideApp` (Live Dashboard direct servo control)
+- `r` — Clear Alarm / Lockout (only permitted once physical faults are cleared)
+- `s` — Run live I2C bus scan (`0x3C` / `0x68`)
+
+> Anti-bypass: while `TAMPER_ALARM` is active, mode changes (dashboard, serial) are denied, and after a power cut with a saved tamper state the board always boots into AUTO mode (BtnA boot-hold is ignored).
+
+
+FILE: platformio.ini
+; TechQuest 2026 - Team Orbit (Team 15)
+; Project: Smart Industrial Machine Guard (Multi-Factor Cyber-Physical Vault)
+; Target: ESP32-D0WD-V3 (30-Pin DevKit V1) on COM4
+
+[env:esp32dev]
+platform = espressif32
+board = esp32dev
+framework = arduino
+monitor_speed = 115200
+upload_speed = 921600
+upload_port = COM4
+monitor_port = COM4
+monitor_filters = esp32_exception_decoder
+build_flags =
+    -UCORE_DEBUG_LEVEL
+    -DCORE_DEBUG_LEVEL=2
+
+lib_deps =
+    bblanchon/ArduinoJson @ ^7.0.0
+    knolleary/PubSubClient @ ^2.8
+    adafruit/Adafruit Unified Sensor
+    adafruit/DHT sensor library
+    adafruit/Adafruit MPU6050
+    adafruit/Adafruit BusIO
+    adafruit/Adafruit GFX Library
+    adafruit/Adafruit SSD1306
+    madhephaestus/ESP32Servo
+
+
+FILE: .vscode/settings.json
+{
+  "C_Cpp.intelliSenseEngine": "default",
+  "C_Cpp.errorSquiggles": "enabled",
+  "C_Cpp.default.cppStandard": "gnu++17",
+  "C_Cpp.default.cStandard": "gnu11",
+  "editor.formatOnSave": false,
+  "editor.tabSize": 2,
+  "editor.insertSpaces": true,
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true,
+  "platformio-ide.autoRebuildAutocompleteIndex": true,
+  "files.associations": {
+    "*.h": "cpp",
+    "*.cpp": "cpp"
+  }
+}
+
+
+FILE: include/web_iot.h
+#pragma once
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <PubSubClient.h>
+#include "config.h"
+#include "app_types.h"
+
+class WebIoTService {
+ public:
+  WebIoTService();
+  void begin();
+  void tick();
+
+ private:
+  void setupRoutes();
+  void handleRoot();
+  void handleGetState();
+  void handlePostCommand();
+  void pushPortalTelemetry(const SharedState& snap);
+
+  WebServer    server_;
+  WiFiClient   wifiClient_;
+  PubSubClient mqtt_;
+  uint32_t     lastWifiRetryMs_ = 0;
+  uint32_t     lastMqttRetryMs_ = 0;
+  uint32_t     lastPushMs_      = 0;
+  int          lastHttpCode_    = 0;
+};
+
+
+FILE: include/app_types.h
+#pragma once
+#include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include "config.h"
+
+class HardwareDrivers;
+
+enum class AppId : uint8_t {
+  HW_TEST         = 0,
+  AUTO_SMART      = 1,
+  MANUAL_OVERRIDE = 2
+};
+
+enum class SafetyState : uint8_t {
+  LOCKED = 0,
+  PIN_ENTRY,
+  FACTOR2_WAIT,
+  UNLOCKED,
+  LOCKOUT,
+  TAMPER_ALARM
+};
+
+enum class RemoteCmdType : uint8_t {
+  NONE = 0,
+  SET_APP_MODE,
+  SET_SERVO_ANGLE,
+  UPDATE_CONFIG,
+  CLEAR_ALARM_OR_LOCKOUT
+};
+
+struct PendingCommand {
+  RemoteCmdType type         = RemoteCmdType::NONE;
+  uint8_t       appMode      = static_cast<uint8_t>(AppId::AUTO_SMART);
+  int           servoAngle   = SERVO_ANGLE_LOCKED;
+  uint16_t      ldrLow       = DEFAULT_LDR_LOW;
+  uint16_t      ldrHigh      = DEFAULT_LDR_HIGH;
+  bool          ldrBelow     = DEFAULT_LDR_BELOW;
+  float         maxTempC     = DEFAULT_MAX_TEMP_C;
+};
+
+struct SharedState {
+  // ---- Exact TechQuest 2026 Portal Telemetry Schema Fields ----
+  SafetyState safetyState    = SafetyState::LOCKED;
+  bool        tamperAlert    = false;
+  uint8_t     failedAttempts = 0;
+  uint32_t    alarmRemMs     = 0;   // remaining TAMPER_ALARM lockout; 0 => countdown done
+  uint16_t    ambientAdc     = 0;
+  int         servoAngle     = SERVO_ANGLE_LOCKED;
+
+  // ---- Multi-App & Industrial Machine Guard Diagnostics ----
+  AppId       activeApp      = AppId::AUTO_SMART;
+  uint8_t     pinDigitsIn    = 0;
+  bool        machineEnabled = false;
+  bool        pirApproach    = false;
+  bool        irDanger       = false;
+  bool        doorOpen       = false;
+  bool        flameHazard    = false;
+  bool        overheatFault  = false;
+  bool        mpuTamper      = false;
+  bool        i2cFault       = false;
+  bool        adcFault       = false;
+  bool        oledPresent    = false;
+  bool        mpuPresent     = false;
+  bool        factor2Met     = false;
+  uint16_t    flameAdc       = 4095;
+  float       tempC          = 25.0f;
+  char        faultReason[24] = "OK";
+
+  // ---- NVS-Persisted Runtime Thresholds ----
+  uint16_t    ldrLowTh       = DEFAULT_LDR_LOW;
+  uint16_t    ldrHighTh      = DEFAULT_LDR_HIGH;
+  bool        ldrBelowMode   = DEFAULT_LDR_BELOW;
+  float       maxTempC       = DEFAULT_MAX_TEMP_C;
+
+  // ---- Core 0 Network Telemetry ----
+  bool        wifiConnected  = false;
+  bool        apFallback     = true;
+  bool        mqttConnected  = false;
+  int         lastHttpCode   = 0;
+  char        ipAddress[20]  = "192.168.4.1";
+  uint32_t    freeHeap       = 0;
+
+  // ---- Inter-Core Synchronization Flags ----
+  bool           urgentTelemetry = false;
+  bool           nvsDirty        = false;
+  PendingCommand pendingCmd;
+};
+
+// Unified Multi-App Interface
+class IFirmwareApp {
+ public:
+  virtual ~IFirmwareApp() = default;
+  virtual const char* name() const = 0;
+  virtual void begin(HardwareDrivers& hw, SharedState& st) = 0;
+  virtual void tick(uint32_t now, HardwareDrivers& hw, SharedState& st) = 0;
+  virtual void stop(HardwareDrivers& hw, SharedState& st) = 0;
+};
+
+// Maps internal FSM state strictly to the 3 Rulebook Portal strings
+inline const char* toPortalSafeState(SafetyState st) {
+  switch (st) {
+    case SafetyState::UNLOCKED:     return "UNLOCKED";
+    case SafetyState::TAMPER_ALARM: return "TAMPER_ALARM";
+    case SafetyState::LOCKED:
+    case SafetyState::PIN_ENTRY:
+    case SafetyState::FACTOR2_WAIT:
+    case SafetyState::LOCKOUT:
+    default:                        return "LOCKED";
+  }
+}
+
+inline const char* toAppName(AppId id) {
+  switch (id) {
+    case AppId::HW_TEST:         return "HW_TEST";
+    case AppId::AUTO_SMART:      return "AUTO_GUARD";
+    case AppId::MANUAL_OVERRIDE: return "MANUAL_OVR";
+    default:                     return "UNKNOWN";
+  }
+}
+
+// Extern globals defined once in src/main.cpp (zero header ODR conflicts)
+extern SharedState       gSharedState;
+extern SemaphoreHandle_t gStateMutex;
+
+// RAII Mutex Guard for minimal critical sections (<10 us)
+class StateLock {
+ public:
+  explicit StateLock(TickType_t timeout = pdMS_TO_TICKS(25)) {
+    locked_ = (gStateMutex != nullptr) &&
+              (xSemaphoreTake(gStateMutex, timeout) == pdTRUE);
+  }
+  ~StateLock() {
+    if (locked_) xSemaphoreGive(gStateMutex);
+  }
+  bool ok() const { return locked_; }
+
+ private:
+  bool locked_ = false;
+};
+
+
+FILE: include/hw_drivers.h
+#pragma once
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <ESP32Servo.h>
+#include <DHT.h>
+#include "config.h"
+#include "app_types.h"
+
+class DebouncedButton {
+ public:
+  explicit DebouncedButton(uint8_t pin);
+  void begin();
+  void update(uint32_t now);
+  bool fell() const { return fellEdge_; }
+  bool isPressed() const { return stable_ == LOW; }
+  uint32_t heldMs(uint32_t now) const;
+
+ private:
+  uint8_t  pin_;
+  bool     stable_       = HIGH;
+  bool     lastRaw_      = HIGH;
+  bool     fellEdge_     = false;
+  uint32_t lastChangeMs_ = 0;
+  uint32_t pressStartMs_ = 0;
+};
+
+class PassiveBuzzer {
+ public:
+  void begin();
+  void beep(uint32_t freqHz, uint32_t durationMs);
+  void setSiren(bool enable);
+  void tick(uint32_t now);
+
+ private:
+  void writeFreq(uint32_t hz);
+  bool     active_        = false;
+  bool     sirenActive_   = false;
+  bool     sirenHigh_     = false;
+  uint32_t stopAtMs_      = 0;
+  uint32_t sirenToggleMs_ = 0;
+};
+
+class SmoothServo {
+ public:
+  void begin();
+  void setTarget(int angleDeg);
+  void emergencyLockNow();
+  void tick(uint32_t now);
+  int angle() const { return current_; }
+
+ private:
+  Servo    servo_;
+  int      current_    = SERVO_ANGLE_LOCKED;
+  int      target_     = SERVO_ANGLE_LOCKED;
+  uint32_t lastStepMs_ = 0;
+};
+
+class RgbStackLight {
+ public:
+  void begin();
+  void set(bool r, bool g, bool b);
+  void updateFromState(uint32_t now, const SharedState& st);
+};
+
+class HardwareDrivers {
+ public:
+  HardwareDrivers();
+
+  void begin();
+  void scanI2C();
+  bool probeI2C(uint8_t addr);
+  void setRelaySafe(bool machineEnable);
+  void pollAll(uint32_t now, uint16_t ldrLow, uint16_t ldrHigh,
+               bool ldrBelow, float maxTempC);
+  void renderOled(uint32_t now, const SharedState& snap);
+  const char* activeCriticalFault() const;
+
+  // Sub-drivers exposed for Core 1 apps
+  DebouncedButton btnA;
+  DebouncedButton btnB;
+  PassiveBuzzer   buzzer;
+  SmoothServo     servo;
+  RgbStackLight   rgb;
+
+  // Live Hardware Status & Telemetry Snapshot (Core 1 owned)
+  bool     oledAtBoot    = false;
+  bool     mpuAtBoot     = false;
+  bool     i2cFault      = false;
+  bool     adcFault      = false;
+  bool     flameHazard   = false;
+  bool     overheatFault = false;
+  bool     mpuTamper     = false;
+  bool     irDanger      = false;
+  bool     doorOpen      = false;
+  bool     pirApproach   = false;
+  bool     factor2Met    = false;
+  uint16_t ldrRaw        = 0;
+  uint16_t flameRaw      = 4095;
+  float    tempC         = 25.0f;
+
+ private:
+  Adafruit_SSD1306 oled_;
+  Adafruit_MPU6050 mpu_;
+  DHT              dht_;
+  uint32_t         lastWatchdogMs_ = 0;
+  uint32_t         lastDhtMs_      = 0;
+  uint32_t         lastOledMs_     = 0;
+  uint8_t          i2cFailStreak_  = 0;
+};
+
+
+FILE: include/apps.h
+#pragma once
+#include <Arduino.h>
+#include <Preferences.h>
+#include "app_types.h"
+#include "hw_drivers.h"
+
+class HardwareTestApp : public IFirmwareApp {
+ public:
+  const char* name() const override { return "HardwareTestApp"; }
+  void begin(HardwareDrivers& hw, SharedState& st) override;
+  void tick(uint32_t now, HardwareDrivers& hw, SharedState& st) override;
+  void stop(HardwareDrivers& hw, SharedState& st) override;
+};
+
+class AutoSmartApp : public IFirmwareApp {
+ public:
+  const char* name() const override { return "AutoSmartApp"; }
+  void begin(HardwareDrivers& hw, SharedState& st) override;
+  void tick(uint32_t now, HardwareDrivers& hw, SharedState& st) override;
+  void stop(HardwareDrivers& hw, SharedState& st) override;
+
+  void clearAlarmOrLockout(HardwareDrivers& hw, SharedState& st);
+
+ private:
+  void handlePinStage(uint32_t now, HardwareDrivers& hw, SharedState& st);
+  void enterLocked(HardwareDrivers& hw, SharedState& st);
+  void enterUnlocked(uint32_t now, HardwareDrivers& hw, SharedState& st);
+  void enterLockout(uint32_t now, HardwareDrivers& hw, SharedState& st);
+  void triggerTamper(uint32_t now, HardwareDrivers& hw, SharedState& st, const char* reason);
+  void onSurpriseTaskTick(uint32_t now, HardwareDrivers& hw, SharedState& st);
+  void persistRecovery(uint32_t now, const SharedState& st);
+  void seedRecoveryCache(const SharedState& st, uint32_t now);
+
+  Preferences nvs_;
+  bool     nvsOpen_          = false;
+  bool     cacheReady_       = false;
+  uint8_t  cacheState_       = 0xFF;
+  uint8_t  cacheTries_       = 0xFF;
+  bool     cacheTamper_      = false;
+  uint32_t cacheRem_         = 0xFFFFFFFFUL;
+  uint32_t alarmEndMs_       = 0;
+  uint32_t lastRemPersistMs_ = 0;
+  uint8_t  enteredPin_[PASSCODE_LENGTH] = {0};
+  uint8_t  pinIdx_           = 0;
+  uint32_t lastKeyMs_        = 0;
+  uint32_t stateEnteredMs_   = 0;
+  bool     comboHandled_     = false;
+  bool     lastPir_          = false;
+};
+
+class ManualOverrideApp : public IFirmwareApp {
+ public:
+  const char* name() const override { return "ManualOverrideApp"; }
+  void begin(HardwareDrivers& hw, SharedState& st) override;
+  void tick(uint32_t now, HardwareDrivers& hw, SharedState& st) override;
+  void stop(HardwareDrivers& hw, SharedState& st) override;
+};
+
+
+FILE: include/config.h
+#pragma once
+#include <Arduino.h>
+
+// ============================================================================
+// TEAM ORBIT (TEAM 15) — TECHQUEST 2026 PORTAL & NETWORK CONFIGURATION
+// ============================================================================
+#define TEAM_NAME               "Team Orbit"
+#define TEAM_NUMBER             15
+#define TEAM_SLUG               "team-15"
+
+#define WIFI_STA_SSID           "Giza-Creativa"
+#define WIFI_STA_PASS           "Cer@@cce$$44"
+
+#define SOFTAP_SSID             "OrbitGuard_T15"
+#define SOFTAP_PASS             "12345678"
+
+#define MQTT_BROKER_HOST        "broker.hivemq.com"
+#define MQTT_BROKER_PORT        1883
+#define MQTT_TOPIC_STATUS       "techquest2026/smartsafe/" TEAM_SLUG "/status"
+#define PORTAL_HTTP_BASE        "https://techquest-portal-production.up.railway.app/api/telemetry/"
+
+// ============================================================================
+// HARDWARE FEATURE FLAGS (1 = ENABLED, 0 = BYPASSED FOR STEP-BY-STEP BRING-UP)
+// ============================================================================
+#define ENABLE_IR_ZONE          1   // D26: Danger Zone Detection (IR Avoid)
+#define ENABLE_REED_DOOR        1   // D14: Safety Door Interlock (set 0 if magnet not mounted yet)
+#define ENABLE_DHT11            1   // D23: Overheating Detection (DHT11)
+#define ENABLE_FLAME_SENSOR     1   // D33: Fire Detection (Flame AO on ADC1)
+#define ENABLE_RGB_LED          1   // D16/D17/D4: Visual Warning Stack Light
+#define ENABLE_MPU6050          1   // Auto-probed at 0x68; safely bypassed if absent at boot
+#define ENABLE_RELAY            0   // DECOY-SAFE DEFAULT: 0 (reject 5V coil relay brownout/decoy penalty)
+#define ENABLE_MQTT_PUSH        1   // Channel A: HiveMQ Cloud MQTT Bridge
+#define ENABLE_HTTP_PUSH        1   // Channel B: Direct HTTPS Push to TechQuest Portal
+
+// ============================================================================
+// LOCKED CONFLICT-FREE GPIO PINOUT (30-PIN ESP32 DEVKIT V1)
+// Strapping pins (0, 2, 12, 15) and ADC2 analog pins are strictly avoided.
+// ============================================================================
+constexpr uint8_t PIN_I2C_SDA        = 21;  // I2C0 SDA (OLED 0x3C + optional MPU6050 0x68)
+constexpr uint8_t PIN_I2C_SCL        = 22;  // I2C0 SCL
+constexpr uint8_t PIN_ADC_LDR        = 32;  // ADC1_CH4: Factor 2 Optical Guard + ADC1 Wire-Cut
+constexpr uint8_t PIN_ADC_FLAME      = 33;  // ADC1_CH5: Fire Detection (Flame AO, 3.3V only)
+constexpr uint8_t PIN_DHT11          = 23;  // Digital: Overheating Detection (DHT11)
+constexpr uint8_t PIN_IR_ZONE        = 26;  // Digital: Danger Zone (IR Obstacle Avoid)
+constexpr uint8_t PIN_REED_DOOR      = 14;  // Digital: Safety Door Interlock (Reed Switch)
+constexpr uint8_t PIN_PIR            = 27;  // Digital: Worker Approach (HC-SR501 OUT, 3.3V logic)
+constexpr uint8_t PIN_SERVO          = 13;  // PWM Timer 0: SG90 Guard Latch (VIN 5V rail)
+constexpr uint8_t PIN_BUZZER         = 25;  // LEDC Timer 2 (Ch 4): Passive Buzzer KY-006
+constexpr uint8_t PIN_RGB_R          = 16;  // Visual Stack Light: Red
+constexpr uint8_t PIN_RGB_G          = 17;  // Visual Stack Light: Green
+constexpr uint8_t PIN_RGB_B          = 4;   // Visual Stack Light: Blue
+constexpr uint8_t PIN_BTN_A          = 18;  // Operator PIN '0' / Manual Lock (INPUT_PULLUP)
+constexpr uint8_t PIN_BTN_B          = 19;  // Operator PIN '1' / Hold A+B Reset (INPUT_PULLUP)
+constexpr uint8_t PIN_RELAY_OPTIONAL = 5;   // Unused unless ENABLE_RELAY == 1
+
+// ============================================================================
+// ELECTRICAL POLARITY, I2C ADDRESSES & ACTUATOR BOUNDS
+// ============================================================================
+constexpr bool     RELAY_ACTIVE_LOW   = true;
+constexpr bool     RGB_COMMON_ANODE   = false; // 37-in-1 RGB module is common-cathode
+constexpr bool     IR_TRIGGER_LEVEL   = LOW;   // IR Avoid pulls LOW on object detection
+constexpr bool     REED_CLOSED_LEVEL  = LOW;   // Magnet near Reed pulls pin LOW (safe closed)
+
+constexpr uint8_t  I2C_ADDR_OLED      = 0x3C;
+constexpr uint8_t  I2C_ADDR_MPU6050   = 0x68;
+constexpr uint8_t  BUZZER_LEDC_CH     = 4;     // Isolated on LEDC Timer 2 (Servo uses Timer 0)
+
+constexpr int      SERVO_ANGLE_LOCKED   = 0;   // Rulebook fail-secure locked angle
+constexpr int      SERVO_ANGLE_UNLOCKED = 90;  // Rulebook unlocked angle
+constexpr int      SERVO_STEP_DEG       = 5;   // Smooth ramp to prevent USB brownout
+constexpr uint32_t SERVO_STEP_MS        = 15;
+
+// ============================================================================
+// RULEBOOK WATCHDOG, MULTI-FACTOR AUTH & INDUSTRIAL THRESHOLDS
+// ============================================================================
+constexpr uint16_t ADC_FAULT_LOW        = 10;    // Rulebook: ADC < 10 => wire open / GND short
+constexpr uint16_t ADC_FAULT_HIGH       = 4085;  // Rulebook: ADC > 4085 => VCC short
+constexpr uint16_t DEFAULT_LDR_LOW      = 1200;  // Factor 2 Hysteresis lower bound
+constexpr uint16_t DEFAULT_LDR_HIGH     = 1700;  // Factor 2 Hysteresis upper bound
+constexpr bool     DEFAULT_LDR_BELOW    = true;  // true: cover LDR so ADC <= lowTh satisfies Factor 2
+
+constexpr uint16_t FLAME_ALARM_TH       = 500;  // Flame AO drops below this under IR/fire
+constexpr float    DEFAULT_MAX_TEMP_C   = 38.0f; // Overheating trigger (°C)
+constexpr float    TEMP_HYSTERESIS_C    = 1.5f;  // Overheating recovery band (°C)
+constexpr float    MPU_TAMPER_DELTA_MS2 = 4.5f;  // legacy tilt delta (superseded by shock-g)
+constexpr float    MPU_ACCEL_LSB_PER_G  = 8192.0f; // ACCEL_CONFIG 0x08 => ±4g, 8192 LSB/g
+constexpr float    MPU_SHOCK_G          = 1.85f;   // total |a| above this => shock tamper
+constexpr uint32_t MPU_BOOT_GRACE_MS    = 1000;    // shock baseline only; wire-cut stays <500 ms
+constexpr uint32_t TAMPER_ALARM_MS      = 30000;   // Hour 4 anti-bypass countdown
+constexpr uint32_t TAMPER_ALARM_MIN_MS  = 10000;   // minimum restored countdown after power loss
+constexpr uint32_t TAMPER_NVS_REM_MS    = 2000;    // alarm_rem_ms NVS update while countdown runs
+
+constexpr uint8_t  PASSCODE_LENGTH      = 4;
+constexpr uint8_t  SECRET_PASSCODE[PASSCODE_LENGTH] = {0, 1, 0, 1}; // A-B-A-B
+constexpr uint8_t  MAX_FAILED_ATTEMPTS  = 3;
+
+// ============================================================================
+// NON-BLOCKING TIMING CONSTANTS (ms)
+// ============================================================================
+constexpr uint32_t DEBOUNCE_MS         = 30;
+constexpr uint32_t WATCHDOG_PERIOD_MS  = 100;   // 2-strike I2C filter => ~200 ms (< 500 ms rule)
+constexpr uint32_t I2C_TIMEOUT_MS      = 50;    // Prevents Wire stall on live SDA/SCL pull
+constexpr uint32_t DHT_POLL_PERIOD_MS  = 2500;
+constexpr uint32_t OLED_REFRESH_MS     = 220;
+constexpr uint32_t TELEMETRY_PERIOD_MS = 6000;
+constexpr uint32_t PIN_IDLE_TIMEOUT_MS = 8000;
+constexpr uint32_t FACTOR2_WINDOW_MS   = 10000;
+constexpr uint32_t UNLOCK_AUTOLOCK_MS  = 15000;
+constexpr uint32_t LOCKOUT_DURATION_MS = 20000;
+constexpr uint32_t COMBO_RESET_HOLD_MS = 2500;

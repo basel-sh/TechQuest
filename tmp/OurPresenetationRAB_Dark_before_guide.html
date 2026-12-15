@@ -1,0 +1,655 @@
+<!doctype html>
+
+<html lang="en">
+
+<head>
+
+<meta charset="utf-8">
+
+<meta name="viewport" content="width=device-width,initial-scale=1">
+
+<meta name="theme-color" content="#101e30">
+
+<title>Sentinel Vault — Dark / RAB Team 16</title>
+
+<style>
+
+:root{--cyan:#00a9d6;--navy:#163e52;--ink:#173447;--muted:#5c7480;--light:#153348;--orange:#f78b63;--yellow:#f4c83d;--green:#70b847;--red:#ed5964;--blue:#3785d5;--paper:#fff;--scale:.8;--ease:cubic-bezier(.22,.8,.25,1)}
+
+*{box-sizing:border-box}body{margin:0;background:#070e19;color:var(--ink);font-family:Arial,Helvetica,sans-serif;overflow:hidden}button{font:inherit;cursor:pointer}button:focus-visible,a:focus-visible{outline:3px solid var(--orange);outline-offset:4px}button:disabled{opacity:.35;cursor:default}.sprite{position:absolute;width:0;height:0;overflow:hidden}.toolbar{height:54px;display:flex;align-items:center;justify-content:space-between;padding:0 26px;background:#fff;border-bottom:1px solid #294154;position:fixed;inset:0 0 auto;z-index:20;gap:12px}.brand{display:flex;align-items:center;gap:11px;font-size:13px;letter-spacing:1.4px;font-weight:800}.brand svg{width:23px;height:23px;color:var(--cyan)}.brand small{font-size:11px;color:var(--muted);font-weight:400;letter-spacing:.3px;margin-left:10px}.tools{display:flex;gap:6px;align-items:center}.tool{border:0;background:transparent;color:var(--muted);padding:8px 10px;border-radius:7px;font-size:12px}.tool:hover,.tool.on{background:var(--light);color:#66d8ee}.tool.primary{background:var(--cyan);color:white}.tool svg{width:17px;height:17px;vertical-align:-4px;margin-right:4px}.timer{font-variant-numeric:tabular-nums;border-left:1px solid #294154;padding-left:15px;margin-left:7px;font-size:14px;color:var(--navy)}.timer.warn{color:#b75017}.timer.over{color:#c23042}.stage{position:fixed;width:1600px;height:900px;top:calc(50% + 5px);left:50%;transform:translate(-50%,-50%) scale(var(--scale));background:white;box-shadow:0 18px 70px #17344718;overflow:hidden;isolation:isolate}.slide{display:none;position:absolute;inset:0;background:#fff;padding:64px 82px 74px;overflow:hidden}.slide.active{display:block;animation:slideIn .48s var(--ease) both}.slide::before{content:"";position:absolute;left:0;top:0;width:8px;height:100%;background:var(--accent,var(--cyan))}.slide::after{content:"";position:absolute;right:-150px;top:-200px;width:490px;height:490px;border:1px solid #1c3449;border-radius:50%;z-index:-1}.eyebrow{color:var(--accent,var(--cyan));font-size:17px;font-weight:800;letter-spacing:2.8px;text-transform:uppercase;margin-bottom:19px}.slide h1{font-size:100px;line-height:1.01;letter-spacing:-5px;margin:20px 0 28px;font-weight:800}.slide h2{font-size:54px;line-height:1.08;letter-spacing:-1.8px;margin:0 0 20px;max-width:1380px}.slide h3{font-size:29px;line-height:1.15;margin:0 0 14px}.sub{font-size:25px;line-height:1.45;color:var(--muted);margin:0;max-width:1090px}.sub strong{color:var(--ink)}.body{margin-top:43px;position:relative}.foot{position:absolute;bottom:27px;left:82px;right:82px;display:flex;justify-content:space-between;align-items:center;color:#94abc1;font-size:14px;letter-spacing:.4px}.foot .mark{color:var(--cyan);font-weight:800;letter-spacing:2px}.foot .page{font-variant-numeric:tabular-nums}.chapter{position:absolute;right:82px;top:65px;font-size:15px;color:#94abc1}.chapter:empty{display:none}.accent{color:var(--cyan)}.big-num{font-size:92px;font-weight:800;line-height:1;letter-spacing:-5px}.caption{font-size:18px;line-height:1.45;color:var(--muted)}.fine{font-size:16px;line-height:1.45;color:var(--muted)}.note-line{font-size:20px;color:var(--muted);margin-top:25px;line-height:1.5}.note-line strong{color:var(--navy)}.reveal{opacity:0;transform:translateY(20px);transition:opacity .45s var(--ease),transform .55s var(--ease)}.reveal.shown{opacity:1;transform:none}svg .reveal{transform:translateY(10px)}svg .reveal.shown{transform:none}.svg{width:100%;display:block;overflow:visible}.svg text{font-family:Arial,Helvetica,sans-serif;fill:var(--ink)}.svg .muted{fill:var(--muted)}.svg .small{font-size:19px}.svg .label{font-size:25px;font-weight:700}.svg .tiny{font-size:16px}.svg .white{fill:#fff}.svg .stroke{fill:none;stroke:currentColor;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}.flow{stroke-dasharray:8 10;animation:flow 2.6s linear infinite}.draw{stroke-dasharray:1600;stroke-dashoffset:1600}.active .draw{animation:draw 1.8s var(--ease) .3s forwards}.soft-orbit{animation:breathe 5s ease-in-out infinite}.cover-grid{display:grid;grid-template-columns:47% 53%;align-items:center;height:715px}.cover-copy{position:relative;z-index:2}.cover-copy .sub{max-width:600px;font-size:30px;line-height:1.4}.cover-copy .eyebrow{font-size:16px}.teamline{margin-top:49px;font-size:22px;font-weight:700}.members{font-size:19px;line-height:1.8;color:var(--muted);margin-top:10px}.cover-art{margin-right:-52px;margin-left:-35px}.cover-tags{display:flex;gap:20px;align-items:center;font-size:17px;color:var(--muted);margin-top:32px}.dot{width:9px;height:9px;background:var(--green);border-radius:50%;display:inline-block;margin-right:7px}.split{display:grid;grid-template-columns:1.1fr 1fr;gap:78px;align-items:center}.list{display:flex;flex-direction:column;gap:33px}.list-item{display:grid;grid-template-columns:55px 1fr;gap:20px;align-items:start}.list-item .icon{width:52px;height:52px;color:var(--cyan)}.list-item p{font-size:23px;line-height:1.4;color:var(--muted);margin:0}.list-item h3{font-size:28px;margin-bottom:8px}.three{display:grid;grid-template-columns:repeat(3,1fr);gap:65px}.three .icon-disc{width:128px;height:128px;border-radius:50%;display:grid;place-items:center;margin-bottom:28px;color:#fff;background:var(--color,var(--cyan))}.icon-disc svg{width:58px;height:58px}.three h3{font-size:32px}.three p{font-size:23px;color:var(--muted);line-height:1.45;max-width:340px}.step-no{color:var(--color,var(--cyan));font-size:18px;letter-spacing:2px;font-weight:800;margin-bottom:14px}.ribbon{border-left:5px solid var(--cyan);padding:16px 24px;background:#142c40;color:var(--navy);font-size:23px;line-height:1.4}.ribbon.red{border-color:var(--red);background:#372432}.ribbon.gold{border-color:var(--yellow);background:#352f20}.metrics{display:flex;gap:55px;margin-top:38px}.metric{border-left:2px solid #294154;padding-left:22px}.metric strong{display:block;font-size:45px;color:var(--cyan);letter-spacing:-2px}.metric span{font-size:18px;color:var(--muted);display:block;margin-top:8px}.rail-pair{display:grid;grid-template-columns:1fr 1fr;gap:34px}.power{position:relative;padding:32px 35px;background:#14283b;border-top:7px solid var(--cyan)}.power.warm{background:#33291f;border-color:var(--orange)}.power .voltage{font-size:68px;font-weight:800;letter-spacing:-3px;color:var(--cyan)}.power.warm .voltage{color:#ffad83}.power .device-line{font-size:25px;margin-top:17px;color:var(--ink)}.ground{text-align:center;margin:20px 0 24px;font-size:21px;color:var(--muted)}.choices{display:flex;gap:40px;margin-top:32px}.choice{flex:1;border-top:1px solid #294154;padding-top:20px}.choice strong{font-size:23px;display:block;margin-bottom:9px}.choice span{font-size:20px;line-height:1.4;color:var(--muted)}.lanes{display:flex;flex-direction:column;gap:22px}.lane{display:grid;grid-template-columns:225px 1fr;gap:24px;align-items:center;border-bottom:1px solid #294154;padding-bottom:24px}.lane:last-child{border:0}.lane-title{font-size:25px;font-weight:800;color:var(--cyan)}.lane-title small{display:block;font-size:17px;font-weight:400;color:var(--muted);margin-top:8px}.track{display:flex;gap:18px;align-items:center}.track .segment{font-size:22px;padding:23px 25px;background:#163448;border-radius:4px;flex:1;text-align:center}.track .arrow{font-size:28px;color:#acc8d4}.guard .lane-title{color:#ffad83}.guard .segment{background:#352a26}.dual{display:grid;grid-template-columns:1fr 1fr;gap:60px}.recovery{border-top:6px solid var(--cyan);padding-top:24px}.recovery.alarm{border-color:var(--red)}.recovery h3{display:flex;align-items:center;gap:15px}.recovery h3 svg{width:33px;height:33px;color:var(--cyan)}.recovery.alarm h3 svg{color:var(--red)}.recovery .sequence{display:flex;align-items:center;justify-content:space-between;margin:30px 0;font-size:21px;color:var(--muted)}.sequence i{font-style:normal;color:#a2b7c2}.recovery .outcome{font-size:35px;font-weight:800;color:var(--cyan);margin:25px 0 13px}.recovery.alarm .outcome{color:var(--red)}.recovery p{font-size:23px;color:var(--muted);line-height:1.5}.phone{position:relative;width:310px;height:548px;border:10px solid #173447;border-radius:46px;background:white;box-shadow:17px 23px 0 #16364b;padding:29px 18px 19px;transform:rotate(-5deg)}.phone::before{content:"";position:absolute;top:0;left:84px;width:125px;height:15px;background:#173447;border-radius:0 0 14px 14px}.phone .apphead{font-size:17px;font-weight:800;letter-spacing:1px;margin:9px 0 18px}.phone .appstatus{background:#1b4035;color:#a5e3c2;border-radius:15px;padding:20px 17px}.phone .appstatus small{font-size:12px;display:block;letter-spacing:1px}.phone .appstatus b{display:block;font-size:31px;margin-top:8px}.phone .approw{display:flex;justify-content:space-between;font-size:15px;margin:19px 0;color:var(--muted)}.phone .approw b{color:var(--ink)}.phone .appchart{height:90px;background:#142f43;border-radius:10px;padding:10px}.phone .appfoot{font-size:12px;color:var(--muted);line-height:1.5;margin-top:17px}.phone .real-screen{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:white;border-radius:30px;display:none}.phone.has-image .real-screen{display:block}.phone.has-image .mock-screen{visibility:hidden}.phone-wrap{display:flex;align-items:center;justify-content:center;gap:50px;position:relative}.phone-label{position:absolute;bottom:-46px;left:0;right:0;text-align:center;font-size:16px;color:var(--muted)}.app-hero{display:grid;grid-template-columns:46% 54%;gap:30px;align-items:center}.app-feature{padding:24px 0;border-bottom:1px solid #294154}.app-feature:last-child{border:0}.app-feature h3{font-size:31px}.app-feature p{font-size:23px;line-height:1.5;color:var(--muted);margin:0;max-width:610px}.bonus{display:inline-flex;align-items:center;gap:9px;background:#233f2b;color:#b1e58b;padding:9px 14px;font-size:16px;font-weight:700;letter-spacing:.7px;margin-bottom:16px}.demo-layout{display:grid;grid-template-columns:1fr 1fr;gap:75px;align-items:center}.demo-list{counter-reset:demo}.demo-step{counter-increment:demo;display:flex;gap:23px;align-items:center;margin-bottom:26px;font-size:25px}.demo-step::before{content:counter(demo);display:grid;place-items:center;flex:none;width:44px;height:44px;background:#17384e;color:var(--cyan);border-radius:50%;font-weight:800}.demo-stage{display:flex;align-items:center;justify-content:center;min-height:360px;border:2px dashed #31526a;border-radius:30px;position:relative}.demo-stage span{position:absolute;bottom:20px;font-size:17px;color:var(--muted)}.evidence-strip{margin-top:27px;border-top:1px solid #294154;padding-top:21px;font-size:19px;line-height:1.5;color:var(--muted)}.evidence-strip b{color:#ffb88c}.closing{display:grid;grid-template-columns:48% 52%;align-items:center;height:680px}.closing h2{font-size:80px;letter-spacing:-4px}.closing .sub{font-size:28px}.question{font-size:29px;color:var(--cyan);margin-top:37px;font-weight:700}.pillars{display:flex;flex-direction:column;gap:28px}.pillar{display:flex;align-items:center;gap:26px}.pillar .icon-disc{width:84px;height:84px;margin:0;flex:none}.pillar .icon-disc svg{width:38px;height:38px}.pillar strong{font-size:31px;display:block;margin-bottom:8px}.pillar p{font-size:22px;margin:0;color:var(--muted)}.data-table{border-collapse:collapse;width:100%;font-size:22px}.data-table th{text-align:left;color:#66d8ee;font-size:17px;text-transform:uppercase;letter-spacing:1.5px;padding:16px 18px;background:#ebf8fc}.data-table td{padding:18px;border-bottom:1px solid #294154;vertical-align:top;line-height:1.32}.data-table td:first-child{font-weight:700;width:29%}.data-table small{color:var(--muted);font-size:19px}.answer-list{display:grid;grid-template-columns:1fr 1fr;gap:28px 52px}.answer-list article{border-top:2px solid #294154;padding-top:16px}.answer-list h3{font-size:24px;margin-bottom:9px}.answer-list p{font-size:21px;color:var(--muted);line-height:1.43;margin:0}.evidence-card{display:grid;grid-template-columns:250px 1fr;gap:28px;padding:25px 0;border-top:1px solid #294154;font-size:23px;line-height:1.45}.evidence-card strong{color:var(--cyan)}.evidence-card p{margin:0;color:var(--muted)}.bottom{height:46px;display:flex;align-items:center;justify-content:space-between;position:fixed;inset:auto 0 0;background:white;border-top:1px solid #294154;z-index:20;padding:0 26px;font-size:12px;color:var(--muted)}.bottom .nav{display:flex;gap:8px;align-items:center}.nav button{border:0;background:#edf6f9;border-radius:5px;width:31px;height:27px;color:var(--navy);font-size:18px}.dots{display:flex;gap:7px}.dots button{padding:0;border:0;width:7px;height:7px;border-radius:50%;background:#37536a}.dots button.current{background:var(--cyan);width:23px;border-radius:8px}.progress{position:fixed;bottom:45px;left:0;height:3px;background:var(--cyan);z-index:25;transition:width .3s}.notes{display:none;position:fixed;right:18px;top:67px;width:440px;max-height:calc(100vh - 130px);overflow:auto;background:#fff;box-shadow:0 10px 50px #102f4033;border:1px solid #2a4359;border-radius:12px;padding:25px;z-index:40;font-size:16px;line-height:1.6}.notes.open{display:block}.notes h3{font-size:22px;margin:0 0 13px}.notes .meta{color:#66d8ee;font-size:13px;font-weight:700;margin-bottom:16px}.notes p{margin:0 0 15px}.notes .source{font-size:12px;color:#94abc1}.notes button{float:right;border:0;background:#eaf6fb;border-radius:4px;padding:3px 9px}.overlay{display:none;position:fixed;inset:0;background:#12394df2;z-index:50;overflow:auto;padding:45px max(25px,calc((100vw - 1280px)/2));color:white}.overlay.open{display:block}.overlay h2{font-size:34px;margin:0 0 10px}.overlay p{color:#b4d1de}.overview-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-top:28px}.overview-card{background:white;color:var(--ink);border:0;text-align:left;border-radius:10px;padding:22px;min-height:153px;position:relative}.overview-card.current{box-shadow:0 0 0 4px var(--cyan)}.overview-card span{font-size:14px;color:#66d8ee}.overview-card strong{display:block;font-size:19px;line-height:1.3;margin-top:17px}.overview-card small{display:block;color:var(--muted);margin-top:13px}.overlay-close{position:absolute;right:30px;top:25px;border:1px solid #668b9e;color:white;background:transparent;padding:9px 16px;border-radius:5px}.help-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;max-width:900px;margin-top:35px}.help-grid p{margin:0;padding:15px;background:#ffffff0b;border-radius:7px;color:white}.help-grid kbd{display:inline-block;min-width:100px;font-family:inherit;color:#78d9f0;font-weight:bold}.help-note{max-width:850px;line-height:1.6;margin-top:35px}.hidden{display:none!important}.toast{position:fixed;left:50%;bottom:70px;transform:translateX(-50%);padding:12px 22px;color:white;background:#173447;border-radius:8px;z-index:90;opacity:0;pointer-events:none;transition:opacity .2s;font-size:14px}.toast.visible{opacity:1}.live-region{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.file-input{display:none}
+
+@keyframes slideIn{from{opacity:0;transform:translateX(22px)}to{opacity:1;transform:none}}@keyframes flow{to{stroke-dashoffset:-72}}@keyframes breathe{50%{opacity:.55}}@keyframes draw{to{stroke-dashoffset:0}}
+
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.draw{stroke-dashoffset:0}}body.reduce-motion *,body.reduce-motion *::before,body.reduce-motion *::after{animation:none!important;transition:none!important}body.reduce-motion .draw{stroke-dashoffset:0}
+
+@media(max-width:850px){.brand small,.tool .tool-label,.dots{display:none}.toolbar{padding:0 10px}.tool{padding:8px}.bottom{padding:0 12px}.overview-grid{grid-template-columns:repeat(2,1fr)}.notes{width:min(420px,calc(100vw - 28px));right:14px}.help-grid{grid-template-columns:1fr}.timer{padding-left:9px}.brand{font-size:11px;letter-spacing:.5px}}
+
+@page{size:1600px 900px;margin:0}@media print{html,body{width:1600px;height:auto;overflow:visible;background:white;print-color-adjust:exact;-webkit-print-color-adjust:exact}.toolbar,.bottom,.progress,.notes,.overlay,.toast,.live-region{display:none!important}.stage{position:static;width:1600px;height:auto;transform:none;box-shadow:none;overflow:visible}.slide,.slide.active{position:relative;display:block!important;width:1600px;height:900px;break-after:page;page-break-after:always;animation:none;overflow:hidden}.slide:last-child{break-after:auto}.reveal{opacity:1!important;transform:none!important}.draw{stroke-dashoffset:0}.flow{animation:none}.slide{isolation:isolate}.slide::after{z-index:-1}}
+
+
+
+.signal-path{stroke-dasharray:1800;stroke-dashoffset:1800}
+
+.reveal.shown .signal-path{animation:signalDraw 1.25s var(--ease) both}
+
+.reveal:not(.shown) .flow{animation-play-state:paused}
+
+.reveal.shown .alarm-emphasis{animation:alarmFocus 1.2s ease-out 1}
+
+.reveal.shown .guard-command{animation:guardFocus 1.2s ease-out 1}
+
+.track .segment{transition:box-shadow .4s,background .4s}
+
+@keyframes signalDraw{to{stroke-dashoffset:0}}
+
+@keyframes alarmFocus{40%{fill:#ffd6dc;stroke:#ed5964;stroke-width:4}}
+
+@keyframes guardFocus{40%{background:#ffdcc8;box-shadow:0 0 0 4px #f78b6366}}
+
+@media(prefers-reduced-motion:reduce){.signal-path{stroke-dashoffset:0}}
+
+body.reduce-motion .signal-path{stroke-dashoffset:0}
+
+@media print{.signal-path{stroke-dashoffset:0!important}}
+
+
+
+/* Preview controls float above the canvas; presentation mode is slide-only. */
+
+.toolbar{top:10px;left:18px;right:18px;height:38px;bottom:auto;padding:0;background:transparent;border:0;pointer-events:none}
+
+.toolbar .brand,.preview-actions{pointer-events:auto}
+
+.brand{font-size:12px;letter-spacing:1px;background:#ffffffeb;padding:9px 12px;border-radius:8px}
+
+.brand small{display:none}.brand svg{width:20px;height:20px}
+
+.preview-actions{display:flex;align-items:center;gap:7px}
+
+.preview-actions>.tool{background:#fff;box-shadow:0 2px 12px #1734470a}
+
+.preview-actions>.primary{background:var(--cyan);color:white}
+
+.tools{display:none;position:fixed;right:18px;top:56px;width:225px;padding:10px;background:#fff;border:1px solid #294154;border-radius:12px;box-shadow:0 12px 40px #17344722;flex-direction:column;align-items:stretch;pointer-events:auto}
+
+.tools.open{display:flex}.tools .tool{text-align:left;padding:12px}.tools .tool-label{display:inline}.tools .timer{border-left:0;border-top:1px solid #294154;margin:4px 0 0;padding:12px}.bottom,.progress{display:none}
+
+.stage{top:calc(50% + 19px)}
+
+body.presenting{background:white;cursor:none}
+
+body.presenting .toolbar,body.presenting .bottom,body.presenting .progress,body.presenting .notes,body.presenting .overlay,body.presenting .toast{display:none!important}
+
+body.presenting .stage{top:50%;left:50%;box-shadow:none;transform:translate(-50%,-50%) scale(var(--screen-x),var(--screen-y))}
+
+@media print{.preview-actions,.tools,.brand{display:none!important}body.presenting .stage{transform:none;position:static}}
+
+
+
+/* Motion supports the explanation; all existing presenter steps stay intact. */
+
+#slide-2 .icon-disc>svg{width:128px;height:128px}
+
+.slide.active>.eyebrow{animation:kickerEnter .7s var(--ease) both}
+
+.slide.active>h2{animation:headingEnter .8s var(--ease) .08s both}
+
+.slide.active .cover-copy> *{animation:headingEnter .9s var(--ease) both}
+
+.slide.active .cover-copy> :nth-child(2){animation-delay:.08s}
+
+.slide.active .cover-copy> :nth-child(3){animation-delay:.18s}
+
+.slide.active .cover-copy> :nth-child(n+4){animation-delay:.3s}
+
+.motion-packet{stroke:none;offset-distance:0%;offset-rotate:0deg;animation:packetTravel var(--duration,3s) linear var(--delay,0s) infinite;filter:drop-shadow(0 0 5px currentColor)}
+
+.motion-packet.core{filter:none}
+
+.slide:not(.active) *,.reveal:not(.shown) *{animation-play-state:paused!important}
+
+.ambient-orbit{transform-origin:440px 350px;animation:orbitTurn 40s linear infinite}
+
+.ambient-float{animation:artFloat 6s ease-in-out infinite}
+
+.ambient-ripple{transform-box:fill-box;transform-origin:center;animation:rippleOut 4s ease-out var(--delay,0s) infinite}
+
+.radio-wave{animation:radioSignal 3s ease-in-out var(--delay,0s) infinite}
+
+.chip-heart{animation:chipHeartbeat 4s ease-in-out infinite}
+
+.pin-dot{opacity:.2;animation:pinEntry 5s ease-out var(--delay,0s) infinite}
+
+.gesture-shade{transform-origin:center;animation:gestureCover 5s ease-in-out infinite}
+
+.latch-shackle{transition:transform .6s var(--ease)}
+
+.shown .latch-shackle{animation:latchCycle 8s var(--ease) infinite}
+
+.latch-ring{transform:rotate(-90deg);transform-origin:64px 64px;stroke-dasharray:339;stroke-dashoffset:339}
+
+.shown .latch-ring{animation:latchWindow 8s linear infinite}
+
+.power{overflow:hidden}.power::after{content:"";position:absolute;bottom:0;left:0;width:30%;height:3px;background:linear-gradient(90deg,transparent,var(--cyan),transparent);animation:energyStream 3.4s linear infinite}
+
+.power.warm::after{background:linear-gradient(90deg,transparent,var(--orange),transparent);animation-delay:-1.7s}
+
+.ground{position:relative}.ground::after{content:"";display:inline-block;width:8px;height:8px;margin-left:14px;border-radius:50%;background:var(--cyan);box-shadow:0 0 0 5px #00a9d615;animation:chipHeartbeat 3s ease-in-out infinite}
+
+#slide-5[data-build="1"] [data-step="1"] rect,#slide-5[data-build="2"] [data-step="2"] rect,#slide-5[data-build="3"] [data-step="3"]>rect:first-of-type{stroke:#00a9d6;stroke-width:3;animation:stateFocus 2.8s ease-in-out infinite}
+
+#slide-5[data-build="4"] .alarm-emphasis,#slide-5[data-build="5"] .alarm-emphasis{animation:alarmBreathe 3s ease-in-out infinite}
+
+.dwell-fill{transform:scaleX(0);transform-origin:590px 64px}
+
+.shown .dwell-fill{animation:dwellFill 1.4s var(--ease) forwards}
+
+.reveal.shown .sensor-cursor{animation:sensorTravel 2.6s var(--ease) both;offset-rotate:0deg}
+
+.track .segment{position:relative;overflow:hidden}
+
+.track .segment::after{content:"";position:absolute;bottom:0;left:0;width:26%;height:3px;background:linear-gradient(90deg,transparent,#00a9d6,transparent);animation:energyStream 3.6s linear infinite}
+
+.track .segment:nth-of-type(2)::after{animation-delay:1.2s}.track .segment:nth-of-type(3)::after{animation-delay:2.4s}
+
+.guard .segment::after{background:linear-gradient(90deg,transparent,#f78b63,transparent);animation-duration:4.5s}
+
+.verification-ring{stroke-dasharray:220;stroke-dashoffset:220}
+
+.shown .verification-ring{animation:verifyRecord 1.2s var(--ease) both}
+
+.power-fade{animation:powerDip 2.5s ease-in-out infinite}
+
+.broker-halo{transform-origin:625px 255px;animation:brokerPulse 4s ease-out infinite}
+
+.phone-wrap{isolation:isolate}.phone{z-index:1;animation:phoneHover 6s ease-in-out infinite}
+
+.phone-halo{position:absolute;width:440px;height:440px;z-index:-1;border:1px dashed #aadfed;border-radius:50%;animation:orbitTurn 50s linear infinite}
+
+.phone-halo::before,.phone-halo::after{content:"";position:absolute;width:13px;height:13px;border-radius:50%;background:#00a9d6;left:50%;top:-7px;box-shadow:0 0 0 7px #00a9d610}
+
+.phone-halo::after{top:auto;bottom:-7px;background:#70b847;box-shadow:0 0 0 7px #70b84710}
+
+.phone .appchart path:last-child{stroke-dasharray:350;stroke-dashoffset:350;animation:chartWrite 5s var(--ease) infinite}
+
+.bonus{position:relative;overflow:hidden}.bonus::after{content:"";position:absolute;inset:-60% auto -60% -40%;width:30%;background:linear-gradient(90deg,transparent,#ffffffb3,transparent);transform:skewX(-25deg);animation:bonusSheen 6s ease-in-out infinite}
+
+.app-feature.shown{animation:featureEmphasis .9s ease-out both}
+
+.demo-open{display:none}#slide-11[data-build="3"] .demo-locked{display:none}#slide-11[data-build="3"] .demo-open{display:block}
+
+#slide-11[data-build="4"] .demo-phone-highlight{animation:demoPhone 3s ease-in-out infinite}
+
+.demo-step::before{transition:background .4s,color .4s,box-shadow .4s}
+
+#slide-11[data-build="1"] .demo-step[data-step="1"]::before,#slide-11[data-build="2"] .demo-step[data-step="2"]::before,#slide-11[data-build="3"] .demo-step[data-step="3"]::before,#slide-11[data-build="4"] .demo-step[data-step="4"]::before{background:var(--cyan);color:white;box-shadow:0 0 0 7px #00a9d612}
+
+.pillars .icon-disc{position:relative;background:var(--color);color:white;border-radius:50%;display:grid;place-items:center}
+
+.pillars .icon-disc::after{content:"";position:absolute;inset:-7px;border:1px solid var(--color);border-radius:50%;opacity:.25;animation:pillarHalo 4s ease-in-out infinite}
+
+.pillar:nth-child(2) .icon-disc::after{animation-delay:1s}.pillar:nth-child(3) .icon-disc::after{animation-delay:2s}
+
+@keyframes kickerEnter{from{opacity:0;letter-spacing:5px;transform:translateY(8px)}to{opacity:1;transform:none}}
+
+@keyframes headingEnter{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:none}}
+
+@keyframes packetTravel{0%{offset-distance:0%;opacity:0}8%,85%{opacity:1}100%{offset-distance:100%;opacity:0}}
+
+@keyframes orbitTurn{to{transform:rotate(360deg)}}
+
+@keyframes artFloat{50%{transform:translateY(-7px)}}
+
+@keyframes rippleOut{0%{transform:scale(.9);opacity:.35}80%,100%{transform:scale(1.15);opacity:0}}
+
+@keyframes radioSignal{0%,100%{opacity:.25}35%,65%{opacity:1}}
+
+@keyframes chipHeartbeat{0%,100%{opacity:.7}50%{opacity:1;filter:drop-shadow(0 0 5px #00a9d655)}}
+
+@keyframes pinEntry{0%,10%{opacity:.2}25%,80%{opacity:1}95%,100%{opacity:.2}}
+
+@keyframes gestureCover{0%,20%,100%{opacity:0;transform:translateY(55px)}45%,75%{opacity:.6;transform:translateY(0)}}
+
+@keyframes latchCycle{0%,8%,88%,100%{transform:translateY(0)}18%,75%{transform:translateY(-11px)}}
+
+@keyframes latchWindow{0%,15%{stroke-dashoffset:339;opacity:1}77%{stroke-dashoffset:0;opacity:1}89%,100%{stroke-dashoffset:0;opacity:0}}
+
+@keyframes energyStream{from{left:-30%}to{left:110%}}
+
+@keyframes stateFocus{50%{stroke:#70b847;stroke-width:4}}
+
+@keyframes alarmBreathe{0%,100%{fill:#3d2534;stroke-width:2}50%{fill:#ffe3e8;stroke:#ed5964;stroke-width:3}}
+
+@keyframes dwellFill{to{transform:scaleX(1)}}
+
+@keyframes sensorTravel{from{offset-distance:0%;opacity:0}8%{opacity:1}to{offset-distance:100%;opacity:1}}
+
+@keyframes verifyRecord{to{stroke-dashoffset:0}}
+
+@keyframes powerDip{0%,100%{opacity:1}35%,55%{opacity:.25}}
+
+@keyframes brokerPulse{0%{transform:scale(.95);opacity:.45}100%{transform:scale(1.3);opacity:0}}
+
+@keyframes phoneHover{0%,100%{transform:rotate(-5deg) translateY(0)}50%{transform:rotate(-3.8deg) translateY(-7px)}}
+
+@keyframes chartWrite{0%{stroke-dashoffset:350}45%,90%{stroke-dashoffset:0}100%{stroke-dashoffset:350}}
+
+@keyframes bonusSheen{0%,55%{left:-40%}85%,100%{left:140%}}
+
+@keyframes featureEmphasis{from{border-bottom-color:#00a9d6;background:#f0fbfe}to{background:transparent}}
+
+@keyframes demoPhone{50%{stroke:#70b847;stroke-width:4;fill:#e7f7ed}}
+
+@keyframes pillarHalo{50%{inset:-12px;opacity:.5}}
+
+@media(prefers-reduced-motion:reduce){.motion-packet,.sensor-cursor,.phone-halo{display:none}.verification-ring{stroke-dashoffset:0}.dwell-fill{transform:scaleX(1)}}
+
+body.reduce-motion .motion-packet,body.reduce-motion .sensor-cursor,body.reduce-motion .phone-halo{display:none}body.reduce-motion .verification-ring{stroke-dashoffset:0}body.reduce-motion .dwell-fill{transform:scaleX(1)}
+
+@media print{*,*::before,*::after{animation:none!important;transition:none!important}.motion-packet,.sensor-cursor,.phone-halo{display:none!important}.verification-ring{stroke-dashoffset:0}.dwell-fill{transform:scaleX(1)}}
+
+
+/* Dark edition: dedicated contrast, illustration, control, and print colors. */
+:root{color-scheme:dark;--cyan:#36d4ef;--navy:#d8efff;--ink:#edf5ff;--muted:#abc0d3;--light:#17364b;--orange:#ffac83;--yellow:#ffda68;--green:#9bd776;--red:#ff8291;--blue:#78b8ff;--paper:#101e30}
+body,body.presenting{background:#070e19;color:var(--ink)}
+.stage,.slide{background:var(--paper)}.stage{box-shadow:0 20px 80px #0007}
+.slide{--accent:#36d4ef!important}.slide:nth-child(n+5):nth-child(-n+8){--accent:#ffac83!important}.slide:nth-child(n+9){--accent:#9bd776!important}
+.slide::after{border-color:#234057}
+.brand,.preview-actions>.tool{background:#12243aeb;color:#d7eafa;box-shadow:0 3px 15px #0002}
+.preview-actions>.primary,.tool.primary{background:#23b8d5;color:#05151f}
+.tools,.notes{background:#12243a;border-color:#31495f;box-shadow:0 15px 50px #0007}
+.tool{color:#bdd0e1}.tool:hover,.tool.on{background:#1b3d53;color:#71e1f2}
+.tools .timer{border-color:#31495f;color:#d8efff}.timer.warn{color:#ffbf85}.timer.over{color:#ff98a5}
+.foot{color:#94abc1}.foot .mark{color:#4cd8ef}
+.ribbon{background:#142d42;color:#deefff;border-color:#36d4ef}
+.ribbon.red{background:#362534}.ribbon.gold{background:#352f20}
+.power{background:#142d42;border-color:#36d4ef}.power.warm{background:#30271f;border-color:#ffac83}
+.power .voltage{color:#4edcf2}.power.warm .voltage{color:#ffb18d}
+.ground{color:#b3c9db}.track .segment{background:#163448;color:#e6f3ff}.guard .segment{background:#352a26}
+.guard .lane-title{color:#ffb38f}
+.phone{background:#10253a;border-color:#355f77;box-shadow:17px 23px 0 #17384a}
+.phone::before{background:#355f77}.phone .appstatus{background:#1b4035;color:#a5e3c2}
+.phone .appchart{background:#142f43}.phone .real-screen{background:#10253a}
+.phone .apphead{color:#e5f3ff}.phone .approw b{color:#e5f3ff}
+.phone-halo{border-color:#315c73}.bonus{background:#233d2a;color:#b2e48c}
+.demo-stage{border-color:#31526a;background:#101f31}.demo-step::before{background:#18394f;color:#64def1}
+.evidence-strip b{color:#ffc096}.notes .source{color:#9bb3ca}
+.overlay{background:#071320f7}.overlay p{color:#b2c9dc}.overview-card{background:#142a40;color:#e5f1ff;border:1px solid #2b4960}.overview-card span{color:#6adaef}
+.overlay-close{border-color:#50728c}.help-grid p{background:#ffffff08}
+.notes button,.nav button{background:#1b3d53;color:#d4edff}
+.toast{background:#203e56;color:#e9f5ff;border:1px solid #41627a}
+.svg .white{fill:#f3f9ff}
+#slide-5[data-build="1"] [data-step="1"] rect,#slide-5[data-build="2"] [data-step="2"] rect,#slide-5[data-build="3"] [data-step="3"]>rect:first-of-type{stroke:#55dcef}
+@keyframes stateFocus{50%{stroke:#a6de85;stroke-width:4}}
+@keyframes alarmFocus{40%{fill:#552d40;stroke:#ff8291;stroke-width:4}}
+@keyframes alarmBreathe{0%,100%{fill:#3d2534;stroke-width:2}50%{fill:#502c3c;stroke:#ff8291;stroke-width:3}}
+@keyframes guardFocus{40%{background:#51382b;box-shadow:0 0 0 4px #ffad8333}}
+@keyframes featureEmphasis{from{border-bottom-color:#36d4ef;background:#17364b}to{background:transparent}}
+@keyframes demoPhone{50%{stroke:#a5df85;stroke-width:4;fill:#203d30}}
+@media print{html,body,.stage,.slide{background:#101e30!important;color:#edf5ff!important;print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+</style>
+
+</head>
+
+<body>
+
+<svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+
+<symbol id="i-lock" viewBox="0 0 24 24"><path d="M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5zM12 14v3"/></symbol>
+
+<symbol id="i-open" viewBox="0 0 24 24"><path d="M8 10V7a5 5 0 0 1 9-3M5 10h14v11H5zM12 14v3"/></symbol>
+
+<symbol id="i-chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM8 1v4m4-4v4m4-4v4M8 19v4m4-4v4m4-4v4M1 8h4m-4 4h4m-4 4h4m14-8h4m-4 4h4m-4 4h4"/></symbol>
+
+<symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="1" width="12" height="22" rx="3"/><path d="M10 4h4M11 20h2"/></symbol>
+
+<symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8 16a6 6 0 0 1 8 0"/><circle cx="12" cy="20" r="1"/></symbol>
+
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2 3 6v6c0 5 9 10 9 10s9-5 9-10V6zM8 12l3 3 5-6"/></symbol>
+
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></symbol>
+
+<symbol id="i-motion" viewBox="0 0 24 24"><path d="m2 13 4-7 4 13 4-16 4 14 4-7"/></symbol>
+
+<symbol id="i-display" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 22h8M12 17v5M6 8h8M6 12h12"/></symbol>
+
+<symbol id="i-key" viewBox="0 0 24 24"><circle cx="7" cy="8" r="5"/><path d="m11 12 10 10m-3-3 3-3m-7-1 3-3"/></symbol>
+
+<symbol id="i-cloud" viewBox="0 0 24 24"><path d="M6 19a5 5 0 0 1-1-10 7 7 0 0 1 13-2 6 6 0 0 1 0 12z"/></symbol>
+
+<symbol id="i-power" viewBox="0 0 24 24"><path d="M12 1v11M6 5a10 10 0 1 0 12 0"/></symbol>
+
+<symbol id="i-storage" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="4"/><path d="M3 5v14c0 5 18 5 18 0V5M3 12c0 5 18 5 18 0"/></symbol>
+
+<symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 2 1 22h22zM12 8v6m0 3v1"/></symbol>
+
+<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 3"/></symbol>
+
+<symbol id="i-buttons" viewBox="0 0 24 24"><circle cx="5" cy="12" r="3"/><circle cx="12" cy="12" r="3"/><circle cx="19" cy="12" r="3"/></symbol>
+
+<symbol id="i-servo" viewBox="0 0 24 24"><rect x="3" y="9" width="18" height="12" rx="2"/><path d="M12 9V3m-7 0h14M8 14h8"/></symbol>
+
+<symbol id="i-grid" viewBox="0 0 24 24"><rect x="2" y="2" width="8" height="8" rx="1"/><rect x="14" y="2" width="8" height="8" rx="1"/><rect x="2" y="14" width="8" height="8" rx="1"/><rect x="14" y="14" width="8" height="8" rx="1"/></symbol>
+
+<symbol id="i-expand" viewBox="0 0 24 24"><path d="M9 2H2v7m13-7h7v7M2 15v7h7m13-7v7h-7"/></symbol>
+
+<symbol id="i-image" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><circle cx="8" cy="9" r="2"/><path d="m3 19 6-6 4 4 4-6 5 7"/></symbol>
+
+<symbol id="i-network" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><circle cx="3" cy="3" r="2"/><circle cx="21" cy="3" r="2"/><circle cx="3" cy="21" r="2"/><circle cx="21" cy="21" r="2"/><path d="m5 5 4 4m6 6 4 4M5 19l4-4m6-6 4-4"/></symbol>
+
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="m0 0 10 5-10 5z" fill="#58afcc"/></marker>
+
+<marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="m0 0 10 5-10 5z" fill="#ed5964"/></marker>
+
+</defs></svg>
+
+<header class="toolbar"><div class="brand"><svg class="stroke" fill="none" stroke="currentColor" stroke-width="2"><use href="#i-shield"/></svg>RAB / SENTINEL VAULT</div><div class="preview-actions"><button class="tool" id="menuBtn" title="Presentation tools" aria-label="Presentation tools" aria-expanded="false" aria-controls="toolsMenu">•••</button><button class="tool primary" id="fullscreenBtn" title="Slide-only full screen (F)"><svg fill="none" stroke="currentColor" stroke-width="1.8"><use href="#i-expand"/></svg><span>Present</span></button></div><div class="tools" id="toolsMenu">
+
+<button class="tool" id="overviewBtn" title="Slide overview (O)"><svg fill="none" stroke="currentColor" stroke-width="1.8"><use href="#i-grid"/></svg><span class="tool-label">Overview</span></button>
+
+<button class="tool" id="notesBtn" title="Speaker notes (N)"><span class="tool-label">Notes</span><span aria-hidden="true"> N</span></button>
+
+<button class="tool" id="imageBtn" title="Add a real app screenshot from this computer"><svg fill="none" stroke="currentColor" stroke-width="1.8"><use href="#i-image"/></svg><span class="tool-label">App image</span></button>
+
+<button class="tool hidden" id="saveBtn" title="Save an offline HTML copy with your screenshot">Save copy</button>
+
+<button class="tool" id="helpBtn" title="Keyboard shortcuts (?)">?</button>
+
+
+
+<button class="tool timer" id="timerBtn" title="Start / pause the 10-minute pitch timer (T)">10:00</button></div></header>
+
+<main class="stage" id="stage" aria-label="Sentinel Vault presentation"></main>
+
+<div class="progress" id="progress"></div>
+
+<footer class="bottom"><span id="speakerLabel"></span><div class="dots" id="dots" aria-label="Main slides"></div><div class="nav"><span id="counter"></span><span id="buildLabel" style="margin:0 12px"></span><button id="prevBtn" title="Previous build / slide (Left arrow)" aria-label="Previous">‹</button><button id="nextBtn" title="Next build / slide (Right arrow or Space)" aria-label="Next">›</button></div></footer>
+
+<aside class="notes" id="notes" aria-label="Speaker notes"><button id="closeNotes" aria-label="Close notes">×</button><h3 id="noteTitle"></h3><div class="meta" id="noteMeta"></div><div id="noteText"></div><p class="source" id="noteSource"></p></aside>
+
+<section class="overlay" id="overview" aria-label="Slide overview" role="dialog" aria-modal="true"><button class="overlay-close" data-close="overview">Close (Esc)</button><h2>Choose a slide</h2><p>12 slides / three speakers / 10-minute pitch + 5-minute Q&amp;A</p><div class="overview-grid" id="overviewGrid"></div></section>
+
+<section class="overlay" id="help" aria-label="Presentation guide" role="dialog" aria-modal="true"><button class="overlay-close" data-close="help">Close (Esc)</button><h2>Ready for the jury</h2><p>10-minute pitch / three speakers / 5-minute Q&amp;A</p><div class="help-grid"><p><kbd>→ / Space</kbd> Next build, then next slide</p><p><kbd>←</kbd> Previous build or slide</p><p><kbd>Page ↓ / ↑</kbd> Skip directly between slides</p><p><kbd>F / Esc</kbd> Slide-only presentation / exit</p><p><kbd>N</kbd> Speaker notes</p><p><kbd>O</kbd> Slide overview</p><p><kbd>T</kbd> Start or pause timer</p><p><kbd>Shift + R</kbd> Reset pitch timer</p><p><kbd>R</kbd> Replay the current slide from its first step</p><p><kbd>M</kbd> Toggle reduced motion</p><p><kbd>Home / End</kbd> Cover / closing slide</p><p><kbd>Ctrl + P</kbd> Print all slides / save PDF</p></div><p class="help-note">Present hides every control and fills the screen with the slide. Use arrows or Space to advance, F or Esc to exit. Open the ••• menu for tools in preview. The timer changes to a 5-minute Q&amp;A countdown after the pitch. Notes identify speaker A, B, and C as suggested roles, not claims of individual authorship. Use “App image” to add a real screenshot locally, then “Save copy” to embed it in a new offline HTML file. This presentation never connects to the safe or MQTT. Illustrations explain behavior and do not certify a physical test.</p><button class="tool primary" id="printBtn">Print / save PDF</button></section>
+
+<input class="file-input" id="appImageInput" type="file" accept="image/png,image/jpeg,image/webp">
+
+<div class="toast" id="toast" role="status"></div><div class="live-region" id="announcer" aria-live="polite"></div>
+
+<script id="customization" type="application/json">{"appImage":null}</script>
+
+<script>
+
+'use strict';
+
+const icon=(id,cls='')=>`<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-${id}"/></svg>`;
+
+const use=(id,x,y,size,color='#00a9d6')=>`<g color="${color}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-${id}" x="${x}" y="${y}" width="${size}" height="${size}"/></g>`;
+
+const reveal=(n,html)=>`<div class="reveal" data-step="${n}">${html}</div>`;
+
+const svg=(inner,label,view='0 0 1400 520')=>`<svg class="svg" viewBox="${view}" role="img" aria-label="${label}">${inner}</svg>`;
+
+const disc=(id,color)=>`<div class="icon-disc" style="--color:${color}">${icon(id)}</div>`;
+
+const node=(x,y,id,title,detail,color='#00a9d6',step=0)=>`<g ${step?`class="reveal" data-step="${step}"`:''}><circle cx="${x}" cy="${y}" r="48" fill="${color}"/>${use(id,x-23,y-23,46,'#fff')}<text x="${x+75}" y="${y-4}" class="label">${title}</text><text x="${x+75}" y="${y+28}" class="small muted">${detail}</text></g>`;
+
+function heroArt(){return svg(`<defs><pattern id="grid-cover" width="50" height="50" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="2" fill="#24475c"/></pattern></defs><circle cx="440" cy="350" r="285" fill="#122b40"/><circle cx="440" cy="350" r="240" fill="url(#grid-cover)"/><g fill="none" stroke="#2d536a" stroke-width="2"><path d="m230 225 190-90 230 80-30 260-220 130-180-170zM230 225l390 250M420 135l-20 470M220 435l430-220"/><circle cx="440" cy="350" r="315" stroke-dasharray="4 16"/></g><g transform="translate(175 198)"><rect x="16" y="18" width="330" height="330" rx="35" fill="#193e53"/><rect width="330" height="330" rx="35" fill="#00a9d6"/><rect x="26" y="27" width="278" height="276" rx="23" fill="#14293d"/><rect x="55" y="57" width="154" height="65" rx="8" fill="#173f52"/><text x="132" y="100" text-anchor="middle" font-size="29" fill="white" class="white">• • • •</text><circle cx="133" cy="213" r="57" fill="#18394d" stroke="#00a9d6" stroke-width="8"/><circle cx="133" cy="213" r="16" fill="#f78b63"/><path d="M133 180v66m-33-33h66" stroke="#f78b63" stroke-width="10" stroke-linecap="round"/><g fill="#2f6077"><circle cx="248" cy="171" r="12"/><circle cx="248" cy="211" r="12"/><circle cx="248" cy="251" r="12"/></g><rect x="-7" y="140" width="15" height="55" rx="4" fill="#163e52"/><rect x="-7" y="220" width="15" height="55" rx="4" fill="#163e52"/></g><path d="M489 245q55-85 106-37" stroke="#f4c83d" stroke-width="7" fill="none" stroke-linecap="round"/><path d="M493 262q43-62 82-30" stroke="#f4c83d" stroke-width="7" fill="none" stroke-linecap="round"/><g transform="translate(546 306) rotate(9)"><path d="M13 233c-26 20-46 5-52-16l-24-85c-7-20 14-30 25-11l17 32V55c0-22 27-22 27 0v69l8-12c12-14 29-5 29 7v-4c13-16 32-3 30 13 14-11 30 0 27 16l-11 67c-4 20-18 32-37 37v35H9z" fill="#f7a07c"/><rect x="-19" y="-15" width="133" height="229" rx="22" fill="#173f52"/><rect x="-10" y="-5" width="115" height="203" rx="13" fill="#14293d"/><rect x="22" y="-1" width="50" height="7" rx="3" fill="#173f52"/><rect x="3" y="31" width="90" height="63" rx="9" fill="#1b3f35"/>${use('lock',35,43,28,'#7fe0b3')}<path d="M3 123h89M3 147h65M3 170h78" stroke="#306278" stroke-width="12" stroke-linecap="round"/><path d="M3 262h79v90H3z" fill="#17485e"/></g><circle cx="620" cy="160" r="42" fill="#70b847"/>${use('shield',600,140,40,'white')}<circle cx="178" cy="135" r="36" fill="#f4c83d"/>${use('sun',160,117,36,'white')}<circle cx="147" cy="575" r="40" fill="#3785d5"/>${use('chip',126,554,42,'white')}<circle cx="702" cy="463" r="31" fill="#00a9d6"/>${use('wifi',686,447,32,'white')}`,'Concept illustration of a cyan safe connected to a mobile monitoring screen','0 0 800 740')}
+
+const notesSource='Sources: RAB submitted firmware and technical report; include/Config.h; docs/final wiring and tes.md. Competition requirements: official rulebook, pages 2–6. Diagrams are original illustrations.';
+
+const slides=[
+
+{title:'Sentinel Vault',section:'The product',speaker:'A',seconds:30,short:15,steps:0,html:`<div class="cover-grid"><div class="cover-copy"><div class="eyebrow">TechQuest 2026 / Team 16</div><h1>Sentinel<br><span class="accent">Vault.</span></h1><p class="sub">A physical safe.<br>A connected view of its security.</p><div class="teamline">RAB</div><div class="members">Basel Sherif<br>Ali Mahmoud Ahmed<br>Reem Khalid</div><div class="cover-tags"><span><i class="dot"></i>ESP32</span><span>Local authentication</span><span>Flutter monitoring</span></div></div><div class="cover-art">${heroArt()}</div></div>`,notes:`<p>We are RAB, Team 16. Sentinel Vault combines a physical authentication sequence, persistent fault recovery, and a dedicated mobile monitoring application. Introduce the real prototype on the bench while this concept illustration establishes the story.</p><p>The proposed speaker letters are preparation roles. Match them to actual ownership before presenting. The names come from the submission spreadsheet.</p><p><b>Timing:</b> 10-minute pitch followed by 5-minute Q&amp;A. Use the short timings if the jury enforces the rulebook's seven-minute pitch.</p>`},
+
+{title:'Access happens in sequence',section:'Authentication',speaker:'A',seconds:45,short:25,steps:3,html:`<div class="body" style="margin-top:65px"><div class="three"><div style="--color:var(--cyan)">${disc('buttons','var(--cyan)')}<div class="step-no">01 / KNOW THE PIN</div><h3>Enter four digits</h3><p>Cycle, confirm, delete.<br>Masked input on the OLED.</p></div><div style="--color:var(--yellow)" class="reveal" data-step="1">${disc('sun','var(--yellow)')}<div class="step-no">02 / MAKE A FRESH ACTION</div><h3>Expose, then cover</h3><p>The light transition belongs to this authentication session.</p></div><div style="--color:var(--green)" class="reveal" data-step="2">${disc('open','var(--green)')}<div class="step-no">03 / AUTHORIZED OPENING</div><h3>Open for five seconds</h3><p>The latch then receives an automatic lock command.</p></div></div>${reveal(3,`<div class="ribbon" style="margin-top:36px">Correct PIN alone keeps the latch locked. A pre-covered sensor does not count as the fresh action.</div>`)}</div>`,notes:`<p>Explain the complete local opening sequence. The three buttons implement a decimal PIN editor, rather than only three available symbols. Correct PIN advances to the second stage and does not itself authorize opening.</p><p>After entering the second stage, the LDR must be exposed for 150 ms, then covered for 300 ms using separate thresholds. The fresh transition prevents an already-covered sensor from satisfying a new session.</p><p>The environmental condition demonstrates the competition's required analog stage. It is not a secret or a cryptographically strong credential.</p>`},
+
+{title:'One controller, purposeful components',section:'Hardware',speaker:'A',seconds:75,short:45,steps:4,html:`<div class="body" style="margin-top:23px">${svg(`<g fill="none" stroke="#3b7189" stroke-width="3"><g class="reveal" data-step="1"><path d="M470 95h115v160h45M470 260h160M470 425h115V265h45" class="signal-path"/></g><g class="reveal" data-step="2"><path d="M800 255h100V95h70M800 260h170" class="signal-path"/></g><g class="reveal" data-step="3"><path d="M800 265h100v160h70" class="flow"/></g></g><rect x="630" y="150" width="190" height="220" rx="23" fill="#173f52"/>${use('chip',682,180,85,'white')}<text x="725" y="308" font-size="32" text-anchor="middle" class="white" font-weight="800">ESP32</text><text x="725" y="342" class="small white" text-anchor="middle">Local security logic</text>${node(80,95,'buttons','Three buttons','PIN editing','#00a9d6',1)}${node(80,260,'sun','LDR on ADC1','Analog condition','#f4c83d',1)}${node(80,425,'motion','MPU-family IMU','Shock and tilt','#ed5964',1)}${node(1005,95,'servo','SG90 servo','Latch command','#70b847',2)}${node(1005,260,'display','OLED display','Local guidance','#3785d5',2)}${node(1005,425,'wifi','Wi-Fi / MQTT','Status publication','#00a9d6',3)}`,'Buttons, light and motion connect to ESP32; outputs serve latch, display and telemetry')}<div class="ribbon reveal" data-step="4" style="margin-top:3px;font-size:20px">Shared I²C: OLED + IMU. Actual motion module identifies as MPU6500-compatible.</div></div>`,notes:`<p>ESP32 integrates Wi-Fi, ADC1, PWM, and FreeRTOS. Each part has a job: buttons for PIN, LDR for the analog condition, IMU for motion supervision, positional servo for the latch, OLED for immediate local guidance.</p><p>The actual module returned WHO_AM_I 0x70. The firmware handles the MPU6500-compatible device instead of assuming its label guarantees an MPU6050 identity.</p><p>Wiring: buttons 25/26/27, ADC1 input 34, SDA21/SCL22, servo18. OLED 0x3C and IMU 0x68 coexist on the shared bus. Explain pin details only if asked.</p><p>LDR calibration and servo pulse settings come from the recorded hardware measurements. The pulse is a command, not physical position feedback.</p>`},
+
+{title:'Compatibility starts at the circuit',section:'Hardware',speaker:'A',seconds:50,short:35,steps:5,html:`<div class="body"><div class="rail-pair"><div class="power warm"><div class="voltage">5 V</div><h3>USB-derived actuator branch</h3><div class="device-line">SG90 positional servo</div></div><div class="power reveal" data-step="1"><div class="voltage">3.3 V</div><h3>Logic and sensor branch</h3><div class="device-line">ESP32 logic, LDR, OLED, IMU</div></div></div><div class="ground reveal" data-step="2">━━&nbsp; Common ground &nbsp;━━</div><div class="choices"><div class="choice reveal" data-step="3"><strong>ADC1 for light</strong><span>Sampling remains available with Wi-Fi on the classic ESP32.</span></div><div class="choice reveal" data-step="4"><strong>Position for the latch</strong><span>A continuous-rotation servo controls speed and direction.</span></div><div class="choice reveal" data-step="5"><strong>Programmable sound</strong><span>A passive sounder supports distinct tones. Our submitted build is silent.</span></div></div><p class="fine reveal" data-step="5" style="margin-top:27px">Separate supply branches share a ground. Combined-load stability still needs measurement.</p></div>`,notes:`<p>Use the two power branches to explain GPIO compatibility and servo current. RAB uses laptop USB, the board's USB-derived VIN/5 V for the servo, and 3.3 V sensor logic with common ground. These are separate branches, not galvanic isolation.</p><p>No added capacitor, external supply, or external LDR bias resistor is fitted in the recorded build. Do not borrow another team's power claims.</p><p>Defend ADC1 versus ADC2 with active Wi-Fi. Defend positional versus continuous-rotation servo. Explain that an active fixed-tone buzzer limits programmable cues. Our buzzer was removed following observed correlation with I2C failures, so the audible requirement is unmet.</p><p><b>Handoff:</b> Those components provide the signals. Now we will show how the software gives them consistent priorities.</p>`},
+
+{title:'Faults override the opening path',section:'Firmware',speaker:'B',seconds:65,short:45,steps:5,html:`<div class="body" style="margin-top:23px">${svg(`<g><rect x="15" y="83" width="230" height="120" rx="18" fill="#18394d"/>${use('lock',103,97,42)}<text x="130" y="177" text-anchor="middle" class="label">LOCKED</text></g><g class="reveal" data-step="1"><path d="M245 143h115" class="signal-path" fill="none" stroke="#58afcc" stroke-width="4" marker-end="url(#arrow)"/><rect x="360" y="83" width="220" height="120" rx="18" fill="#18394d"/>${use('buttons',449,97,42)}<text x="470" y="177" text-anchor="middle" class="label">PIN ENTRY</text></g><g class="reveal" data-step="2"><path d="M580 143h115" class="signal-path" fill="none" stroke="#58afcc" stroke-width="4" marker-end="url(#arrow)"/><rect x="695" y="83" width="220" height="120" rx="18" fill="#3b3421"/>${use('sun',784,97,42,'#e7c45f')}<text x="805" y="177" text-anchor="middle" class="label">LIGHT FACTOR</text></g><g class="reveal" data-step="3"><path d="M915 143h115" class="signal-path" fill="none" stroke="#58afcc" stroke-width="4" marker-end="url(#arrow)"/><rect x="1030" y="83" width="250" height="120" rx="18" fill="#233f2b"/>${use('open',1134,97,42,'#70b847')}<text x="1155" y="177" text-anchor="middle" class="label">UNLOCKED</text><path d="M1155 203v53H130v-53" fill="none" stroke="#58afcc" stroke-width="3" marker-end="url(#arrow)"/><rect x="497" y="238" width="250" height="38" fill="#14293d"/><text x="622" y="264" text-anchor="middle" class="small muted">5-second automatic relock</text></g><g class="reveal" data-step="4"><path class="signal-path" d="M470 203v125m335-125v125m350-125v125M130 203v125h1025M650 328v54" fill="none" stroke="#ed5964" stroke-width="3" marker-end="url(#arrow-red)"/><rect class="alarm-emphasis" x="388" y="381" width="525" height="104" rx="18" fill="#3d2534" stroke="#a95a72" stroke-width="2"/>${use('alert',415,411,39,'#ed5964')}<text x="660" y="425" text-anchor="middle" class="label" style="fill:#ff9bac">TAMPER ALARM</text><text x="660" y="458" text-anchor="middle" class="small muted">Lock command first. Ignore the keypad.</text><rect x="440" y="305" width="425" height="37" fill="#14293d"/><text x="650" y="330" text-anchor="middle" class="small" style="fill:#ff9bac">Detected fault, shock, or third wrong PIN</text></g>`,'State machine with normal authentication path and fault priority')}<p class="note-line reveal" data-step="5">Every new alarm lasts <strong>at least 30 seconds</strong>. An active fault prevents recovery.</p></div>`,notes:`<p>Explain the normal path first, then reveal the red fault path. Detected hazards take priority over authentication, including while the safe is open. Locking commands precede display and network work.</p><p>Three wrong committed PINs cause a new 30-second TAMPER_ALARM. Keypad input is ignored. A persistent fault or storage failure prevents ordinary timed recovery. On recovery, clear partial input and require buttons to be released.</p><p>Internal BOOT and DENIED states support startup and feedback. LOCKOUT remains in the model but current new wrong-PIN batches route into ALARM. Timeouts deny entry without counting as wrong committed PINs.</p>`},
+
+{title:'A deliberate gesture beats a noisy reading',section:'Firmware',speaker:'B',seconds:45,short:25,steps:4,html:`<div class="body" style="margin-top:25px">${svg(`<rect x="105" y="35" width="1030" height="365" rx="3" fill="#14283b"/><path d="M105 35v365h1030" fill="none" stroke="#4a697e" stroke-width="2"/><g class="reveal" data-step="1"><path d="M105 165h1030" stroke="#00a9d6" stroke-width="2" stroke-dasharray="8 8"/><path d="M105 230h1030" stroke="#f0c230" stroke-width="2" stroke-dasharray="8 8"/><text x="1157" y="171" class="small" style="fill:#55d9ef">2400 cover</text><text x="1157" y="237" class="small" style="fill:#f4d16f">1975 release</text></g><text x="90" y="28" class="small muted">ADC</text><text x="1000" y="441" class="small muted">Time</text><g class="reveal" data-step="2"><path d="M115 310 160 304 195 315 235 306 285 313 330 299 370 310 415 304 455 286 495 223 535 175 575 112 620 98 665 110 710 101 755 115 800 104 845 98 895 108 945 101 1000 107 1100 100" fill="none" stroke="#00a9d6" stroke-width="6" stroke-linejoin="round" class="signal-path"/></g><g class="reveal" data-step="3"><rect x="579" y="60" width="305" height="322" fill="#70b847" opacity=".09"/><path d="M590 64h280m-280-9v18m280-18v18" stroke="#70b847" stroke-width="3"/><text x="730" y="45" text-anchor="middle" class="small" style="fill:#a9df82">Hold covered for 300 ms</text></g><text x="122" y="440" class="small muted">Exposed reference ≈1140</text><g class="reveal" data-step="4"><circle cx="890" cy="105" r="18" fill="#70b847"/>${use('check',878,93,24,'white')}<text x="890" y="487" class="label" text-anchor="middle" style="fill:#a9df82">Qualified light action</text></g>`,'Illustrative ADC signal with separate cover and release thresholds and a stable holding period')}<div class="metrics reveal" data-step="4" style="margin-top:-7px"><div class="metric"><strong>25 ms</strong><span>Button debounce</span></div><div class="metric"><strong>20 ms</strong><span>LDR sampling</span></div><div class="metric"><strong>150 ms</strong><span>Fresh exposed dwell</span></div><span class="fine" style="align-self:end;max-width:280px;margin-left:auto">Illustrative signal.<br>Thresholds use recorded calibration.</span></div></div>`,notes:`<p>Hysteresis uses different thresholds for entering and leaving the covered state. The EMA filter reduces small fluctuations, while the 300 ms dwell requires a deliberate stable cover.</p><p>The plotted curve is an explanatory illustration, not a captured test trace. Recorded references are exposed 1140 and covered 3228, cover threshold 2400, release 1975, alpha 0.20, sample interval 20 ms.</p><p>Raw rail anomaly checks follow a separate path from ordinary authentication filtering. This does not guarantee every LDR disconnection can be distinguished without electrical biasing.</p>`},
+
+{title:'Network delays stay outside local control',section:'Firmware',speaker:'B',seconds:50,short:35,steps:3,html:`<div class="body lanes" style="margin-top:62px"><div class="lane"><div class="lane-title">Security loop<small>Owns I²C work</small></div><div class="track"><div class="segment">Sample inputs</div><span class="arrow">›</span><div class="segment">Apply fault priority</div><span class="arrow">›</span><div class="segment">Command outputs</div></div></div><div class="lane reveal" data-step="1"><div class="lane-title">Network task<small>Core 0 / status snapshots</small></div><div class="track"><div class="segment">Wi-Fi / broker</div><span class="arrow">›</span><div class="segment">Latest snapshot</div><span class="arrow">›</span><div class="segment">Publish / reconnect</div></div></div><div class="lane guard reveal" data-step="2"><div class="lane-title">Latch guard<small>Independent task</small></div><div class="track"><div class="segment">Watch heartbeat</div><span class="arrow">›</span><div class="segment">Stall &gt;150 ms</div><span class="arrow">›</span><div class="segment guard-command">Command LOCK</div></div></div><div class="ribbon reveal" data-step="3" style="margin-top:15px">Scheduled work, bounded I²C transactions, and sliced OLED updates keep the control path responsive.</div><p class="fine reveal" data-step="3" style="margin-top:10px">150 ms is a configured guard threshold. Physical fault-to-lock timing remains a separate measurement.</p></div>`,notes:`<p>The main control loop schedules short pieces of work with millis. A separate FreeRTOS network task handles TCP, broker connection, and publication. Queued snapshots decouple those waits from the control path.</p><p>The I2C-owning loop supervises the motion sensor and OLED, uses bounded transactions, and sends display data in small pieces. The loop has a 1 ms scheduler yield, so do not say the whole program has literally no delay calls.</p><p>The independent latch guard checks the heartbeat every 5 ms against a 150 ms threshold and commands lock if the main loop stalls. It attempts an emergency persistent alarm and prevents resumed authentication from opening over the fault. This does not certify mechanical latency or immunity to all failures.</p>`},
+
+{title:'Power loss keeps the saved obligation',section:'Recovery',speaker:'B',seconds:40,short:35,steps:4,html:`<div class="body dual" style="margin-top:53px"><div class="recovery"><h3>${icon('open')}Saved UNLOCKED</h3><div class="sequence reveal" data-step="1"><span>Power loss</span><i>›</i><span>Boot checks</span><i>›</i><span>Restore</span></div>${svg(`<g class="reveal" data-step="1"><path d="M40 80h400" stroke="#427d95" stroke-width="5" stroke-dasharray="8 10" class="flow"/>${use('power',20,50,60,'#f78b63')}</g><g class="reveal" data-step="2">${use('storage',200,50,60)}</g><g class="reveal" data-step="3">${use('open',380,50,60,'#70b847')}</g>`,'Saved unlocked state survives power loss and requires checks before restoration','0 0 470 155')}${reveal(3,`<div class="outcome">Restart the 5-second window</div><p>Opening requires healthy sensors.</p>`)}</div><div class="recovery alarm"><h3>${icon('alert')}Saved ALARM</h3><div class="sequence reveal" data-step="1"><span>Power loss</span><i>›</i><span>Lock at boot</span><i>›</i><span>Enforce alarm</span></div>${svg(`<g class="reveal" data-step="1"><path d="M40 80h400" stroke="#92546b" stroke-width="5" stroke-dasharray="8 10" class="flow"/>${use('power',20,50,60,'#f78b63')}</g><g class="reveal" data-step="2">${use('storage',200,50,60,'#ed5964')}</g><g class="reveal" data-step="3">${use('lock',380,50,60,'#ed5964')}</g>`,'Saved alarm survives power loss and restarts its full timer','0 0 470 155')}${reveal(3,`<div class="outcome">Restart the full saved timer</div><p>Attempts persist; keypad disabled.</p>`)}</div></div><div class="ribbon reveal" data-step="4" style="position:absolute;bottom:115px;left:82px;right:82px">NVS uses a versioned, checksummed, read-back-verified record. A failed write blocks authentication.</div>`,notes:`<p>These are the surprise requirements. A saved unlocked state returns to opening only after validation, then starts a new five-second window. This is challenge-specific recovery behavior, not a universal recommendation for commercial safes.</p><p>Power loss during an alarm cannot clear the obligation. Reboot locks immediately and restarts the full stored duration. New alarms are 30 seconds. Legacy saved 60/600-second durations remain intact rather than being shortened.</p><p>The record includes attempts, cause/duration and recovery metadata. Checksum/read-back checks detect accidental corruption/write errors and are not encryption.</p><p><b>Handoff:</b> Access decisions stay local. The connected layer makes those decisions visible to the user.</p>`},
+
+{title:'One status stream, two useful views',section:'IoT',speaker:'C',seconds:50,short:35,steps:5,html:`<div class="body" style="margin-top:12px">${svg(`<g fill="none" stroke="#427d95" stroke-width="4"><g class="reveal" data-step="1"><path d="M265 255h250" marker-end="url(#arrow)" class="flow"/></g><g class="reveal" data-step="2"><path d="M730 255h170V115h120" marker-end="url(#arrow)" class="flow"/></g><g class="reveal" data-step="3"><path d="M900 255v150h120" marker-end="url(#arrow)" class="flow"/></g></g><circle cx="160" cy="255" r="90" fill="#173f52"/>${use('chip',118,206,84,'white')}<text x="160" y="389" text-anchor="middle" class="label">ESP32</text><text x="160" y="421" text-anchor="middle" class="small muted">Local decisions</text><g class="reveal" data-step="1"><circle cx="625" cy="255" r="105" fill="#143448"/>${use('cloud',570,191,110)}<text x="625" y="398" text-anchor="middle" class="label">MQTT broker</text><text x="625" y="430" text-anchor="middle" class="small muted">broker.hivemq.com</text></g><g class="reveal" data-step="2"><circle cx="1090" cy="115" r="66" fill="#3785d5"/>${use('display',1059,84,62,'white')}<text x="1190" y="111" class="label">Jury portal</text><text x="1190" y="143" class="small muted">Team 16 status</text></g><g class="reveal" data-step="3"><circle cx="1090" cy="405" r="66" fill="#70b847"/>${use('phone',1062,377,56,'white')}<text x="1190" y="398" class="label">Flutter app</text><text x="1190" y="430" class="small muted">Dedicated monitoring</text></g>`,'ESP32 publishes to a broker, then portal and Flutter app subscribe')}<div class="dual" style="gap:40px"><div class="ribbon reveal" data-step="4"><strong>Status / QoS0</strong><br><span style="font-size:20px">Latest state, approximately every two seconds.</span></div><div class="ribbon reveal" data-step="5" style="border-color:var(--green)"><strong>Recovery / QoS1</strong><br><span style="font-size:20px">Pending in NVS until broker acknowledgment.</span></div></div></div>`,notes:`<p>The network task publishes JSON status on techquest2026/smartsafe/team-16/status. Portal and mobile app consume the team data. The phone can use another internet-connected network if both can reach the broker.</p><p>Status uses QoS0. Recovery events publish to the separate recovery topic with QoS1 and an event ID. They remain in NVS until matching broker PUBACK. At-least-once delivery permits duplicates. PUBACK proves broker acceptance, not that the portal or app rendered the event.</p><p>The firmware has no incoming unlock command path. Public MQTT over port 1883 is unauthenticated and unencrypted. Local authentication continues offline while remote visibility may become stale.</p>`},
+
+{title:'We gave the safe a mobile companion',section:'Mobile app',speaker:'C',seconds:60,short:45,steps:3,html:`<div class="body app-hero" style="margin-top:25px"><div class="phone-wrap"><div class="phone" id="appPhone"><div class="mock-screen"><div class="apphead">RAB / SENTINEL</div><div class="appstatus"><small>SAFE STATE</small><b>LOCKED</b></div><div class="approw"><span>Failed attempts</span><b>0 / 3</b></div><div class="approw"><span>Light reading</span><b>1140 ADC</b></div><div class="appchart"><svg viewBox="0 0 240 75" width="100%" height="100%"><path d="M0 58h240M0 32h240" stroke="#295168"/><path d="m0 56 25-3 19 3 16-26 18 28 35-3 30 2 16-10 20 12 18-4 43-1" fill="none" stroke="#00a9d6" stroke-width="3"/></svg></div><div class="approw"><span>Latch command</span><b>LOCK</b></div><div class="approw"><span>Recovery event</span><b>Available</b></div><div class="appfoot">Read-only monitoring<br>Access decisions stay on the ESP32.</div></div><img class="real-screen" alt="Actual RAB mobile application screenshot"/></div><div class="phone-label" id="appImageLabel">Interface illustration / example values</div></div><div><div class="bonus">BEYOND THE REQUIRED DELIVERABLES</div><div class="app-feature reveal" data-step="1"><h3>A dedicated Flutter view</h3><p>Safe state, light readings, attempts, and the latch command in one mobile interface.</p></div><div class="app-feature reveal" data-step="2"><h3>Recovery stays visible</h3><p>The app subscribes to status and recovery topics.</p></div><div class="app-feature reveal" data-step="3"><h3>Local control stays local</h3><p>The app monitors. It does not unlock the safe.</p></div></div></div>`,notes:`<p>Give the actual app a full minute. It extends the mandatory portal telemetry into a dedicated mobile experience. Show your phone beside the prototype if it is ready. Never claim every other team lacks a dashboard or IoT.</p><p>The illustrated screen here is an example layout and example values, not a live MQTT client or screenshot. Use the toolbar's App image control to insert your actual screenshot locally, then Save copy to make a portable file with it embedded.</p><p>Explain state, light value, failed attempts, commanded latch position, and recovery visibility using the actual app. Do not invent notification, remote control, or security capabilities. Public-broker telemetry can be observed/spoofed. A real product needs authenticated transport and device access control.</p>`},
+
+{title:'See the complete sequence on the bench',section:'Demonstration',speaker:'C',seconds:60,short:55,steps:5,html:`<div class="body demo-layout" style="margin-top:49px"><div><div class="eyebrow" style="font-size:15px">60-second live demonstration</div><div class="demo-list"><div class="demo-step reveal" data-step="1">Enter the PIN locally</div><div class="demo-step reveal" data-step="2">Expose, then cover the LDR</div><div class="demo-step reveal" data-step="3">Observe opening and relocking</div><div class="demo-step reveal" data-step="4">Follow the state on the phone</div></div></div><div class="demo-stage">${svg(`<circle cx="150" cy="155" r="100" fill="#153348"/>${use('lock',95,100,110)}<path d="M260 155h130" stroke="#427d95" stroke-width="4" class="flow" marker-end="url(#arrow)"/><rect x="415" y="45" width="120" height="220" rx="23" fill="#173f52"/><rect x="424" y="55" width="102" height="195" rx="15" fill="#14293d"/>${use('shield',447,116,57,'#70b847')}`,'Illustration indicating where to demonstrate the real hardware and phone','0 0 620 320')}<span>Use the actual prototype and application</span></div></div>${reveal(5,`<div class="evidence-strip"><b>Current limits:</b> audible siren absent. Full LDR disconnect coverage, physical power-cut acceptance, and fault-response timing need measured evidence.</div>`)}`,notes:`<p>Prepare the actual hardware and phone before the slot. Keep this demonstration to one minute and avoid waiting for Wi-Fi configuration or opening any judging page.</p><p>Perform a rehearsed normal-authentication sequence. State what the visible servo and OLED do, then compare with the phone. Remote display delay is separate from physical locking behavior.</p><p>If asked to inject a fault, use a safe, rehearsed test and identify the exact result observed. Do not treat a polling interval or a host test as proof of physical timing. The user stopped video review, so this deck does not certify all submitted video tests.</p><p>After the four demonstration actions, advance to disclose the recorded limits. Visual/network alarms continue but the required audible siren is absent. Complete LDR signal/power/ground fault discrimination and measured latency remain open. If new verified results exist, explain them precisely.</p>`},
+
+{title:'Sentinel Vault',section:'Questions',speaker:'C',seconds:30,short:25,steps:3,custom:true,html:`<div class="closing"><div><div class="eyebrow">RAB / Team 16</div><h2>Built to respond.<br><span class="accent">Designed to explain.</span></h2><p class="sub">An integrated embedded prototype<br>with a dedicated mobile view.</p><div class="question">Thank you. Your questions.</div><p class="fine" style="margin-top:27px">Basel Sherif / Ali Mahmoud Ahmed / Reem Khalid</p></div><div class="pillars"><div class="pillar reveal" data-step="1">${disc('key','var(--cyan)')}<div><strong>Deliberate access</strong><p>PIN followed by a fresh light action.</p></div></div><div class="pillar reveal" data-step="2">${disc('storage','var(--orange)')}<div><strong>Persistent fault recovery</strong><p>Saved state and attempts survive reset.</p></div></div><div class="pillar reveal" data-step="3">${disc('phone','var(--green)')}<div><strong>A useful connected view</strong><p>Portal and phone consume the same status.</p></div></div></div></div>`,notes:`<p>Close on the integrated system. Invite questions at the ten-minute mark and leave five minutes for individual technical answers and a requested stress test.</p><p>Speaker A handles hardware and component rationale, B handles FSM/persistence/timing, C handles MQTT/app. These are suggested ownership lanes, not assertions of who implemented each subsystem.</p><p>Press O for overview. Use the speaker notes for technical detail during questions. The pitch timer automatically moves into a five-minute Q&amp;A countdown after ten minutes.</p>`}
+
+];
+
+const stage=document.getElementById('stage');
+
+stage.innerHTML=slides.map((s,i)=>`<section class="slide" id="slide-${i+1}" aria-label="Slide ${i+1}: ${s.title}" aria-hidden="true" style="--accent:${i>=4&&i<=7?'#f18b63':i>=8&&i<=11?'#70b847':'#00a9d6'}">${i!==0&&!s.custom?`<div class="eyebrow">${s.section}</div><h2>${s.title}</h2>`:''}${s.html}<div class="foot"><span><span class="mark">RAB</span>&nbsp; / &nbsp;SENTINEL VAULT</span><span>TECHQUEST 2026${i===0?'':` &nbsp; ${String(i+1).padStart(2,'0')}`}</span></div></section>`).join('');
+
+const sections=[...stage.querySelectorAll('.slide')];
+
+
+
+function enrichMotion(){
+
+ const NS='http://www.w3.org/2000/svg';
+
+ const sel=(n,q)=>document.querySelector(`#slide-${n} ${q}`);
+
+ const add=(target,markup)=>{if(target)target.insertAdjacentHTML('beforeend',markup)};
+
+ const motion=(path,color='#00a9d6',delay=0,duration=3)=>`<circle class="motion-packet" r="5" fill="${color}" color="${color}" style="offset-path:path('${path}');--delay:${delay}s;--duration:${duration}s"/><circle class="motion-packet core" r="2" fill="white" style="offset-path:path('${path}');--delay:${delay}s;--duration:${duration}s"/>`;
+
+ const ring=(x,y,r,color,cls='ambient-ripple')=>`<circle class="${cls}" cx="${x}" cy="${y}" r="${r}" fill="none" stroke="${color}" stroke-width="2"/>`;
+
+ const wrap=(element,cls)=>{if(!element)return;const g=document.createElementNS(NS,'g');g.setAttribute('class',cls);element.replaceWith(g);g.append(element)};
+
+ // 1. A gently floating product illustration with orbit and radio signals.
+
+ const hero=sel(1,'.cover-art .svg');
+
+ hero.querySelector('[stroke-dasharray="4 16"]').classList.add('ambient-orbit');
+
+ wrap(hero.querySelector('[transform="translate(175 198)"]'),'ambient-float');
+
+ hero.querySelectorAll('[stroke="#f4c83d"]').forEach((p,i)=>{p.classList.add('radio-wave');p.style.setProperty('--delay',`${i*.35}s`)});
+
+ add(hero,ring(620,160,49,'#70b847')+ring(702,463,38,'#00a9d6'));
+
+ // 2. The same three steps now contain PIN entry, a cover gesture, and a latch.
+
+ const auth=document.querySelectorAll('#slide-2 .icon-disc');
+
+ auth[0].innerHTML=`<svg viewBox="0 0 128 128" width="128" height="128" aria-hidden="true"><rect x="19" y="44" width="90" height="40" rx="10" fill="none" stroke="#fff" stroke-width="2"/>${[34,54,74,94].map((x,i)=>`<circle class="pin-dot" cx="${x}" cy="64" r="5" fill="white" style="--delay:${i*.35}s"/>`).join('')}</svg>`;
+
+ auth[1].innerHTML=`<svg viewBox="0 0 128 128" width="128" height="128" aria-hidden="true"><defs><clipPath id="gestureClip"><circle cx="64" cy="64" r="62"/></clipPath></defs>${use('sun',36,36,56,'white')}<g clip-path="url(#gestureClip)"><path class="gesture-shade" d="M16 118V79q0-16 13-16h70q13 0 13 16v39z" fill="#9b7816"/></g></svg>`;
+
+ auth[2].innerHTML=`<svg viewBox="0 0 128 128" width="128" height="128" aria-hidden="true"><circle class="latch-ring" cx="64" cy="64" r="54" fill="none" stroke="white" stroke-width="3" opacity=".65"/><path class="latch-shackle" d="M46 63V47a18 18 0 0 1 36 0v16" fill="none" stroke="white" stroke-width="4" stroke-linecap="round"/><rect x="40" y="61" width="48" height="37" rx="5" fill="none" stroke="white" stroke-width="4"/><path d="M64 73v12" stroke="white" stroke-width="4" stroke-linecap="round"/></svg>`;
+
+ // 3. Packets follow the actual branches instead of moving across the labels.
+
+ const hw=sel(3,'.svg');
+
+ add(hw.querySelector('g[data-step="1"]'),motion('M470 95H585V255H630')+motion('M470 260H630','#f4c83d',.7)+motion('M470 425H585V265H630','#ed5964',1.4));
+
+ add(hw.querySelector('g[data-step="2"]'),motion('M820 255H900V95H970','#70b847',.3)+motion('M820 260H970','#3785d5',1.2));
+
+ add(hw.querySelector('g[data-step="3"]'),motion('M820 265H900V425H970','#00a9d6',.6));
+
+ hw.querySelector('rect[x="630"]').classList.add('chip-heart');
+
+ // 5. Each normal transition gets a moving token; the red override follows it.
+
+ const fsm=sel(5,'.svg');
+
+ [[1,'M245 143H360'],[2,'M580 143H695'],[3,'M915 143H1030']].forEach(([step,path])=>add(fsm.querySelector(`g[data-step="${step}"]`),motion(path,'#00a9d6',0,2.4)));
+
+ add(fsm.querySelector('g[data-step="4"]'),motion('M1155 203V328H650V382','#ed5964',0,3.6));
+
+ // 6. A cursor writes the explanatory trace, followed by the dwell indicator.
+
+ const trace=sel(6,'g[data-step="2"] path').getAttribute('d');
+
+ add(sel(6,'g[data-step="2"]'),`<circle class="sensor-cursor" r="8" fill="white" stroke="#00a9d6" stroke-width="4" style="offset-path:path('${trace}')"/>`);
+
+ add(sel(6,'g[data-step="3"]'),'<rect class="dwell-fill" x="590" y="61" width="280" height="6" rx="3" fill="#70b847"/>');
+
+ // 8. Persistent memory is highlighted between the power loss and restoration.
+
+ document.querySelectorAll('#slide-8 .recovery .svg').forEach((art,i)=>{
+
+  const color=i?'#ed5964':'#00a9d6';
+
+  art.querySelector('g[data-step="1"]>g').classList.add('power-fade');
+
+  add(art.querySelector('g[data-step="2"]'),ring(230,80,39,color,'verification-ring'));
+
+  add(art.querySelector('g[data-step="3"]'),motion('M265 80H375',color,0,2.5));
+
+ });
+
+ // 9. Publish, fan-out, and broker acknowledgment remain distinct.
+
+ const mqtt=sel(9,'.svg');
+
+ add(mqtt.querySelector('g[data-step="1"]'),motion('M265 255H515','#00a9d6',0,2.8));
+
+ add(mqtt.querySelector('g[data-step="2"]'),motion('M730 255H900V115H1020','#3785d5',0,3.8));
+
+ add(mqtt.querySelector('g[data-step="3"]'),motion('M900 255V405H1020','#70b847',.6,3.2));
+
+ add(mqtt.querySelectorAll('g[data-step="1"]')[1],ring(625,255,111,'#00a9d6','broker-halo'));
+
+ add(mqtt,`<g class="reveal" data-step="5"><path d="M515 292H270" stroke="#70b847" stroke-width="2" stroke-dasharray="5 7" fill="none"/><text x="393" y="322" text-anchor="middle" class="tiny" style="fill:#a9df82">Broker PUBACK</text>${motion('M515 292H270','#70b847',.6,3)}</g>`);
+
+ // 10. The screen remains illustrative; no fake live values are introduced.
+
+ const halo=document.createElement('div');halo.className='phone-halo';halo.setAttribute('aria-hidden','true');sel(10,'.phone-wrap').prepend(halo);
+
+ // 11. A changing diagram supports the real demonstration, without simulating it.
+
+ const demo=sel(11,'.demo-stage .svg');
+
+ const lock=demo.querySelector('g');lock.classList.add('demo-locked');
+
+ add(demo,`<g class="demo-open">${use('open',95,100,110,'#70b847')}</g>`);
+
+ demo.querySelector('rect[x="424"]').classList.add('demo-phone-highlight');
+
+ add(demo,`<g class="reveal" data-step="4">${motion('M260 155H390','#70b847',0,2.4)}</g>`);
+
+}
+
+enrichMotion();
+
+document.querySelectorAll('#slide-2 .icon-disc svg [stroke="white"],#slide-2 .icon-disc svg [fill="white"],#slide-2 .icon-disc svg [color="white"]').forEach(el=>{if(el.getAttribute('stroke')==='white')el.setAttribute('stroke','#122438');if(el.getAttribute('fill')==='white')el.setAttribute('fill','#122438');if(el.getAttribute('color')==='white')el.setAttribute('color','#122438');});
+document.querySelectorAll('#slide-3 circle[fill="#f4c83d"]').forEach(el=>{el.parentElement.querySelectorAll('g[color="#fff"]').forEach(g=>g.setAttribute('color','#16283b'));});
+
+
+
+
+let current=0,build=0,notesOpen=false,overlay=null,lastFocus=null;
+
+const $=id=>document.getElementById(id);
+
+const mainCount=12;
+
+function fit(){const root=document.documentElement;root.style.setProperty('--scale',Math.min((innerWidth-32)/1600,(innerHeight-82)/900));root.style.setProperty('--screen-x',innerWidth/1600);root.style.setProperty('--screen-y',innerHeight/900);}
+
+addEventListener('resize',fit);fit();
+
+function show(index,step=0,updateHash=true){current=Math.max(0,Math.min(slides.length-1,index));build=Math.max(0,Math.min(slides[current].steps,step));sections.forEach((el,i)=>{el.classList.toggle('active',i===current);el.setAttribute('aria-hidden',String(i!==current));if(i===current){el.dataset.build=String(build);el.querySelectorAll('[data-step]').forEach(n=>n.classList.toggle('shown',Number(n.dataset.step)<=build));}});const s=slides[current];$('speakerLabel').textContent=s.speaker==='Q&A'?`${s.section} / supporting detail`:`Speaker ${s.speaker} / ${s.section}${s.seconds?' / '+s.seconds+' seconds':''}`;$('counter').textContent=`${String(current+1).padStart(2,'0')} / ${slides.length}`;$('buildLabel').textContent=s.steps?`${build} / ${s.steps} steps`:'';$('progress').style.width=`${Math.min(100,(current+1)/mainCount*100)}%`;$('prevBtn').disabled=current===0&&build===0;$('nextBtn').disabled=current===slides.length-1&&build===s.steps;document.querySelectorAll('.dots button').forEach((n,i)=>{n.classList.toggle('current',i===current);n.setAttribute('aria-current',i===current?'step':'false')});document.querySelectorAll('.overview-card').forEach((n,i)=>n.classList.toggle('current',i===current));$('noteTitle').textContent=s.title;$('noteMeta').textContent=s.speaker==='Q&A'?s.section:`Speaker ${s.speaker} / ${s.seconds} s full pitch / ${s.short} s fallback`;$('noteText').innerHTML=s.notes;$('noteSource').textContent=notesSource;$('announcer').textContent=`Slide ${current+1}. ${s.title}. Build ${build} of ${s.steps}.`;if(updateHash)history.replaceState(null,'',`#slide-${current+1}`);}
+
+function next(){if(build<slides[current].steps)show(current,build+1);else if(current<slides.length-1)show(current+1);}
+
+function prev(){if(build>0)show(current,build-1);else if(current>0)show(current-1,slides[current-1].steps);}
+
+function hashSlide(){const match=location.hash.match(/^#slide-(\d+)$/);return match?Math.max(0,Math.min(slides.length-1,Number(match[1])-1)):0;}
+
+addEventListener('hashchange',()=>show(hashSlide(),0,false));
+
+$('dots').innerHTML=slides.slice(0,12).map((s,i)=>`<button data-slide="${i}" title="${i+1}. ${s.title}" aria-label="Go to slide ${i+1}"></button>`).join('');
+
+$('overviewGrid').innerHTML=slides.map((s,i)=>`<button class="overview-card" data-slide="${i}"><span>${String(i+1).padStart(2,'0')} / ${s.section}</span><strong>${s.title}</strong><small>${`Speaker ${s.speaker} / ${s.seconds} seconds`}</small></button>`).join('');
+
+function closeOverlay(){if(overlay){$(overlay).classList.remove('open');overlay=null;lastFocus?.focus();}}
+
+function openOverlay(id){closeOverlay();lastFocus=document.activeElement;overlay=id;$(id).classList.add('open');$(id).querySelector('button')?.focus();}
+
+document.querySelectorAll('[data-slide]').forEach(b=>b.addEventListener('click',()=>{show(Number(b.dataset.slide));closeOverlay()}));
+
+document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',closeOverlay));
+
+$('overviewBtn').onclick=()=>overlay==='overview'?closeOverlay():openOverlay('overview');
+
+$('helpBtn').onclick=()=>overlay==='help'?closeOverlay():openOverlay('help');
+
+function toggleNotes(){notesOpen=!notesOpen;$('notes').classList.toggle('open',notesOpen);$('notesBtn').classList.toggle('on',notesOpen);$('notesBtn').setAttribute('aria-expanded',String(notesOpen));}
+
+$('notesBtn').onclick=toggleNotes;$('closeNotes').onclick=toggleNotes;
+
+$('prevBtn').onclick=prev;$('nextBtn').onclick=next;
+
+function toast(text){$('toast').textContent=text;$('toast').classList.add('visible');clearTimeout(toast.id);toast.id=setTimeout(()=>$('toast').classList.remove('visible'),2800);}
+
+function closeTools(){$('toolsMenu').classList.remove('open');$('menuBtn').setAttribute('aria-expanded','false');}
+
+$('menuBtn').onclick=()=>{const open=$('toolsMenu').classList.toggle('open');$('menuBtn').setAttribute('aria-expanded',String(open));};
+
+document.addEventListener('click',e=>{if(!e.target.closest('.toolbar'))closeTools();});
+
+$('toolsMenu').addEventListener('click',e=>{if(e.target.closest('button')&&e.target.closest('button').id!=='timerBtn')closeTools();});
+
+function presentationMode(on){document.body.classList.toggle('presenting',on);closeTools();if(on){closeOverlay();if(notesOpen)toggleNotes();document.activeElement?.blur();}fit();}
+
+async function fullscreen(){if(document.fullscreenElement){await document.exitFullscreen();return;}if(document.body.classList.contains('presenting')){presentationMode(false);return;}presentationMode(true);try{await document.documentElement.requestFullscreen();}catch{/* Clean slide-only mode also works when browser fullscreen is unavailable. */}}
+
+document.addEventListener('fullscreenchange',()=>presentationMode(Boolean(document.fullscreenElement)));
+
+$('fullscreenBtn').onclick=fullscreen;
+
+let elapsed=0,running=false,started=0,tick=null;
+
+function elapsedNow(){return elapsed+(running?(Date.now()-started)/1000:0);}
+
+function timerRender(){const time=elapsedNow(),qa=time>=600,left=Math.max(0,Math.ceil((qa?900:600)-time));$('timerBtn').textContent=(qa?'Q&A ':'')+String(Math.floor(left/60)).padStart(2,'0')+':'+String(left%60).padStart(2,'0');$('timerBtn').classList.toggle('warn',!qa&&left<60);$('timerBtn').classList.toggle('over',time>=900);$('timerBtn').classList.toggle('on',running);$('timerBtn').setAttribute('aria-label',`${qa?'Q and A':'Pitch'} timer ${Math.floor(left/60)} minutes ${left%60} seconds. ${running?'Pause':'Start'}`);}
+
+function toggleTimer(){if(running){elapsed=elapsedNow();running=false;clearInterval(tick)}else{started=Date.now();running=true;tick=setInterval(timerRender,250)}timerRender();}
+
+$('timerBtn').onclick=toggleTimer;
+
+function resetTimer(){running=false;elapsed=0;clearInterval(tick);timerRender();toast('Pitch timer reset to 10:00');}
+
+function motion(){document.body.classList.toggle('reduce-motion');toast(document.body.classList.contains('reduce-motion')?'Reduced motion enabled':'Animation enabled');}
+
+$('printBtn').onclick=()=>{closeOverlay();window.print()};
+
+addEventListener('keydown',e=>{if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement)return;if(overlay){if(e.key==='Escape'){closeOverlay();e.preventDefault()}else if(e.key==='Tab'){const a=[...$(overlay).querySelectorAll('button,a[href]')];const first=a[0],last=a[a.length-1];if(e.shiftKey&&document.activeElement===first){last.focus();e.preventDefault()}else if(!e.shiftKey&&document.activeElement===last){first.focus();e.preventDefault()}}return;}if(e.ctrlKey||e.metaKey||e.altKey)return;if(e.target instanceof HTMLButtonElement&&(e.key===' '||e.key==='Enter'))return;switch(e.key){case'ArrowRight':case' ':next();e.preventDefault();break;case'ArrowLeft':prev();e.preventDefault();break;case'PageDown':show(current+1);e.preventDefault();break;case'PageUp':show(current-1);e.preventDefault();break;case'Home':show(0);e.preventDefault();break;case'End':show(slides.length-1);e.preventDefault();break;case'n':case'N':if(!document.body.classList.contains('presenting'))toggleNotes();break;case'o':case'O':if(!document.body.classList.contains('presenting'))openOverlay('overview');break;case'?':if(!document.body.classList.contains('presenting'))openOverlay('help');break;case'f':case'F':fullscreen();break;case't':case'T':toggleTimer();break;case'r':show(current);break;case'm':case'M':motion();break;case'R':if(e.shiftKey)resetTimer();break;case'Escape':if(document.body.classList.contains('presenting')){if(document.fullscreenElement)document.exitFullscreen();else presentationMode(false);}else if(notesOpen)toggleNotes();else closeTools();break;}});
+
+let touchX=0,touchY=0;stage.addEventListener('touchstart',e=>{touchX=e.changedTouches[0].clientX;touchY=e.changedTouches[0].clientY},{passive:true});stage.addEventListener('touchend',e=>{const dx=e.changedTouches[0].clientX-touchX,dy=e.changedTouches[0].clientY-touchY;if(Math.abs(dx)>60&&Math.abs(dy)<70){if(dx<0)next();else prev()}},{passive:true});
+
+let custom;try{custom=JSON.parse($('customization').textContent)}catch{custom={appImage:null}}
+
+function setAppImage(src){if(!src)return;const phone=$('appPhone');phone.querySelector('img').src=src;phone.classList.add('has-image');$('appImageLabel').textContent='RAB mobile application / supplied screenshot';custom.appImage=src;$('saveBtn').classList.remove('hidden');}
+
+setAppImage(custom.appImage);
+
+$('imageBtn').onclick=()=>$('appImageInput').click();
+
+$('appImageInput').onchange=e=>{const file=e.target.files[0];if(!file)return;if(!['image/png','image/jpeg','image/webp'].includes(file.type)){toast('Please choose a PNG, JPEG, or WebP image.');return;}if(file.size>12*1024*1024){toast('Choose an image under 12 MB.');return;}const reader=new FileReader();reader.onload=()=>{setAppImage(reader.result);show(9);toast('Screenshot added locally. Save copy to keep it in the HTML.');};reader.onerror=()=>toast('The image could not be read.');reader.readAsDataURL(file);};
+
+$('saveBtn').onclick=()=>{const copy=document.documentElement.cloneNode(true);copy.querySelector('#customization').textContent=JSON.stringify(custom).replace(/</g,'\\u003c');copy.querySelector('#stage').innerHTML='';copy.querySelector('#dots').innerHTML='';copy.querySelector('#overviewGrid').innerHTML='';copy.querySelector('#notes').classList.remove('open');copy.querySelectorAll('.overlay').forEach(n=>n.classList.remove('open'));copy.querySelector('#toast').classList.remove('visible');copy.style.removeProperty('--scale');copy.style.removeProperty('--screen-x');copy.style.removeProperty('--screen-y');copy.querySelector('body').classList.remove('presenting');copy.querySelector('#toolsMenu').classList.remove('open');copy.querySelector('#menuBtn').setAttribute('aria-expanded','false');const blob=new Blob(['<!doctype html>\n'+copy.outerHTML],{type:'text/html;charset=utf-8'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='Sentinel_Vault_Dark_With_App.html';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);toast('Saved a portable HTML copy with your screenshot.');};
+
+show(hashSlide(),0,false);timerRender();
+
+</script>
+
+</body>
+
+</html>
+

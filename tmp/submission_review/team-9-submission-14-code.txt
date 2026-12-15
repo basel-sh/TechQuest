@@ -1,0 +1,658 @@
+
+FILE: sketch_dec10a/mqtt_telemetery.h
+#pragma once
+
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+// ---------- Set these before compiling ----------
+#define TEAM_NUMBER 9
+#define WIFI_SSID   "Giza_Creativa"
+#define WIFI_PASS   "Cer@@cce$$44"
+
+static_assert(TEAM_NUMBER >= 1 && TEAM_NUMBER <= 20,
+              "Set TEAM_NUMBER to your assigned team number (1..20)");
+
+constexpr uint32_t TELE_PERIOD_MS = 3000;
+constexpr uint32_t TELE_DENIED_MS = 2500;
+
+namespace telemetry {
+
+enum Status {
+  Locked,
+  KeyEntry,
+  Unlocked,
+  AccessDenied,
+  TamperAlarm
+};
+
+static const char *const names[] = {
+  "LOCKED",
+  "KEY_ENTRY",
+  "UNLOCKED",
+  "ACCESS_DENIED",
+  "TAMPER_ALARM"
+};
+
+struct Snapshot {
+  Status status;
+  uint8_t tries;
+  uint8_t servo;
+  uint32_t sequence;
+};
+
+static Snapshot latest = {};
+static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+
+static Status mapState(bool denied) {
+  switch (state) {
+    case SELECTING:
+      return denied ? AccessDenied : KeyEntry;
+
+    case SHOW_STAR:
+      return KeyEntry;
+
+    case SAFE_OPEN:
+      return Unlocked;
+
+    case LOCKED_OUT:
+      if (reason == WRONG_PIN) return AccessDenied;
+      if (reason == VIBRATION || reason == OLED_FAULT) return TamperAlarm;
+      return Locked;
+  }
+
+  return Locked;
+}
+
+static void networkTask(void *) {
+  WiFiClient tcp;
+  PubSubClient client(tcp);
+
+  char topic[64];
+  char clientId[40];
+  char json[200];
+
+  snprintf(topic, sizeof(topic),
+           "techquest2026/smartsafe/team-%02d/status", TEAM_NUMBER);
+
+  snprintf(clientId, sizeof(clientId),
+           "TechQuest-%02d-%012llX", TEAM_NUMBER,
+           (unsigned long long)ESP.getEfuseMac());
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  client.setServer("broker.hivemq.com", 1883);
+  client.setBufferSize(256);
+  client.setKeepAlive(15);
+  client.setSocketTimeout(4);
+
+  Serial.printf("[NET] Topic: %s\n", topic);
+
+  uint32_t lastWifiTry = millis();
+  uint32_t wifiBackoff = 8000;
+  uint32_t lastConnectTry = 0;
+  uint32_t lastPublished = 0;
+  uint32_t sentSequence = 0;
+
+  bool tryImmediately = true;
+  bool forcePublish = true;
+
+  for (;;) {
+    uint32_t now = millis();
+
+    if (WiFi.status() != WL_CONNECTED) {
+      if (client.connected()) client.disconnect();
+
+      tryImmediately = true;
+      forcePublish = true;
+
+      if (now - lastWifiTry >= wifiBackoff) {
+        WiFi.reconnect();
+        lastWifiTry = now;
+        wifiBackoff = wifiBackoff >= 15000 ? 30000 : wifiBackoff * 2;
+      }
+
+    } else {
+      lastWifiTry = now;
+      wifiBackoff = 8000;
+
+      if (!client.connected() &&
+          (tryImmediately || now - lastConnectTry >= 3000)) {
+        tryImmediately = false;
+
+        if (client.connect(clientId)) {
+          forcePublish = true;
+          Serial.println("[NET] MQTT connected");
+        } else {
+          Serial.printf("[NET] MQTT connect failed: %d\n", client.state());
+        }
+
+        lastConnectTry = millis();
+      }
+
+      if (client.connected() && client.loop()) {
+        portENTER_CRITICAL(&mux);
+        Snapshot s = latest;
+        portEXIT_CRITICAL(&mux);
+
+        bool publishDue = forcePublish ||
+                          s.sequence != sentSequence ||
+                          now - lastPublished >= TELE_PERIOD_MS;
+
+        if (publishDue) {
+          snprintf(
+            json, sizeof(json),
+            "{\"safe_state\":\"%s\",\"tamper_alert\":%s,"
+            "\"failed_attempts\":%u,\"ambient_sensor_value\":0,"
+            "\"servo_angle\":%u}",
+            names[s.status],
+            s.status == TamperAlarm ? "true" : "false",
+            (unsigned)s.tries,
+            (unsigned)s.servo
+          );
+
+          if (client.publish(topic, json)) {
+            if (forcePublish || s.sequence != sentSequence) {
+              Serial.printf("[NET] %s\n", json);
+            }
+            sentSequence = s.sequence;
+            lastPublished = millis();
+            forcePublish = false;
+
+          } else {
+            Serial.println("[NET] MQTT publish failed; reconnecting");
+            client.disconnect();
+            lastConnectTry = millis();
+          }
+        }
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(25));
+  }
+}
+
+}  // namespace telemetry
+
+// Called by the safe loop. All network I/O runs in networkTask().
+static void telemetryUpdate(uint32_t now) {
+  using namespace telemetry;
+
+  static int lastTries = -1;
+  static uint32_t deniedSince = 0;
+  static bool recentDenial = false;
+
+  if (lastTries >= 0 && attempts > lastTries) {
+    recentDenial = true;
+    deniedSince = now;
+  }
+  lastTries = attempts;
+
+  if (state != SELECTING || now - deniedSince >= TELE_DENIED_MS) {
+    recentDenial = false;
+  }
+
+  Snapshot next = {
+    mapState(recentDenial),
+    static_cast<uint8_t>(attempts),
+    static_cast<uint8_t>(state == SAFE_OPEN ? 90 : 0),
+    0
+  };
+
+  portENTER_CRITICAL(&mux);
+  bool changed = next.status != latest.status ||
+                 next.tries != latest.tries ||
+                 next.servo != latest.servo;
+  next.sequence = latest.sequence + (changed ? 1 : 0);
+  latest = next;
+  portEXIT_CRITICAL(&mux);
+}
+
+static void telemetryBegin() {
+  telemetryUpdate(millis());
+
+  BaseType_t result = xTaskCreatePinnedToCore(
+    telemetry::networkTask, "telemetry", 8192, nullptr, 1, nullptr, 0
+  );
+
+  if (result != pdPASS) {
+    Serial.println("[NET] Could not start MQTT task");
+  }
+}
+
+FILE: sketch_dec10a/sketch_dec10a.ino
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ESP32Servo.h>
+#include <Preferences.h>
+
+// ---------- Your wiring ----------
+constexpr int JOYSTICK_AXIS = 34;
+constexpr int JOYSTICK_SW   = 25;
+constexpr int VIBRATION_PIN = 35;  // Sensor digital output: DO or S
+constexpr int BUZZER_PIN    = 26;
+constexpr int SERVO_PIN     = 18;
+constexpr int OLED_SDA      = 21;
+constexpr int OLED_SCL      = 22;
+constexpr uint8_t OLED_ADDR = 0x3C;
+
+// ---------- Demo settings ----------
+constexpr int PASSWORD = 1;
+constexpr int MAX_ATTEMPTS = 3;
+
+constexpr uint32_t OPEN_MS             = 5000;
+constexpr uint32_t LOCK_MS             = 30000;
+constexpr uint32_t STAR_MS             = 700;
+constexpr uint32_t BUTTON_DEBOUNCE_MS  = 35;
+constexpr uint32_t VIBRATION_BOUNCE_MS = 200;
+constexpr uint32_t OLED_CHECK_MS       = 100;
+
+// Active HIGH-triggered buzzer: leave both false.
+// Passive buzzer: set PASSIVE_BUZZER to true.
+// Active LOW-triggered buzzer: set ACTIVE_LOW_BUZZER to true.
+constexpr bool PASSIVE_BUZZER = false;
+constexpr bool ACTIVE_LOW_BUZZER = false;
+
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+Servo latch;
+Preferences memory;
+
+enum SafeState { SELECTING, SHOW_STAR, SAFE_OPEN, LOCKED_OUT };
+
+enum LockReason : uint8_t {
+  NORMAL_CLOSE  = 1,
+  WRONG_PIN     = 2,
+  VIBRATION     = 3,
+  OLED_FAULT    = 5,
+  PREVIOUS_LOCK = 6
+};
+
+void lockSafe(LockReason cause, uint32_t now);
+
+SafeState state = SELECTING;
+LockReason reason = NORMAL_CLOSE;
+
+int digit = 0;
+int attempts = 0;
+int joystickCenter = 2048;
+int rawButton = HIGH;
+int stableButton = HIGH;
+
+bool stickArmed = false;
+bool oledReady = false;
+bool memoryReady = false;
+bool redraw = true;
+bool buzzerOn = false;
+bool startupBeep = true;
+
+uint32_t stateSince = 0;
+uint32_t lockSince = 0;
+uint32_t buttonSince = 0;
+uint32_t lastOLEDCheck = 0;
+uint32_t lastDraw = 0;
+uint32_t bootBeepSince = 0;
+
+// ---------- Vibration sensor ----------
+portMUX_TYPE vibrationMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool vibrationPending = false;
+
+void IRAM_ATTR onVibration() {
+  portENTER_CRITICAL_ISR(&vibrationMux);
+  vibrationPending = true;
+  portEXIT_CRITICAL_ISR(&vibrationMux);
+}
+
+void setupVibrationSensor() {
+  pinMode(VIBRATION_PIN, INPUT);
+
+  // Startup only. Keep the sensor still for half a second.
+  int highSamples = 0;
+  for (int i = 0; i < 100; i++) {
+    if (digitalRead(VIBRATION_PIN) == HIGH) highSamples++;
+    delay(5);
+  }
+
+  bool idleHigh = highSamples >= 50;
+
+  Serial.printf("D35 idle: %s (%d/100 HIGH samples)\n",
+                idleHigh ? "HIGH" : "LOW", highSamples);
+
+  if (highSamples > 10 && highSamples < 90) {
+    Serial.println("D35 unstable at rest. Check sensor output and wiring.");
+  }
+
+  // Trigger only on the edge away from the resting level.
+  attachInterrupt(digitalPinToInterrupt(VIBRATION_PIN),
+                  onVibration,
+                  idleHigh ? FALLING : RISING);
+}
+
+bool takeVibration() {
+  portENTER_CRITICAL(&vibrationMux);
+  bool pulse = vibrationPending;
+  vibrationPending = false;
+  portEXIT_CRITICAL(&vibrationMux);
+
+  if (!pulse) return false;
+
+  static bool seenPulse = false;
+  static uint32_t lastAcceptedAt = 0;
+  uint32_t now = millis();
+
+  if (seenPulse && now - lastAcceptedAt < VIBRATION_BOUNCE_MS) {
+    return false;
+  }
+
+  seenPulse = true;
+  lastAcceptedAt = now;
+  Serial.printf("Vibration pulse at %lu ms\n", (unsigned long)now);
+  return true;
+}
+
+#include "mqtt_telemetery.h"
+
+// ---------- Buzzer ----------
+void setBuzzer(bool on) {
+  if (on == buzzerOn) return;
+  buzzerOn = on;
+
+  if (PASSIVE_BUZZER) {
+    if (on) tone(BUZZER_PIN, 2000);
+    else noTone(BUZZER_PIN);
+  } else {
+    digitalWrite(BUZZER_PIN, (on != ACTIVE_LOW_BUZZER) ? HIGH : LOW);
+  }
+}
+
+// ---------- Lock control ----------
+const char *lockText() {
+  switch (reason) {
+    case VIBRATION:     return "Vibration detected";
+    case WRONG_PIN:     return "3 wrong entries";
+    case OLED_FAULT:    return "Check OLED wiring";
+    case PREVIOUS_LOCK: return "Previous lockout";
+    default:            return "Auto relock";
+  }
+}
+
+void lockSafe(LockReason cause, uint32_t now) {
+  // For vibration, this runs once per accepted pulse.
+  lockSince = now;
+
+  if (state == LOCKED_OUT && reason == cause) return;
+
+  latch.write(0);
+  state = LOCKED_OUT;
+  reason = cause;
+  stateSince = now;
+  stickArmed = false;
+  redraw = true;
+
+  if (cause != NORMAL_CLOSE) setBuzzer(true);
+
+  if (memoryReady) {
+    memory.putUChar("lock", static_cast<uint8_t>(cause));
+  }
+
+  Serial.print("LOCKED: ");
+  Serial.println(lockText());
+}
+
+// ---------- OLED connection ----------
+bool checkOLED(uint32_t now) {
+  Wire.beginTransmission(OLED_ADDR);
+
+  if (Wire.endTransmission() != 0) {
+    oledReady = false;
+    if (state != LOCKED_OUT || reason != OLED_FAULT) {
+      lockSafe(OLED_FAULT, now);
+    }
+    return false;
+  }
+
+  if (!oledReady) {
+    oledReady = oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR, false, false);
+
+    if (!oledReady) {
+      if (state != LOCKED_OUT || reason != OLED_FAULT) {
+        lockSafe(OLED_FAULT, now);
+      }
+      return false;
+    }
+
+    // After an OLED disconnect, start the recovery timer on reconnection.
+    if (state == LOCKED_OUT) lockSince = now;
+    redraw = true;
+  }
+
+  return true;
+}
+
+// ---------- Joystick ----------
+bool readClick(uint32_t now) {
+  int value = digitalRead(JOYSTICK_SW);
+
+  if (value != rawButton) {
+    rawButton = value;
+    buttonSince = now;
+  }
+
+  if (value == stableButton || now - buttonSince < BUTTON_DEBOUNCE_MS) {
+    return false;
+  }
+
+  stableButton = value;
+  return value == LOW;
+}
+
+void moveDigit() {
+  int offset = analogRead(JOYSTICK_AXIS) - joystickCenter;
+
+  if (abs(offset) <= 350) {
+    stickArmed = true;
+    return;
+  }
+
+  if (!stickArmed || abs(offset) < 850) return;
+
+  if (offset > 0) digit = min(digit + 1, 9);
+  else digit = max(digit - 1, 0);
+
+  stickArmed = false;  // Release to center before the next step.
+  redraw = true;
+}
+
+// ---------- OLED screen ----------
+void drawScreen(uint32_t now) {
+  if (!oledReady) return;
+
+  bool countdownDue = state == LOCKED_OUT && now - lastDraw >= 250;
+  if (!redraw && !countdownDue) return;
+
+  redraw = false;
+  lastDraw = now;
+
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+
+  if (state == SELECTING || state == SHOW_STAR) {
+    oled.print("Wrong attempts: ");
+    oled.print(attempts);
+    oled.print("/3");
+
+    oled.setTextSize(4);
+    oled.setCursor(52, 18);
+    oled.print(state == SHOW_STAR ? "*" : "_");
+
+    oled.setTextSize(1);
+    oled.setCursor(0, 56);
+    oled.print("Digit: ");
+    oled.print(digit);
+
+  } else if (state == SAFE_OPEN) {
+    oled.print("Correct password");
+    oled.setTextSize(2);
+    oled.setCursor(16, 24);
+    oled.print("UNLOCKED");
+
+  } else {
+    uint32_t elapsed = now - lockSince;
+    uint32_t secondsLeft = 0;
+
+    if (elapsed < LOCK_MS) {
+      secondsLeft = (LOCK_MS - elapsed + 999) / 1000;
+    }
+
+    oled.print(lockText());
+    oled.setTextSize(2);
+    oled.setCursor(0, 24);
+    oled.print("LOCK ");
+    oled.print(secondsLeft);
+    oled.print("s");
+  }
+
+  oled.display();
+}
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(JOYSTICK_SW, INPUT_PULLUP);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN,
+               ACTIVE_LOW_BUZZER && !PASSIVE_BUZZER ? HIGH : LOW);
+
+  latch.setPeriodHertz(50);
+  latch.attach(SERVO_PIN, 500, 2400);
+  latch.write(0);
+
+  analogReadResolution(12);
+  joystickCenter = analogRead(JOYSTICK_AXIS);
+  rawButton = stableButton = digitalRead(JOYSTICK_SW);
+
+  Wire.begin(OLED_SDA, OLED_SCL);
+  Wire.setTimeOut(20);
+
+  setupVibrationSensor();
+
+  memoryReady = memory.begin("safe-demo", false);
+  if (memoryReady) {
+    attempts = memory.getUChar("tries", 0);
+    uint8_t saved = memory.getUChar("lock", 0);
+
+    if (saved == NORMAL_CLOSE || saved == WRONG_PIN ||
+        saved == VIBRATION || saved == OLED_FAULT) {
+      lockSafe(static_cast<LockReason>(saved), millis());
+    } else if (saved != 0) {
+      lockSafe(PREVIOUS_LOCK, millis());
+    } else if (attempts >= MAX_ATTEMPTS) {
+      lockSafe(WRONG_PIN, millis());
+    }
+  }
+
+  checkOLED(millis());
+  bootBeepSince = millis();
+  telemetryBegin();
+}
+
+// ---------- Main loop ----------
+void loop() {
+  uint32_t now = millis();
+
+  // Checked in every state: selecting, showing *, open, and locked.
+  if (takeVibration()) lockSafe(VIBRATION, now);
+
+  if (now - lastOLEDCheck >= OLED_CHECK_MS) {
+    lastOLEDCheck = now;
+    checkOLED(now);
+  }
+
+  bool clicked = readClick(now);
+
+  switch (state) {
+    case SELECTING:
+      if (clicked && oledReady) {
+        state = SHOW_STAR;
+        stateSince = now;
+        redraw = true;
+      } else if (rawButton == HIGH && stableButton == HIGH) {
+        moveDigit();
+      }
+      break;
+
+    case SHOW_STAR:
+      if (now - stateSince < STAR_MS) break;
+      if (!checkOLED(now)) break;
+
+      // Give a vibration detected during the OLED check priority.
+      if (takeVibration()) {
+        lockSafe(VIBRATION, now);
+        break;
+      }
+
+      if (digit == PASSWORD) {
+        latch.write(90);
+        state = SAFE_OPEN;
+        stateSince = now;
+        attempts = 0;
+        if (memoryReady) memory.putUChar("tries", 0);
+      } else {
+        attempts++;
+        if (memoryReady) memory.putUChar("tries", attempts);
+
+        if (attempts >= MAX_ATTEMPTS) {
+          lockSafe(WRONG_PIN, now);
+        } else {
+          state = SELECTING;
+        }
+      }
+
+      redraw = true;
+      break;
+
+    case SAFE_OPEN:
+      if (now - stateSince >= OPEN_MS) {
+        lockSafe(NORMAL_CLOSE, now);
+      }
+      break;
+
+    case LOCKED_OUT:
+      if (oledReady && now - lockSince >= LOCK_MS) {
+        if (takeVibration()) {
+          lockSafe(VIBRATION, now);
+          break;
+        }
+
+        attempts = 0;
+        if (memoryReady) {
+          memory.putUChar("tries", 0);
+          memory.remove("lock");
+        }
+
+        // Servo stays at 0 degrees until the next correct password.
+        state = SELECTING;
+        stickArmed = false;
+        redraw = true;
+        Serial.println("Lockout finished");
+      }
+      break;
+  }
+
+  if (now - bootBeepSince >= 200) startupBeep = false;
+
+  // Same buzzer pattern for vibration and three wrong entries.
+  bool alarmBeep = state == LOCKED_OUT &&
+                   reason != NORMAL_CLOSE &&
+                   (now - stateSince) % 1000 < 150;
+
+  setBuzzer(startupBeep || alarmBeep);
+  telemetryUpdate(now);
+  drawScreen(now);
+}

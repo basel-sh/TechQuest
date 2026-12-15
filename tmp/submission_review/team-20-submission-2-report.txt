@@ -1,0 +1,1177 @@
+PAGE 1
+7mada belganzabeel
+TEAM 20
+Yahia Ahmed Shaheen   •   Omar mohamed el-gabalawy   •   Mohamed Hazem Tawfik
+Technical Report
+Smart IoT Multi-Factor Safe Lock
+ESP32
+SAFE LOCK
+U1  DUAL-CORE MCU
+J1
+ GPIO
+BTN / RGB
+U2
+FLASH
+NVS STORAGE
+J2
+I2C
+OLED / MPU
+J3
+PWM
+SERVO / BUZ
+REV 2.0  //  MULTI-FACTOR VAULT ARCHITECTURE
+Conceptual architecture illustration only — not a manufactured printed circuit board.
+FIELD
+VALUE
+FIELD
+VALUE
+Team Name
+7mada belganzabeel
+Team ID
+20
+System
+ESP32 Safe Lock
+Document
+Engineering Design
+
+PAGE 2
+CONTENTS
+TEAM 20 / SAFE LOCK
+Table of Contents
+Navigate directly to any chapter or reference section.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+2
+01
+System Architecture
+System boundaries and operating principle.
+3
+02
+GPIO Assignment and Wiring
+Source-defined connections and supply branches.
+4
+03
+Analog Circuit and Hysteresis
+ADC1 supervision and two-threshold decision.
+5
+04
+State Machine and Authentication
+Sequential credential and environmental checks.
+6
+05
+Pushbutton Debouncing Flowchart
+Stable active-low input events.
+7
+06
+Fault Supervision and Recovery
+Detection paths, alarm and recovery.
+8
+07
+Actuators and Local Interface
+Commanded motion, acoustic feedback and OLED status.
+9
+08
+Persistent Security and FreeRTOS
+NVS records and inter-task communication.
+10
+09
+MQTT Telemetry and Reconnection
+Official payload and network recovery.
+11
+10
+OTA, Diagnostics and Limitations
+Wireless maintenance and reliability verification.
+12
+11
+Component Selection and Justification
+Engineering rationale and alternatives.
+13
+12
+Bench Verification Worksheet
+Record observed hardware behavior.
+14
+13
+Integration Verification Worksheet
+End-to-end operation and response timing.
+15
+14
+Build and Delivery Checklist
+Source configuration and final evidence.
+16
+REF
+Sources and Technical References
+Workspace source files, configuration and technical documentation.
+17
+
+PAGE 3
+CHAPTER 01
+TEAM 20 / SAFE LOCK
+01
+System Architecture
+System boundaries and operating principle.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+3
+The Smart IoT Multi-Factor Safe Lock is implemented on a FireBeetle 2 ESP32-E V1.0 (ESP32-WROOM-32E,
+dual-core 240 MHz microcontroller) programmed in Arduino C++. Unlocking requires two independent factors in strict
+sequence: (1) a four-digit digital credential entered via three active-low pushbuttons, followed by (2) a valid analog
+environmental light condition measured on ADC1 with hysteresis. Access is granted only when both factors succeed and
+zero hardware, sensor, or motion faults are active.
+System Block Diagram
+Figure 1.1: Dual-core separation between Core 1 deterministic security logic and Core 0 network telemetry.
+S1
+Pushbuttons
+GPIO 16/17/13
+S2
+LDR + ADC1
+GPIO 34 (12b)
+S3
+MPU6050 IMU
+I2C 0x68
+U1
+ESP32 Security FSM
+Core 1  |  Prio 2
+Debounce / Watchdog
+NVS Persistence / TWDT
+Latch & Local HMI Owner
+A1
+SG90 Servo
+GPIO 18 (5V)
+D1
+SSD1306 OLED
+I2C 0x3C
+A2
+Passive Buzzer
+GPIO 19 (PWM)
+D2
+RGB LED Module
+GPIO 25/26/27
+Q1
+FreeRTOS Queue
+1-Slot Atomic
+U2
+MQTT Network
+Core 0 / OTA
+C1
+Telemetry
+HiveMQ / UI
+Snapshot
+MQTT
+Subsystem Responsibilities
+SUBSYSTEM
+MODULE
+ENGINEERING RESPONSIBILITY
+Input & Debounce
+buttons.cpp
+Independent 35 ms millis() debouncing, falling-edge detection,
+simultaneous-press rejection.
+Security FSM & NVS
+Main .ino / surprise.cpp
+Sequential PIN + LDR check, global tamper override, 30 s lockout,
+Preferences.h power-loss recovery.
+Sensor Supervision
+sensors.cpp
+Shared I2C watchdog (OLED + MPU6050), raw ADC1 line bounds
+(<10/>4085), 6-axis motion & stale check.
+Actuators & HMI
+actuators.cpp / oled_ui.cpp
+Non-blocking SG90 latch (0/90 deg), 6-tone passive buzzer, RGB status
+LED, 128x64 OLED display.
+Network & OTA
+iot_ota.cpp (Core 0)
+Wi-Fi backoff, HiveMQ 5-field MQTT JSON, 16-slot offline ring buffer,
+maintenance-only ArduinoOTA.
+Strict Local-vs-Network Boundary: All safety-critical peripherals (I2C, ADC1, GPIO, PWM, NVS) are owned exclusively by
+Core 1 (security_fsm). Core 0 (net_ota) consumes read-only snapshots from a 1-slot FreeRTOS Queue and never directly
+commands the servo or alters authentication state. Wi-Fi or broker outages cannot block local locking.
+
+PAGE 4
+CHAPTER 02
+TEAM 20 / SAFE LOCK
+02
+GPIO Assignment and Wiring
+Source-defined connections and supply branches.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+4
+Pin assignments below are extracted directly from the active config.h for the FireBeetle 2 ESP32-E V1.0. Compared
+to earlier revisions, a 4-pin RGB LED module has been assigned to GPIOs 25, 26, and 27 (Common Cathode,
+RGB_COMMON_ANODE = 0). ADC2 pins are never used for analog sensing because ADC2 conflicts with the ESP32
+Wi-Fi radio.
+ESP32 GPIO
+COMPONENT
+MODE / BUS
+ELECTRICAL NOTES
+GPIO 16 (D11)
+Pushbutton B1
+INPUT_PULLUP
+To GND (diagonal legs); non-strapping digital input
+GPIO 17 (D10)
+Pushbutton B2
+INPUT_PULLUP
+To GND (diagonal legs); non-strapping digital input
+GPIO 13 (D7)
+Pushbutton B3
+INPUT_PULLUP
+Digital input only (unaffected by Wi-Fi ADC2 lock)
+GPIO 21 (SDA)
+Shared I2C SDA
+3.3 V Bus
+OLED (0x3C) + MPU6050 (0x68, AD0 tied to GND)
+GPIO 22 (SCL)
+Shared I2C SCL
+3.3 V Bus
+400 kHz clock, 25 ms bounded per-transaction timeout
+GPIO 34 (A2)
+Bare LDR Divider
+ADC1_CH6
+Input-only; 2.2 kΩ/1 kΩ top + 10 kΩ pull-down to GND
+GPIO 18 (SCK)
+SG90 Servo PWM
+LEDC Timer 0
+50 Hz PWM; servo powered from 5 V rail + 470 µF cap
+GPIO 19 (MISO)
+3-Pin Passive Buz.
+LEDC Timer 1
+Multi-tone acoustic cues; module VCC on 3.3 V rail
+GPIO 25/26/27
+RGB LED (R/G/B)
+Digital Out
+D2/D3/D4; 4th pin to GND (Common Cathode default)
+GPIO 2 (D9)
+Onboard LED
+Digital Out
+Mirrors UNLOCKED state (output only)
+Power Distribution & Signal Wiring Concept
+Figure 2.1: Separate 5 V servo and 3.3 V logic supply branches with shared common ground (physical build verification required).
+PWR
+5 V USB Power Input
+Host / Lab Supply
+U1-3V3
+FireBeetle 3.3 V Rail
+Onboard LDO Output
+BUS
+3.3 V Peripherals
+OLED 0x3C | MPU 0x68
+LDR Div | Buzzer | RGB
+U1
+FireBeetle ESP32-E
+I2C 21/22 | ADC 34
+BTN 16/17/13 (Pull-Up)
+PWM 18/19 | RGB 25-27
+C1
+5 V Servo Branch
+VCC Pin + 470 µF Cap
+A1
+SG90 Micro-Servo
+Red=5V | Orn=GPIO18
+SHARED COMMON GROUND (GND) — ALL SUPPLY BRANCHES TIED TOGETHER
+I2C/ADC
+PWM18
+Power Branch Note & Bench Verification: The 5 V servo branch and 3.3 V logic branch share a common ground; this is
+rail separation with local bulk decoupling (470 µF), not galvanic isolation. Exact physical resistor placement, RGB common
+polarity, and brownout immunity under repeated 0° to 90° loads must be confirmed on the physical breadboard.
+
+PAGE 5
+CHAPTER 03
+TEAM 20 / SAFE LOCK
+03
+Analog Circuit and Hysteresis
+ADC1 supervision and two-threshold decision.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+5
+The second authentication factor uses a bare two-lead Light-Dependent Resistor (LDR) wired in a voltage divider routed
+to GPIO 34 (ADC1_CH6). Selecting an ADC1 channel is mandatory because ESP32 ADC2 channels are shared with the
+Wi-Fi RF subsystem and cannot be read reliably while wireless telemetry is active. Firmware reads 12-bit values (0–4095)
+at ADC_11db attenuation every 60 ms (updated from 80 ms) and splits every sample into two independent paths: raw
+line-fault supervision and EMA-filtered Schmitt-trigger hysteresis.
+Electrical Divider & Dual-Path Signal Processing
+Figure 3.1: (Left) Bare LDR voltage divider with controller-side 10 kΩ pull-down. (Right) Raw fault path vs. EMA hysteresis.
+(A) ANALOG DIVIDER & BIAS
+3.3 V
+R1: 2.2kΩ (or 1kΩ)
+Caps bright V < 3.1 V
+LDR
+Bare 2-leg
+Sensor Jumper
+U1
+GPIO 34
+ADC1_CH6
+R2: 10kΩ
+MCU Pull-down
+(B) DUAL-PATH ADC1 LOGIC
+R
+Raw ADC1 Read
+analogRead(34) / 60ms
+F1
+Line Supervision
+< 10 or > 4085
+T1
+TAMPER_ALARM
+Zero Filter Lag
+E1
+EMA Filter
+(3*prev + raw)/4
+H1
+Hysteresis Latch
+>2500 ON | <2200 OFF
+Fault
+adcOk
+Reconciled ADC1 & Hysteresis Parameters
+PARAMETER
+CURRENT VALUE
+BEHAVIOR
+Resolution & Attenuation
+12-bit (0–4095), ADC_11db
+Full 0–3.1 V nominal ESP32 ADC1 input span on GPIO 34.
+Raw Fault Bounds
+raw < 10 or raw > 4085
+Evaluated directly on unfiltered adcRaw; immediately clears
+passLatch.
+EMA Smoothing
+(3 × prev + raw) / 4
+Lightweight alpha = 0.25 filter for authentication stability & telemetry.
+Hysteresis Deadband
+ON > 2500 | OFF < 2200
+Between 2200 and 2500 the prior boolean passLatch state is
+preserved.
+Polling & Freshness
+60 ms poll + sampleSeq
+SENSOR_CHECK requires >= 1 fresh poll after PIN verification.
+Hardware Disconnect & Calibration Limitations: A disconnected analog input must never be left floating; placing the 10
+kΩ pull-down directly at GPIO 34 pulls an open sensor jumper below 10. However, not every conceivable wiring fault (for
+example, a partial high-resistance contact or a break on the ground side of R2) is guaranteed to drive the pin to a rail. Thresholds
+(2500 / 2200) remain source defaults until physically calibrated under room and flashlight conditions.
+
+PAGE 6
+CHAPTER 04
+TEAM 20 / SAFE LOCK
+04
+State Machine and Authentication
+Sequential credential and environmental checks.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+6
+Authentication runs inside Core 1's non-blocking finite state machine (enum class SafeState, switch-case, and
+unsigned millis() intervals) with centralized entry actions in enter(). In the active firmware, LOCKOUT and
+TAMPER_ALARM converge into a unified mandatory 30-second TAMPER_ALARM lockout triggered by three
+failed attempts, sharp motion/tilt, or any wire-cut fault. No secret PIN digits appear in firmware logs, OLED text, MQTT
+packets, or this document.
+Complete Finite State Machine Diagram
+Figure 4.1: Sequential authentication flow, global tamper override, NVS boot recovery, and OTA maintenance branch.
+BOOT + NVS
+ST0
+LOCKED
+Servo 0° | Blue
+ST1
+PIN_ENTRY
+4 Digits | 10s
+ST2
+SENSOR_CHECK
+Fresh ADC | 10s
+ST3
+UNLOCKED
+Servo 90° | 30s
+MNT
+OTA MAINT
+Admin Code | 0° | 120s
+ST4
+TAMPER_ALARM (30s Lockout)
+Servo 0° Slam | Siren | Keys Ignored
+Normal
+NVS Restore UNLOCKED
+NVS Tamper
+Key
+PIN OK
+LDR OK
+Wrong(<3) / 10s TO
+Key / 30s Auto-Relock
+Admin
+Key/120s
+GLOBAL TAMPER PRIORITY: Wire Cut / I2C / ADC / Shock >1.85g / Tilt / 3x Fail
+30s + Healthy
+Reconciled Timing & Fresh-Factor Policy
+RULE
+ACTIVE FIRMWARE VALUE
+SECURITY BEHAVIOR
+PIN Length & Timeout
+4 digits | 10 s idle timeout
+Incomplete PIN cleared automatically on timeout.
+Analog Check Timeout
+10 s (counts as failed attempt)
+Requires fresh sampleSeq != entrySeq after PIN passes.
+Failed-Attempt Limit
+3 consecutive failures
+1–2 fails show 1.5 s WRONG PIN; 3rd enters 30 s
+TAMPER_ALARM.
+Automatic & Manual Lock
+30 s auto-relock | Any key
+Extended from 15 s to 30 s to support power-cut recovery testing.
+Tamper Lockout
+30 s mandatory + healthy wires
+Keypad ignored during alarm; auto-clears only when healthy.
+Stale Environmental Factor Prevention: Entering SENSOR_CHECK snapshots sensorsSampleSeq(). Unlocking is
+blocked until at least one new ADC1 poll completes after PIN acceptance. If the physical light level is already above 2500 during
+that fresh poll, the valid environmental condition is accepted; stale pre-PIN values cannot trigger unlock.
+
+PAGE 7
+CHAPTER 05
+TEAM 20 / SAFE LOCK
+05
+Pushbutton Debouncing Flowchart
+Stable active-low input events.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+7
+Mechanical tactile switches bounce for 5–20 ms on closure and release. The buttons.cpp module maintains an
+independent BtnState record (stable, lastRaw, changedAt) for each of the three active-low INPUT_PULLUP
+buttons (GPIO 16, 17, 13) using unsigned millis() subtraction with a configurable 35 ms stability interval.
+Per-Button Polling & Edge-Detection Flowchart
+Figure 5.1: Non-blocking software debounce algorithm executed across all three buttons per Core 1 tick.
+Start buttonsPoll(now)
+Read Raw GPIO (Active-Low)
+raw = (digitalRead(pin) == LOW)
+raw != lastRaw ?
+(bounce / edge)
+now - changedAt
+>= 35 ms ?
+raw != stable ?
+(accepted change)
+Next Button / Return
+B1
+Reset Debounce Timer
+lastRaw=raw; changedAt=now
+B2
+Ignore Unstable Signal
+No event emitted yet
+B3
+Accept State & Falling Edge
+stable = raw; if (raw==true):
+record index; pressCount++
+YES
+NO
+NO
+YES
+YES
+NO
+Input Integrity & Overflow Safeguards
+▪ Falling-Edge Only (No Repeat on Hold): After stable becomes true (GPIO LOW), holding the switch satisfies raw ==
+ stable, so zero additional digits register even during a 5-second hold.
+▪ Safe Boot State: buttonsBegin() initializes both stable and lastRaw from digitalRead() at startup so a switch held
+ during power-up cannot trigger a spurious digit.
+▪ Simultaneous Press Rejection (Verified): After scanning all three pins, if pressCount > 1, buttonsPoll() returns
+ BTN_MULTI_PRESS (-2), which the FSM ignores to prevent accidental double-mashing.
+▪ Bounded PIN Buffer: appendPin(digit) verifies digit < NUM_BTNS and enteredLen < PIN_LEN before writing to
+ entered[], preventing out-of-bounds memory access; clearPin() zeroes RAM immediately after verification.
+
+PAGE 8
+CHAPTER 06
+TEAM 20 / SAFE LOCK
+06
+Fault Supervision and Recovery
+Detection paths, alarm and recovery.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+8
+Fault supervision runs continuously in sensorsUpdate() every 60 ms regardless of lock state, including while
+UNLOCKED. Parameters below are reconciled directly from current config.h and sensors.cpp (tightened from
+earlier 80 ms / 40 ms values to improve worst-case response margin).
+FAULT PATH
+CONDITION (CURRENT CODE)
+CONFIRM
+FAULT CODE & ACTION
+ADC Rail Fault / Cut
+raw < 10 or raw > 4085
+Instant (1 poll)
+ADC_LINE_LOW / HIGH; pull-down biases open
+wire < 10.
+OLED I2C Cut
+Wire.endTransmission() != 0
+2 misses (25 ms TO)
+OLED_I2C_CUT; UI skips draws; auto-reinit on
+replug.
+MPU6050 I2C Cut
+ACK fail or <14 bytes read
+2 misses (25 ms TO)
+MPU_I2C_CUT; triggers immediate 0° servo slam.
+Invalid / Stale IMU
+All-0/0xFFFF or 25 identical
+2 misses / ~1.5 s
+MPU_INVALID_DATA; catches stuck or frozen
+bus.
+Sharp Shock
+|a| > 1.85 g total magnitude
+Instant (1 poll)
+MOTION_SHOCK; calibrated above normal servo
+vibration.
+Slow Tilt / Rotation
+Tilt > 30° or Gyro > 120°/s
+2 consecutive polls
+MOTION_TILT / GYRO; EMA-smoothed gravity
+vector.
+3x Brute Force
+failedAttempts >= 3
+On 3rd failure
+BRUTE_FORCE_3X; triggers mandatory 30 s
+TAMPER_ALARM.
+Protective Fault-Response Sequence
+Figure 6.1: Fail-secure response chain and mandatory 30 s anti-bypass lockout recovery.
+F1
+Fault
+I2C/ADC/IMU
+F2
+Cancel
+Clear PIN
+F3
+Servo 0°
+Instant Slam
+F4
+30s Alarm
+Siren/No Key
+F5
+Persist
+NVS + MQTT
+F6
+Recover
+30s+Healthy
+Timing Chain:  Physical Onset  ->  Software Detection (~245 ms budget)  ->  Lock Command (us)  ->  Mechanical Closure
+Recovery Policy & 500 ms Timing Distinction
+Recovery & Anti-Bypass: During TAMPER_ALARM, all keypad buttons are ignored for the mandatory 30-second lockout and
+tamper_alert = true is persisted to NVS so power cycling immediately restores TAMPER_ALARM. Automatic exit to LOCKED
+occurs only after both (1) 30 seconds have elapsed continuously and (2) all supervised sensors report healthy (!wireFault()),
+triggering a non-blocking 8-sample MPU6050 baseline re-anchor. Restoring a wire alone never unlocks the latch.
+Timing Budget vs. Physical Measurement: With FAULT_POLL_MS = 60 ms, I2C_TIMEOUT_MS = 25 ms, and
+I2C_FAIL_LIMIT = 2, the analytical worst-case software detection budget is ~245 ms (below the 500 ms target). Actual
+compliance from physical wire pull to mechanical latch closure has not yet been physically measured; record three bench
+trials per fault in Chapter 13.
+
+PAGE 9
+CHAPTER 07
+TEAM 20 / SAFE LOCK
+07
+Actuators and Local Interface
+Commanded motion, acoustic feedback and OLED status.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+9
+SG90 Servo (GPIO 18, LEDC Timer 0): Driven at 50 Hz (500–2400 µs pulse) to commanded targets of 0°
+(LOCKED/TAMPER) and 90° (UNLOCKED). Normal transitions ramp 1° every 8 ms (~720 ms sweep) to limit USB inrush current,
+whereas servoSlamLocked() commands 0° immediately on fault without redundant writes. An SG90 lacks position feedback, so
+firmware reports commanded target angle only. The 4-pin RGB LED module (GPIO 25/26/27) mirrors state: Blue (Locked/PIN),
+Yellow (Sensor), Green (Unlocked), Red (Wrong PIN), Blinking Red (Tamper), and Purple (OTA).
+Passive Buzzer Event Table (GPIO 19, LEDC Timer 1)
+TONE EVENT
+FREQUENCY & DURATION SEQUENCE
+PRIORITY & TRIGGER
+Button Press (CLICK)
+2200 Hz (35 ms)
+Key tap acknowledgement (suppressed during alarm).
+PIN Accepted (PIN_OK)
+1800 Hz (70 ms), 30 ms off, 2400 Hz (90 ms)
+Transitions to SENSOR_CHECK or OTA MAINT.
+Unlock (SUCCESS)
+1500 (90), 30 off, 2000 (90), 30 off, 2600 (160)
+Access granted; servo ramps to 90°.
+Wrong PIN (FAIL)
+420 Hz (220 ms), 60 ms off, 300 Hz (320 ms)
+Played after enter(LOCKED) so never cancelled.
+Lockout (LOCKOUT)
+320 Hz (250 ms), 80 ms off, 260 Hz (450 ms)
+Defined in actuators.cpp; 3x fail escalates to siren.
+Tamper Siren (FAULT)
+Alternating 2600 Hz / 900 Hz (150 ms each)
+Highest priority; loops until 30 s lockout + healthy.
+Representative 128×64 SSD1306 OLED Screens
+Figure 7.1: Monochrome 128×64 OLED screens showing permanent team header, Wi-Fi/MQTT flags (W M), and masked PIN.
+7mada belganzabeel
+W M
+LOCKED
+_ _ _ _
+F:0/3 ADC:620 S:0
+7mada belganzabeel
+W M
+PIN ENTRY
+* * _ _
+F:0/3 ADC:620 S:0
+7mada belganzabeel
+W M
+SENSOR
+LDR: 620 WAIT
+Trigger light now
+7mada belganzabeel
+W M
+WRONG PIN
+Attempts: 1/3
+F:1/3 ADC:620 S:0
+7mada belganzabeel
+W M
+UNLOCKED!
+28s
+NVS POWER-CUT OK!
+7mada belganzabeel
+W M
+TAMPER!
+LOCK 29s
+! 3X BRUTE FORCE
+7mada belganzabeel
+W M
+OTA MAINT
+IP: 192.168.1.42
+SAFE LOCKED (0 deg)
+7mada belganzabeel
+W M
+OTA FLASH
+64%
+SAFE LOCKED (0 deg)
+Read-Only HMI Contract: oled_ui.cpp consumes immutable UiView snapshots at max 150 ms intervals with change-only
+redraws, skips I2C transactions whenever oledOnline() is false, automatically re-initializes the panel on wire reconnection, and
+never exposes PIN digits or mutates FSM state.
+
+PAGE 10
+CHAPTER 08
+TEAM 20 / SAFE LOCK
+08
+Persistent Security and FreeRTOS
+NVS records and inter-task communication.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+10
+Non-volatile security persistence is implemented in surprise.cpp using ESP32 internal NVS flash (Preferences.h, namespace
+safelock20). A write-through RAM cache skips unchanged writes to reduce flash wear, while checking return values of begin() and
+put*() calls. Because millis() resets to zero on every power cycle, elapsed lockout time cannot be trusted across a power cut;
+rebooting during TAMPER_ALARM therefore restores the full 30-second anti-bypass lockout immediately, while rebooting during
+healthy UNLOCKED restores UNLOCKED (90°) and publishes an MQTT recovery event.
+NVS KEY (SAFELOCK20)
+TYPE
+PERSISTENCE ROLE & ERROR HANDLING
+safe_state
+String
+Persists LOCKED, UNLOCKED, or TAMPER_ALARM across power loss.
+failed_attempts
+uint8_t
+Clamped 0–3; persists failure count and triggers anti-bypass lockout.
+tamper_alert
+bool
+Restores TAMPER_ALARM immediately on reboot if true.
+fault_code
+uint8_t
+Preserves specific FaultCode enum for post-reboot OLED/Serial display.
+boots
+uint32_t
+Monotonic boot counter incremented once in surpriseBegin().
+Dual-Core FreeRTOS & Inter-Core Sync Diagram
+Figure 8.1: Core 1 security_fsm and Core 0 net_ota isolation via 1-slot Queue, portMUX spinlock, and TWDT.
+CORE 1: security_fsm (Prio 2)
+8192 B Stack | 5 ms nominal yield | TWDT
+Buttons & FSM
+35 ms debounce
+I2C & ADC1 Watchdog
+OLED + MPU + LDR
+Servo / Buz / RGB / OLED
+Sole HW Owner
+NVS Preferences
+safelock20 Flash
+Q1
+1-Slot Queue
+xQueueOverwrite
+M1
+portMUX Lock
+NetStatus / OTA
+CORE 0: net_ota (Prio 1)
+8192 B Stack | 20 ms nominal yield | TWDT
+Wi-Fi STA Backoff
+2 s -> 15 s retry
+HiveMQ MQTT Client
+5-Field JSON / 3 s
+Offline Ring Buffer
+16 FIFO Entries
+ArduinoOTA Handler
+Maint Mode Only
+Bounded Offline Event Ring Buffer & Scheduling Honesty: iot_ota.cpp implements a 16-entry bounded FIFO ring
+buffer (OFFLINE_BUF_CAPACITY = 16, overwrite-oldest policy tracking offlineTotal, offlineUsed, and
+offlineOverflows). Each record stores sequence, uptime, event type, safe state, tamper flag, failed attempts, and fault reason
+(never PIN digits) strictly for diagnostics — reconnection syncs only the latest live state. Nominal task yields (5 ms / 20 ms) are
+minimum delays, not guaranteed hard real-time execution periods.
+
+PAGE 11
+CHAPTER 09
+TEAM 20 / SAFE LOCK
+09
+MQTT Telemetry and Reconnection
+Official payload and network recovery.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+11
+SETTING
+CONFIGURED VALUE
+OPERATIONAL NOTE
+Wi-Fi SSID
+Giza-Creativa
+Password stored locally in config.h; never logged or printed.
+MQTT Broker & Port
+broker.hivemq.com : 1883
+Unencrypted TCP port 1883 (no username/password
+required).
+Team 20 Topic
+techquest2026/smartsafe/team-20/status
+Unique client ID: tq26-team-20-<MAC16>; Browser WS SSL:
+8884.
+Publish Policy
+3 s heartbeat + immediate urgent
+Immediate on transitions & NVS recovery; HTTP fallback
+USE_HTTP_PUSH=0.
+EXAMPLE 5-FIELD OFFICIAL PAYLOAD
+{
+  "safe_state": "LOCKED",
+  "tamper_alert": false,
+  "failed_attempts": 0,
+  "ambient_sensor_value": 742,
+  "servo_angle": 0
+}
+INTERNAL STATE
+PORTAL STATE
+SERVO
+LOCKED
+LOCKED
+0°
+PIN_ENTRY
+KEY_ENTRY
+0°
+SENSOR_CHECK
+ANALOG_REQ
+0°
+UNLOCKED
+UNLOCKED
+90°
+WRONG / FAIL
+ACCESS_DENIED
+0°
+TAMPER_ALARM
+TAMPER_ALARM
+0°
+IoT Pipeline & Automatic Reconnection Flowchart
+Figure 9.1: (Top) Read-only telemetry pipeline. (Bottom) Non-blocking Wi-Fi/MQTT backoff and latest-state resync.
+U1
+Core 1 FSM
+Real State
+Q1
+1-Slot Queue
+Atomic Peek
+U2
+Core 0 Task
+5-Field JSON
+B1
+HiveMQ:1883
+TCP Unenc.
+C1
+Dashboard
+Team 20 UI
+Core 0 Loop
+Wi-Fi
+Connected?
+R1
+Wi-Fi Backoff
+2s->4s->8s->15s
+MQTT
+Connected?
+R2
+MQTT Backoff
+2s->15s + Log Ring
+S1
+Reconnect Sync
+lastSentSeq = 0
+P1
+Publish Live
+Urgent or 3 s
+L1
+Local Safety
+Core 1 isolated
+from outages:
+OLED shows - -
+Events buffered
+No stale replay
+NO
+YES
+NO
+YES
+Latest
+Schema & Transport Security Honesty: Official payload contains strictly five fields (types: string, bool, int 0–3, int 0–4095,
+int 0 or 90). MQTT on TCP port 1883 is unencrypted; optional HTTPS fallback (ISRG Root X1 CA verified) is compiled out by
+default (USE_HTTP_PUSH = 0) and enabled only if a lab firewall blocks port 1883.
+
+PAGE 12
+CHAPTER 10
+TEAM 20 / SAFE LOCK
+10
+OTA, Diagnostics and Limitations
+Wireless maintenance and reliability verification.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+12
+Wireless firmware updates use ArduinoOTA (hostname smartsafe-team20, password-protected in local config.h) gated behind
+an explicit Authorized Maintenance Mode. Unlike earlier revisions where ArduinoOTA.handle() listened continuously, the
+active firmware invokes ArduinoOTA.begin() only after entering Maintenance Mode from healthy LOCKED via the Admin code
+(servo locked at 0°, normal PIN auth disabled), and calls ArduinoOTA.end() immediately upon exit — preventing OTA initiation
+while UNLOCKED.
+Authorized Maintenance-Only OTA Lifecycle
+Figure 10.1: Gated ArduinoOTA sequence preventing unsafe initiation during UNLOCKED operation.
+O1
+LOCKED
+Healthy Only
+O2
+Admin Code
+Authorize
+O3
+Lock 0°
+Auth Off
+O4
+OTA Begin
+Network Listen
+O5
+Flash
+TWDT Fed / %
+O6
+Reboot
+Restore NVS
+Any button press or 120 s idle exits Maintenance -> ArduinoOTA.end()  |  Pre-flash wire fault aborts to TAMPER_ALARM
+Implemented Diagnostics & Task Watchdog (115200 baud, 10 s)
+DIAGNOSTIC FEATURE
+STATUS
+ACTUAL FIRMWARE IMPLEMENTATION
+Boot & Reset Reason
+Implemented
+NVS boot counter + esp_reset_reason() (POWERON, TASK_WDT, BROWNOUT).
+Uptime & Free Heap
+Implemented
+Monotonic uptime (s) + ESP.getFreeHeap() logged every 10 s.
+Stack High-Water
+Implemented
+uxTaskGetStackHighWaterMark() reported for both security_fsm and net_ota.
+Network & Reconnects
+Implemented
+Wi-Fi/MQTT state plus accurate post-drop reconnect counters (rc).
+Offline Ring Buffer
+Implemented
+Total offline events, ring usage (used/16), and overflow count.
+Fault Code & Latency
+Implemented
+Active FaultCode string + micros() detection-to-lock latency (us).
+OTA Status
+Implemented
+Reports OFF, MAINT, or FLASH (password never printed).
+Application TWDT
+Implemented
+esp_task_wdt (10 s, panic=true) monitors Core 1, Core 0, and IDLE0/1.
+Documented Limitations & Verification Honesty: 1) OTA Flash Pause: Continuous sensor monitoring cannot execute
+while ESP32 SPI flash cache is halted during active OTA writes; restricting OTA strictly to locked Maintenance Mode mitigates
+this. 2) TWDT vs. Yielding: Application tasks are explicitly registered with esp_task_wdt_add() (beyond ordinary
+FreeRTOS yielding), but neither a live wireless OTA flash nor a controlled WDT reset test has been physically executed yet. 3) No
+Mechanical Servo Sensor: SG90 reports commanded angle only.
+
+PAGE 13
+CHAPTER 11
+TEAM 20 / SAFE LOCK
+11
+Component Selection and Justification
+Engineering rationale and alternatives.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+13
+Every hardware component in the Safe Lock bill of materials was chosen for 3.3 V logic compatibility, deterministic
+I2C/ADC1 supervision, power-budget safety over a 5 V USB supply, and minimal GPIO overhead.
+Selected Core Components
+SELECTED COMPONENT
+ENGINEERING JUSTIFICATION
+FireBeetle 2 ESP32-E
+ESP32-WROOM-32E dual-core MCU, integrated Wi-Fi, 12-bit ADC1, hardware I2C/LEDC, internal NVS
+flash, dual-OTA partition support.
+SSD1306 I2C OLED
+128×64 monochrome display at 3.3 V sharing GPIO 21/22; supports live Wire.endTransmission() ACK
+wire-cut supervision.
+MPU6050 6-Axis IMU
+3.3 V I2C (0x68) accelerometer + gyroscope enabling shock (>1.85 g), slow tilt (>30°), rotation, and live
+I2C disconnect checks.
+Bare 2-Leg LDR
+Simple resistive light transducer compatible with ADC1 (GPIO 34); deterministic voltage division and
+controller-side pull-down.
+SG90 Positional Servo
+Closed-loop internal potentiometer targets 0°/90° deterministically within USB 5 V current limits when
+ramped with 470 µF decoupling.
+3-Pin Passive Buzzer
+Driven by LEDC PWM (Timer 1) to synthesize six distinct multi-frequency status cues plus alternating
+dual-tone tamper siren.
+3 Tactile Pushbuttons
+Low-pin-count digital credential input using internal INPUT_PULLUP and 35 ms software debouncing
+(no external pull-ups).
+4-Pin RGB LED Module
+Immediate room-visible color status (Blue/Yellow/Green/Red/Blinking Red/Purple) on dedicated GPIOs
+25/26/27.
+Resistors & 470 µF Cap
+2.2 kΩ/1 kΩ upper limiter + 10 kΩ MCU-side pull-down for ADC supervision; 470 µF cap absorbs servo
+inrush peaks.
+Rejected Alternatives & Technical Rationale
+REJECTED ALTERNATIVE
+TECHNICAL REASON FOR REJECTION
+Continuous-Rotation Servo
+PWM pulse controls speed/direction rather than absolute angle; cannot guarantee deterministic
+0°/90° latch stops.
+High-Stall Actuator (e.g. MG995)
+Stall current peaks exceed a standard 5 V USB port budget, risking ESP32 brownout resets.
+5 V-Only Sensors (e.g. HC-SR04)
+5 V echo/logic levels risk damaging 3.3 V ESP32 GPIOs and lack native I2C ACK wire-cut
+diagnostics.
+Single-Tone Active Buzzer
+Internal oscillator emits one fixed pitch only; cannot distinguish key clicks, errors, unlock melodies,
+and tamper sirens.
+ADC2 Analog Pins
+ESP32 ADC2 is multiplexed with the Wi-Fi radio and returns read errors whenever Wi-Fi station
+mode is active.
+Write-Only SPI Display
+Consumes more GPIOs (SCK/MOSI/CS/DC/RST) and cannot be supervised via I2C
+Wire.endTransmission().
+
+PAGE 14
+CHAPTER 12
+TEAM 20 / SAFE LOCK
+12
+Bench Verification Worksheet
+Record observed hardware behavior.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+14
+RECORD FIELD
+VALUE
+RECORD FIELD
+VALUE
+Firmware Revision
+________________________
+Board
+FireBeetle 2 ESP32-E V1.0
+Hardware Evidence
+________________________
+Serial Log Ref
+________________________
+TEST CASE
+EXPECTED BEHAVIOR
+ACTUAL RESULT
+PASS / FAIL
+01. Secure startup
+Servo 0° first; OLED startup -> LOCKED; self-test OK
+02. OLED initialization
+7mada belganzabeel header visible; crisp 128×64 text
+03. Button tap
+Single press registers exactly 1 masked * + click
+04. Held button (5 s)
+Registers exactly 1 digit; zero repeats while held
+05. Simultaneous presses
+BTN_MULTI_PRESS ignored; no wrong digit injected
+06. Incorrect PIN
+WRONG PIN 1.5 s; FAIL tone; fails++, ACCESS_DENIED
+07. Three consecutive fails
+Mandatory 30 s TAMPER_ALARM; servo 0°; siren; keys off
+08. PIN OK + invalid LDR
+Holds SENSOR_CHECK; times out at 10 s -> fails++
+09. PIN OK + valid LDR
+Fresh ADC > 2500 -> UNLOCKED!; servo 0°->90°; Green
+10. Automatic relock
+Returns to LOCKED after 30 s; servo 90°->0°
+11. Manual relock
+Any button press while UNLOCKED relocks to 0°
+12. ADC line fault
+Pull GPIO 34 or short GND/3.3V -> TAMPER_ALARM
+13. OLED SDA disconnect
+Detected <= 500 ms -> TAMPER_ALARM; auto-restores
+14. OLED SCL disconnect
+Detected <= 500 ms -> TAMPER_ALARM; servo 0° slam
+15. MPU6050 SDA disconnect
+Detected <= 500 ms -> MPU I2C CUT; servo 0° slam
+16. MPU6050 SCL disconnect
+Detected <= 500 ms -> MPU I2C CUT; servo 0° slam
+17. Physical shock (>1.85 g)
+Instant MOTION_SHOCK -> TAMPER_ALARM; servo 0°
+18. Slow tilt (>30°)
+2-poll TILT TAMPER -> TAMPER_ALARM (incl.
+UNLOCKED)
+19. Sharp rotation (>120°/s)
+2-poll GYRO TAMPER -> TAMPER_ALARM; siren active
+20. Servo + buzzer together
+Smooth 0°->90° + clean melody; no LEDC clash
+Verification Policy: All 20 rows are intentionally left blank until physically executed on the assembled FireBeetle 2 ESP32-E
+breadboard. Do not mark PASS without observed bench evidence.
+
+PAGE 15
+CHAPTER 13
+TEAM 20 / SAFE LOCK
+13
+Integration Verification Worksheet
+End-to-end operation and response timing.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+15
+INTEGRATION TEST
+EXPECTED RESULT
+ACTUAL RESULT
+PASS / FAIL
+01. Power cycle while UNLOCKED
+NVS restores UNLOCKED (90°, OLED UNLOCKED!, MQTT)
+02. Power cycle during TAMPER
+NVS immediately restores 30 s TAMPER_ALARM (0°)
+03. Tamper recovery (30 s)
+Clears to LOCKED only after 30 s AND healthy wires
+04. Wire restored early
+Re-plugging wire before 30 s does not clear alarm
+05. Wi-Fi connection
+Connects to Giza-Creativa; OLED header W lit
+06. MQTT connection
+Connects broker.hivemq.com:1883; OLED M lit
+07. Valid 5-field JSON
+Exact 5 keys, valid types & ranges (no extra keys)
+08. Correct Team 20 topic
+Publishes to techquest2026/smartsafe/team-20/status
+09. Live dashboard CONNECTED
+Dashboard shows green CONNECTED for Team 20
+10. Network disconnection
+OLED shows - -; local lock remains responsive
+11. Offline authentication
+PIN + LDR unlock/relock works with Wi-Fi off
+12. Offline tamper response
+Wire cut / shock slams 0° & sirens offline
+13. Automatic reconnection
+Wi-Fi & MQTT reconnect via backoff (no reboot)
+14. Latest-state sync
+Reconnect publishes current state (no stale replay)
+15. Offline event ring buffer
+[DIAG] shows buf=N/16 and clean overflow count
+16. OTA maintenance gating
+OTA active ONLY in Admin MAINT; rejected UNLOCKED
+17. Wireless OTA + reboot
+Flashes 0–100%, reboots securely, preserves NVS
+18. Application Task Watchdog
+Controlled 10 s stall triggers reset=TASK_WDT
+19. 10x servo cycles (5 V USB)
+Smooth 0° to 90°; zero BROWNOUT resets or false IMU
+20. Complete firmware compile
+CLI verified: Exit 0, 0 proj. warnings, 78% flash
+Exit 0 (CLI)
+PASS (CLI)
+Fault-Response Timing Measurement Log (Target ≤ 500 ms)
+FAULT SCENARIO (MS)
+TRIAL 1
+TRIAL 2
+TRIAL 3
+WORST CASE
+PASS / FAIL
+ADC line fault (pull GPIO 34)
+OLED SDA / SCL disconnect
+MPU6050 SDA / SCL disconnect
+Motion shock (>1.85 g) / tilt
+Fault during network outage
+
+PAGE 16
+CHAPTER 14
+TEAM 20 / SAFE LOCK
+14
+Build and Delivery Checklist
+Source configuration and final evidence.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+16
+Verified Toolchain & Library Dependencies
+PACKAGE / LIBRARY
+VERSION
+ROLE & NOTES
+ESP32 Arduino Core
+3.3.12
+Board: FireBeetle 2 ESP32-E (esp32:esp32:dfrobot_firebeetle2_esp32e).
+Adafruit SSD1306
+2.5.17
+128×64 I2C OLED driver (requires Adafruit GFX 1.13.0 & BusIO 1.17.4).
+ESP32Servo
+6.0.0
+LEDC Timer 0 (SG90 servo) & Timer 1 (ESP32PWM passive buzzer).
+PubSubClient
+2.8
+MQTT v3.1.1 client for broker.hivemq.com:1883 (256 B buffer).
+Core Built-ins
+3.3.12
+Wire, WiFi, ArduinoOTA, Preferences, esp_task_wdt; JSON via snprintf (no ArduinoJson).
+Build, Flash & Partition Settings
+Select FireBeetle 2 ESP32-E with Default 4MB with spiffs (1.2MB APP / 1.5MB SPIFFS) (dual OTA app slots: 1,310,720 B
+max; compiled image uses 1,034,542 B / 78% flash, 55,128 B / 16% RAM). Perform initial upload over USB, monitor Serial at
+115200 baud, confirm Wi-Fi (Giza-Creativa) and MQTT (techquest2026/smartsafe/team-20/status), then test
+Maintenance OTA wirelessly.
+Firmware Module Responsibility Map
+SOURCE FILE(S)
+MODULE RESPONSIBILITY
+TechQuest_SafeLock_Team20.ino
+Main setup, Core 1 security_fsm task, 6-state FSM, TWDT, diagnostics.
+config.h
+All GPIOs, local Wi-Fi/PIN/OTA parameters, thresholds, timings.
+buttons.h / buttons.cpp
+3-button independent 35 ms debounce, falling edge, BTN_MULTI_PRESS.
+sensors.h / sensors.cpp
+Shared I2C watchdog (OLED+MPU), dual-path ADC1, 6-axis motion, stale check.
+actuators.h / actuators.cpp
+SG90 smooth ramp + instant slam, 6-tone passive buzzer, RGB LED.
+oled_ui.h / oled_ui.cpp
+128×64 SSD1306 UI, 7mada belganzabeel header, 9 screens, auto-reinit.
+iot_ota.h / iot_ota.cpp
+Core 0 Wi-Fi/MQTT/Maintenance OTA, 1-slot Queue, 16-entry offline ring.
+surprise.h / surprise.cpp
+Preferences.h NVS power-loss UNLOCKED restore & 30 s anti-bypass tamper.
+Final Delivery Package Checklist (Max 100 MB / File)
+DELIVERABLE ITEM
+VERIFICATION REQUIREMENT
+[ ] Complete Firmware Source ZIP
+All .ino/.h/.cpp/README files (exclude build/ folders).
+[ ] 30–60 s Physical Demo Video
+Continuous clip: PIN, OLED, LDR, 0° to 90°, NVS power-cut, tamper.
+[ ] Live MQTT / Dashboard Screenshot
+Actual CONNECTED status or HiveMQ WebSocket JSON for Team 20.
+[ ] Engineering Documentation PDFs
+14 chapter PDFs + combined 17-page Technical Report + ZIP.
+[ ] Submission Confirmation
+Manual portal upload confirmation & Submission ID (not automated).
+
+PAGE 17
+SOURCES
+TEAM 20 / SAFE LOCK
+Sources and Technical References
+Workspace artifacts, firmware source files, and component datasheets.
+7mada belganzabeel  /  TEAM 20  /  TECHNICAL REPORT
+17
+Primary Workspace Source & Configuration Files
+WORKSPACE ARTIFACT
+TECHNICAL CONTENT REFERENCED
+TechQuest_SafeLock_Team20.ino
+Main dual-core FreeRTOS application, FSM, TWDT, and diagnostics.
+config.h
+Source of truth for FireBeetle 2 ESP32-E pin map, timings, and thresholds.
+buttons.h / buttons.cpp
+Independent 35 ms software debounce and BTN_MULTI_PRESS handling.
+sensors.h / sensors.cpp
+Shared I2C supervision, raw/EMA ADC1 processing, and MPU6050 6-axis logic.
+actuators.h / actuators.cpp
+LEDC Timer 0 SG90 servo control, Timer 1 passive buzzer, and RGB LED.
+oled_ui.h / oled_ui.cpp
+128×64 SSD1306 rendering contract and wire-reconnect recovery.
+iot_ota.h / iot_ota.cpp
+Core 0 Wi-Fi/MQTT engine, 16-entry offline FIFO buffer, and ArduinoOTA.
+surprise.h / surprise.cpp
+Preferences.h NVS power-loss recovery and anti-bypass tamper persistence.
+README.md
+Module ownership, library versions, and local configuration notes.
+Supplied Project Materials & Component Technical References
+REFERENCE DOCUMENT
+SCOPE
+Project Rulebook & Specification
+Supplied multi-factor vault architecture, <=500 ms wire-cut watchdog, and scoring criteria.
+Student Portal & MQTT Guide
+Supplied HiveMQ broker/port settings, 5-field JSON schema, state mapping, and
+deliverable formats.
+Additional Task Specification
+Supplied NVS power-loss UNLOCKED recovery and 30 s anti-bypass TAMPER_ALARM
+criteria.
+Espressif ESP32-WROOM-32E
+ESP32 Technical Reference Manual: ADC1 vs. ADC2 Wi-Fi constraint, LEDC PWM,
+Preferences NVS, TWDT.
+DFRobot FireBeetle 2 ESP32-E
+DFR0654 hardware pinout mapping (GPIO16/17/13, I2C 21/22, ADC1 GPIO34,
+D2/D3/D4, 5 V VCC vs. 3.3 V).
+InvenSense MPU-6050
+Register Map & Product Specification: 0x68/0x69 addressing, PWR_MGMT_1, DLPF,
+14-byte burst registers.
+Solomon Systech SSD1306
+128×64 Dot Matrix OLED Controller specification (I2C 0x3C addressing and charge-pump
+init).
+TowerPro SG90 Micro-Servo
+Standard 50 Hz positional PWM specification (500–2400 µs, 4.8–6.0 V supply branch).
+Integrity Statement: All numeric parameters, pin assignments, library versions, and compilation metrics in this report were
+verified directly against the active workspace files and local build toolchain. No physical bench test results, timing measurements,
+or submission confirmations have been fabricated.

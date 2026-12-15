@@ -1,0 +1,50 @@
+PAGE 1
+TechQuest 2026 — Smart IoT Multi-Factor Safe Lock
+Technical Schematic & Engineering Report
+Team 19:Debugging 101(Abdelwadoud·Eyad·Mohaned)
+December 10, 2026 — Creativa Giza (EME Innovation Labs)
+1 System Overview
+Team 19 engineered an open-frameSmart IoT Multi-F actor Safe Lockon a 30-pin ESP32-WROOM-32
+using a non-blockingmillis()Finite State Machine (FSM), dual-factor authentication (debounced 4-digit
+PIN + ADC1 photoresistor hysteresis), live I2C/ADC wire-cut fault supervision (≤200 ms), NVS flash
+persistence across USB power loss, and real-time HiveMQ MQTT + HTTPS portal telemetry.
+2 Technical Schematic & Physical Bench Prototype
+Figure 1: Left: Team 19 Wiring Schematic. Right: Live Open-Frame Bench Prototype (TEAM 19 |
+MQTT:OKon OLED).
+3 30-Pin ESP32 Pin Mapping Table
+Subsystem ESP32 Pin Power Rail Engineering Constraint / Guard
+0.96” OLED (0x3C)GPIO21(SDA),GPIO22(SCL)3V3Shared I2C bus; polled every 100 ms
+MPU-6050 IMU (0x68)GPIO21(SDA),GPIO22(SCL)3V3Shock tamper (>1.85g, 200 ms de-
+bounce)
+Photoresistor (LDR)GPIO34(ADC1 CH6)3V3Input-only ADC1 (Wi-Fi safe); line
+check<10 or>4085
+Tactile Buttons 1–3GPIO26, 27, 14 GNDInternalINPUT PULLUP; 50 ms debounce
++ 180 ms cooldown
+SG90 180◦ ServoGPIO13(PWM)VIN(5V) Isolated from3V3rail to prevent
+brownout resets
+Passive BuzzerGPIO25(PWM)3V3Multi-tonetone()in 2.5–3.6 kHz reso-
+nant band
+1
+PAGE 2
+4 Finite State Machine (FSM) Diagram
+Figure 2: Non-blocking FSM with NVS Power-Loss Recovery and 30-Second Anti-BypassTAMPER ALARM
+Lockout.
+5 OOP Software Architecture & Role Ownership
+Figure 3: Modular OOP C++ Class Diagram Mapped to Mandatory 3-Member Role Split.
+6 Component Selection & Decoy Rejection Justification
+•LDR onGPIO34(ADC1) vs. ADC2 / DHT11 / Sound Mic:ESP32 ADC2 pins fail when
+Wi-Fi is active; DHT11 is too slow (∼1 Hz); sound mics false-trigger on lab noise. The LDR on
+ADC1 provides clean 12-bit readings (room∼1400, covered∼3000) with hysteresis (1900--2300)
+and instant wire-cut detection.
+2
+PAGE 3
+•Passive Buzzer vs. Active Buzzer Decoy:Rejected the bagged single-tone active buzzer in favor
+of the passive piezo from the 37-in-1 kit, enabling distinct audible frequencies for key press, PIN OK,
+unlock chime, access denied, and alternating tamper siren.
+•Standard 180 ◦ SG90 vs. Continuous-Rotation / 5V-Only Decoys:Standard 180◦ SG90 holds
+deterministic 0◦ (LOCKED) and 90 ◦ (UNLOCKED) positions and is powered fromVIN(5V) rather
+than3V3to eliminate brownout resets.
+•NVS Persistence (Preferences.h):Persistssafe state,failed attempts, andtamper alertin
+namespaceteam19-safeso USB power-cuts restoreUNLOCKED(90 ◦) or enforceTAMPER ALARMwithout
+bypass.
+3

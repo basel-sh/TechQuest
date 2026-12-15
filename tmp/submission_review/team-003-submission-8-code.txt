@@ -1,0 +1,1272 @@
+
+FILE: sketch_dec10a/sketch_dec10a.ino
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h>
+#include <PubSubClient.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <ESP32Servo.h>
+#include <Preferences.h>
+#include <driver/gpio.h>
+#include <math.h>
+
+// ============================================================================
+// 1. QUICK POLARITY, WIFI & MQTT SETTINGS
+// ============================================================================
+#define RELAY_ACTIVE_LOW    false  // Set true if relay turns ON when pin is LOW
+#define BUZZER_ACTIVE_LOW   true   // HW-512: LOW = beep. Set false if inverted
+#define ENC_REVERSE         false  // Set true if the encoder counts backwards
+
+// ---- FIRST-TIME PASSWORD (change it later from the encoder) ----
+uint8_t password[4] = {1, 2, 3, 4};
+
+// SoftAP & Optional Station Wi-Fi (AP_STA allows local AP + MQTT broker access)
+const char* AP_SSID   = "TechQuest_EdgeNode";
+const char* AP_PASS   = "12345678";
+const char* STA_SSID  = "";        // Optional: put router SSID if broker is on LAN/Internet
+const char* STA_PASS  = "";        // Optional: put router password
+
+// MQTT Broker Configuration (e.g., laptop connected to SoftAP gets 192.168.4.2)
+const char* MQTT_BROKER = "192.168.4.2";
+const uint16_t MQTT_PORT = 1883;
+const char* MQTT_TOPIC  = "techquest/safe/tamper";
+const char* MQTT_CLIENT_ID = "ESP32_SmartSafe_Node";
+
+const int RELAY_ON  = RELAY_ACTIVE_LOW ? LOW  : HIGH;
+const int RELAY_OFF = RELAY_ACTIVE_LOW ? HIGH : LOW;
+const int BUZZ_ON   = BUZZER_ACTIVE_LOW ? LOW  : HIGH;
+const int BUZZ_OFF  = BUZZER_ACTIVE_LOW ? HIGH : LOW;
+
+// ============================================================================
+// 2. ZERO-CONFLICT PINOUT (Shared I2C for OLED + MPU6050)
+// ============================================================================
+#define PIN_I2C_SDA   21  // OLED (0x3C) + MPU6050 (0x68)
+#define PIN_I2C_SCL   22  // OLED (0x3C) + MPU6050 (0x68)
+
+#define PIN_JOY_X     34  // ADC1
+#define PIN_JOY_Y     35  // ADC1
+#define PIN_JOY_SW    17  // INPUT_PULLUP
+
+#define PIN_LDR       36  // ADC1 (VP) - Laser light curtain
+#define PIN_FLAME     39  // ADC1 (VN) - IR flame analog
+#define PIN_SOUND     32  // ADC1      - Sound module AO (not DO)
+
+#define PIN_DS18B20   26  // 1-Wire temperature
+#define PIN_TILT      27  // Optional HW-505 tilt sensor
+
+#define PIN_ENC_CLK   19  // Rotary encoder CLK
+#define PIN_ENC_DT    13  // Rotary encoder DT
+#define PIN_ENC_SW    16  // Rotary encoder push switch
+
+#define PIN_RELAY     25  // Switch that turns ON with the door
+#define PIN_SERVO     23  // The safe door
+#define PIN_BUZZER    4   // HW-512 signal pin
+#define PIN_LED_R     33  // SMD RGB Red
+#define PIN_LED_G     14  // SMD RGB Green
+
+// ============================================================================
+// 3. CONSTANTS & FSM DEFINITIONS
+// ============================================================================
+#define OLED_ADDR          0x3C
+#define MPU6050_ADDR       0x68
+
+#define DOOR_OPEN_DEG      15
+#define DOOR_CLOSED_DEG    105
+#define TAMPER_SERVO_DEG   0     // Immediate 0 deg lock during TAMPER_ALARM
+
+#define TAMPER_DURATION_S  30    // 30-second mandatory tamper lockout
+#define SHOCK_THRESHOLD_G  1.85f // > 1.85g shock trigger on MPU6050
+
+enum MachineState : uint8_t {
+  ST_LOCKED = 0,     // Door closed
+  ST_OPEN,           // Door open, relay ON
+  ST_WARN,           // Door open, temperature warning
+  ST_ALARM,          // General alarm (fire/heat/remote)
+  ST_TAMPER_ALARM    // 30s Tamper Alarm (3 wrong PW / MPU >1.85g / I2C cut)
+};
+
+const char* STATE_NAMES[] = { "LOCKED", "OPEN", "WARN", "ALARM", "TAMPER_ALARM" };
+
+struct SystemData {
+  MachineState state = ST_LOCKED;
+  bool locked = true;
+  uint8_t curDigit = 0;
+  uint8_t digitCount = 0;
+  uint8_t penaltySec = 0;
+  char faultReason[32] = "NONE";
+
+  // Sensors
+  float tempC = 25.0f;
+  float accelG = 1.0f;
+  bool mpuOk = true;
+  int ldrDelta = 0;
+  int flameDelta = 0;
+  int soundDelta = 0;
+
+  // Interlocks
+  bool tilted = false;
+  uint8_t pwStep = 0;
+  bool beamBroken = false;
+  bool fireHazard = false;
+  bool estopLatched = false;
+  bool tamperAlert = false;
+  bool relayActive = false;
+  int servoAngle = DOOR_CLOSED_DEG;
+
+  // Joystick (-100..+100)
+  int joyX = 0;
+  int joyY = 0;
+  bool joyBtn = false;
+  uint8_t joyMode = 0; // 0 = SCADA_NAV, 1 = SERVO_JOG
+
+  // Live Tunable Thresholds
+  float tempWarnThr = 34.0f;
+  float tempCritThr = 42.0f;
+  int ldrTripDelta = 550;
+  int flameCritDelta = 1200;
+  int flameModDelta = 550;
+  int soundSpikeDelta = 200;
+
+  // Event counter for web fault log
+  uint32_t eventSeq = 0;
+  char lastEventMsg[48] = "System Booted & Calibrated";
+};
+
+// ============================================================================
+// 4. GLOBAL OBJECTS & THREAD PRIMITIVES
+// ============================================================================
+Adafruit_SSD1306 display(128, 64, &Wire, -1, 400000UL, 100000UL);
+OneWire oneWire(PIN_DS18B20);
+DallasTemperature tempSensor(&oneWire);
+Servo safetyServo;
+WebServer server(80);
+WebSocketsServer webSocket(81);
+WiFiClient wifiClient;
+PubSubClient mqttClient(wifiClient);
+
+SemaphoreHandle_t dataMutex;
+SystemData sysData;
+
+bool oledReady = false;
+Preferences prefs;
+int baseTilt = LOW;
+
+// Sound peak-to-peak capture (Core 1 only)
+int soundMin = 4095;
+int soundMax = 0;
+
+// Rotary encoder (written by interrupt)
+volatile int encAccum = 0;
+volatile int encSteps = 0;
+volatile uint8_t encState = 3;
+portMUX_TYPE encMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Cross-Core Command & MQTT Flags
+volatile bool cmdStartReset = false;
+volatile bool cmdRemoteEstop = false;
+volatile bool cmdRecalibrate = false;
+volatile bool cmdToggleJoyMode = false;
+
+volatile bool mqttPublishNeeded = false;
+volatile bool mqttTamperFlag = false;
+char mqttReasonBuf[32] = "NONE";
+
+// Auto-Calibrated Sensor Baselines
+int baseLdr = 2000;
+int baseFlame = 3800;
+int baseJoyX = 2048;
+int baseJoyY = 2048;
+
+// OLED page (Core 1 only)
+uint8_t oledPage = 0;
+
+// ============================================================================
+// 5. ROTARY ENCODER INTERRUPT
+// ============================================================================
+void IRAM_ATTR encoderISR() {
+  static const DRAM_ATTR int8_t table[16] = {0,-1,1,0, 1,0,0,-1, -1,0,0,1, 0,1,-1,0};
+  portENTER_CRITICAL_ISR(&encMux);
+  uint8_t pins = (gpio_get_level((gpio_num_t)PIN_ENC_CLK) << 1) |
+                  gpio_get_level((gpio_num_t)PIN_ENC_DT);
+  encState = ((encState << 2) | pins) & 0x0F;
+  encAccum = encAccum + table[encState];
+  if (pins == 3) {
+    if (encAccum >= 2)  encSteps = encSteps + 1;
+    if (encAccum <= -2) encSteps = encSteps - 1;
+    encAccum = 0;
+  }
+  portEXIT_CRITICAL_ISR(&encMux);
+}
+
+void setBuzzer(bool on) {
+  digitalWrite(PIN_BUZZER, on ? BUZZ_ON : BUZZ_OFF);
+}
+
+void sampleSound() {
+  uint32_t start = micros();
+  while (micros() - start < 3000) {
+    int v = analogRead(PIN_SOUND);
+    if (v < soundMin) soundMin = v;
+    if (v > soundMax) soundMax = v;
+  }
+}
+
+// ============================================================================
+// 6. MPU6050 I2C DRIVER (Direct Register Access for <500ms Fault Detection)
+// ============================================================================
+bool initMPU6050() {
+  // Wake up MPU6050 (PWR_MGMT_1 = 0x6B -> 0x00)
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0x00);
+  if (Wire.endTransmission(true) != 0) return false;
+
+  // Set Accelerometer Range to +/- 4g (ACCEL_CONFIG = 0x1C -> 0x08, 8192 LSB/g)
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x1C);
+  Wire.write(0x08);
+  if (Wire.endTransmission(true) != 0) return false;
+
+  // Verify WHO_AM_I register (0x75)
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x75);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)MPU6050_ADDR, (uint8_t)1, (uint8_t)true) != 1) return false;
+  uint8_t who = Wire.read();
+  return (who == 0x68 || who == 0x69 || who == 0x70);
+}
+
+bool readMPU6050(float &gMag) {
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x3B); // ACCEL_XOUT_H
+  if (Wire.endTransmission(false) != 0) return false;
+
+  if (Wire.requestFrom((uint8_t)MPU6050_ADDR, (uint8_t)6, (uint8_t)true) != 6) return false;
+
+  int16_t rawX = (int16_t)((Wire.read() << 8) | Wire.read());
+  int16_t rawY = (int16_t)((Wire.read() << 8) | Wire.read());
+  int16_t rawZ = (int16_t)((Wire.read() << 8) | Wire.read());
+
+  // Detect stuck-low or stuck-high I2C lines (wire cut / floating bus)
+  if ((rawX == 0 && rawY == 0 && rawZ == 0) ||
+      (rawX == -1 && rawY == -1 && rawZ == -1)) {
+    return false;
+  }
+
+  float gx = rawX / 8192.0f;
+  float gy = rawY / 8192.0f;
+  float gz = rawZ / 8192.0f;
+  gMag = sqrtf(gx * gx + gy * gy + gz * gz);
+  return true;
+}
+
+// ============================================================================
+// 7. AUTO-CALIBRATION & NVS TAMPER PERSISTENCE HELPERS
+// ============================================================================
+void calibrateSensors() {
+  long sumLdr = 0, sumFlame = 0, sumJx = 0, sumJy = 0;
+  const int N = 40;
+  for (int i = 0; i < N; i++) {
+    sumLdr   += analogRead(PIN_LDR);
+    sumFlame += analogRead(PIN_FLAME);
+    sumJx    += analogRead(PIN_JOY_X);
+    sumJy    += analogRead(PIN_JOY_Y);
+    delay(15);
+  }
+  baseLdr   = sumLdr / N;
+  baseFlame = sumFlame / N;
+  baseJoyX  = sumJx / N;
+  baseJoyY  = sumJy / N;
+  baseTilt  = digitalRead(PIN_TILT);
+
+  Serial.printf("[CAL] LDR=%d Flame=%d Joy=(%d,%d)\n",
+                baseLdr, baseFlame, baseJoyX, baseJoyY);
+}
+
+void logEventLocked(const char* msg) {
+  sysData.eventSeq++;
+  strncpy(sysData.lastEventMsg, msg, sizeof(sysData.lastEventMsg) - 1);
+  sysData.lastEventMsg[sizeof(sysData.lastEventMsg) - 1] = '\0';
+}
+
+void saveTamperToNVS(bool active, uint8_t remSec, const char* reason) {
+  prefs.putBool("t_act", active);
+  prefs.putUChar("t_rem", remSec);
+  if (reason != nullptr) {
+    prefs.putString("t_rsn", reason);
+  }
+}
+
+void triggerTamperAlarmLocked(const char* reason, uint32_t nowMs, uint32_t &tamperUntil, uint8_t &lastSavedSec) {
+  bool alreadyTamper = (sysData.state == ST_TAMPER_ALARM);
+  sysData.state = ST_TAMPER_ALARM;
+  sysData.locked = true;
+  sysData.tamperAlert = true;
+  sysData.estopLatched = true;
+  sysData.pwStep = 0;
+  sysData.joyMode = 0;
+  strncpy(sysData.faultReason, reason, sizeof(sysData.faultReason) - 1);
+  sysData.faultReason[sizeof(sysData.faultReason) - 1] = '\0';
+
+  // Immediately lock servo to 0 degrees
+  sysData.servoAngle = TAMPER_SERVO_DEG;
+  safetyServo.write(TAMPER_SERVO_DEG);
+
+  tamperUntil = nowMs + (TAMPER_DURATION_S * 1000UL);
+  lastSavedSec = TAMPER_DURATION_S;
+  sysData.penaltySec = TAMPER_DURATION_S;
+
+  // Persist immediately to NVS to survive USB power disconnect
+  saveTamperToNVS(true, TAMPER_DURATION_S, reason);
+
+  if (!alreadyTamper) {
+    char logBuf[48];
+    snprintf(logBuf, sizeof(logBuf), "TAMPER_ALARM: %s", reason);
+    logEventLocked(logBuf);
+    Serial.printf("[TAMPER] Triggered! Reason=%s | Servo=0 deg | NVS Saved\n", reason);
+  }
+
+  // Queue MQTT publish: tamper_alert: true
+  strncpy(mqttReasonBuf, reason, sizeof(mqttReasonBuf) - 1);
+  mqttReasonBuf[sizeof(mqttReasonBuf) - 1] = '\0';
+  mqttTamperFlag = true;
+  mqttPublishNeeded = true;
+}
+
+// ============================================================================
+// 8. EMBEDDED OFFLINE SCADA WEB DASHBOARD
+// ============================================================================
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Smart IoT Multi-Factor Safe Lock</title>
+<style>
+  :root{--bg:#0b0f17;--card:#141b29;--border:#24314a;--txt:#e6edf7;--muted:#8898b3;
+        --green:#10b981;--yellow:#f59e0b;--red:#ef4444;--blue:#3b82f6;--cyan:#06b6d4;}
+  *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
+  body{background:var(--bg);color:var(--txt);padding:14px;max-width:1150px;margin:auto;}
+  header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;
+         background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 16px;margin-bottom:12px;}
+  .brand h1{font-size:1.15rem;letter-spacing:.4px;}
+  .brand small{color:var(--muted);font-size:.78rem;}
+  .badge{padding:7px 14px;border-radius:8px;font-weight:700;font-size:.9rem;letter-spacing:.6px;}
+  .st-LOCKED{background:#1e3a5f;color:#93c5fd;border:1px solid var(--blue);}
+  .st-OPEN{background:#064e3b;color:#6ee7b7;border:1px solid var(--green);}
+  .st-WARN{background:#78350f;color:#fcd34d;border:1px solid var(--yellow);}
+  .st-ALARM,.st-TAMPER_ALARM{background:#7f1d1d;color:#fca5a5;border:1px solid var(--red);animation:pulse .6s infinite;}
+  @keyframes pulse{50%{opacity:.45;}}
+
+  .tabs{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;}
+  .tab{flex:1;min-width:120px;background:var(--card);border:1px solid var(--border);color:var(--muted);
+       padding:10px;border-radius:10px;text-align:center;font-weight:600;cursor:pointer;transition:.15s;}
+  .tab.active{background:#1b2942;color:var(--txt);border-color:var(--cyan);box-shadow:0 0 12px #06b6d433;}
+
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-bottom:12px;}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px;}
+  .card h3{font-size:.82rem;text-transform:uppercase;color:var(--muted);margin-bottom:8px;letter-spacing:.6px;}
+  .kpi{font-size:1.8rem;font-weight:700;}
+  .sub{font-size:.8rem;color:var(--muted);margin-top:4px;}
+
+  .interlocks{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;}
+  .pill{padding:9px;border-radius:8px;text-align:center;font-size:.8rem;font-weight:600;border:1px solid var(--border);background:#0f1624;}
+  .ok{border-color:#065f46;color:#6ee7b7;background:#052e22;}
+  .trip{border-color:#991b1b;color:#fca5a5;background:#450a0a;}
+
+  .panel{display:none;}
+  .panel.active{display:block;}
+  canvas{width:100%;background:#090d14;border:1px solid var(--border);border-radius:10px;display:block;}
+
+  .btn-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;}
+  button{padding:10px 14px;border-radius:8px;border:none;font-weight:700;cursor:pointer;color:#fff;font-size:.85rem;}
+  .b-green{background:var(--green);} .b-red{background:var(--red);}
+  .b-blue{background:var(--blue);}   .b-gray{background:#334155;}
+
+  .joy-wrap{display:flex;flex-wrap:wrap;gap:14px;align-items:center;}
+  #joyPad{width:150px;height:150px;flex-shrink:0;}
+  .log-box{max-height:260px;overflow-y:auto;background:#090d14;border:1px solid var(--border);
+           border-radius:8px;padding:10px;font-family:monospace;font-size:.82rem;line-height:1.55;}
+  .thr-item{padding:10px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;background:#0f1624;}
+  .thr-item.selected{border-color:var(--cyan);background:#152238;}
+  input[type=range]{width:100%;margin-top:6px;accent-color:var(--cyan);}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Smart IoT Multi-Factor Safe Lock</h1>
+    <small>ESP32 Dual-Core &bull; MPU6050 Shock/I2C Guard &bull; NVS Anti-Tamper &bull; <span id="wsStat">Connecting...</span></small>
+  </div>
+  <div style="display:flex;align-items:center;gap:10px;">
+    <span id="joyModeBadge" class="badge st-LOCKED" style="font-size:.75rem;">JOY: SCADA NAV</span>
+    <span id="stateBadge" class="badge st-LOCKED">LOCKED</span>
+  </div>
+</header>
+
+<div class="tabs" id="tabBar">
+  <div class="tab active" onclick="setTab(0)">1. Overview</div>
+  <div class="tab" onclick="setTab(1)">2. Event Log</div>
+  <div class="tab" onclick="setTab(2)">3. Settings</div>
+</div>
+
+<!-- TAB 0: OVERVIEW -->
+<div class="panel active" id="tab0">
+  <div class="grid">
+    <div class="card"><h3>MPU6050 Shock (1.85g)</h3><div class="kpi" id="kAccel">1.00 g</div><div class="sub" id="kMpuStat">I2C Bus: OK</div></div>
+    <div class="card"><h3>Safe Temperature</h3><div class="kpi" id="kTemp">25.0 &deg;C</div><div class="sub">DS18B20 Non-Blocking</div></div>
+    <div class="card"><h3>Door Relay</h3><div class="kpi" id="kRelay">OFF</div><div class="sub">Door Servo: <b id="kServo">105&deg;</b></div></div>
+    <div class="card"><h3>Active Fault</h3><div class="kpi" id="kFault" style="font-size:1.15rem;color:var(--yellow);">NONE</div><div class="sub">Lockout: <b id="kPen">0s</b> | Sound: <b id="kSound">0</b></div></div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px;">
+    <h3>Security &amp; Anti-Tamper Interlocks</h3>
+    <div class="interlocks">
+      <div id="iMpu"   class="pill ok">MPU6050: OK</div>
+      <div id="iBeam"  class="pill ok">LASER BEAM: OK</div>
+      <div id="iFire"  class="pill ok">FIRE / ARC: OK</div>
+      <div id="iTamper" class="pill ok">TAMPER: OFF</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Physical Joystick Live Controller &amp; Remote SCADA Commands</h3>
+    <div class="joy-wrap">
+      <canvas id="joyPad" width="150" height="150"></canvas>
+      <div style="flex:1;min-width:220px;">
+        <p style="font-size:.85rem;color:var(--muted);margin-bottom:8px;">
+          <b>SCADA NAV Mode:</b> Push <b>Left/Right</b> to switch tabs, <b>Up/Down</b> to scroll/tune, <b>Click</b> to execute.
+          <b>Hold Click (0.8s)</b> for <b>SERVO JOG Mode</b>. All controls lock out during <b>TAMPER_ALARM</b>.
+        </p>
+        <div class="sub" style="margin-bottom:8px;">Joystick Telemetry: X=<b id="jX">0</b> | Y=<b id="jY">0</b> | SW=<b id="jSw">0</b></div>
+        <div class="btn-row">
+          <button class="b-green" onclick="sendCmd('CMD:START')">CLOSE &amp; LOCK</button>
+          <button class="b-red"   onclick="sendCmd('CMD:ESTOP')">TRIGGER ALARM</button>
+          <button class="b-blue"  onclick="sendCmd('CMD:JMODE')">TOGGLE JOY MODE</button>
+          <button class="b-gray"  onclick="sendCmd('CMD:RECAL')">AUTO-CALIBRATE</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- TAB 1: EVENT LOG -->
+<div class="panel" id="tab1">
+  <div class="card">
+    <h3>Timestamped Industrial Fault &amp; Tamper Log</h3>
+    <div class="log-box" id="logBox"></div>
+    <div class="btn-row">
+      <button class="b-gray" onclick="clearLog()">CLEAR LOG (Joystick Click)</button>
+    </div>
+  </div>
+</div>
+
+<!-- TAB 2: SETTINGS -->
+<div class="panel" id="tab2">
+  <div class="card">
+    <h3>Temperature Alarm (Joystick Up/Down or Slider)</h3>
+    <div class="thr-item selected">
+      <div style="display:flex;justify-content:space-between;"><span>Safe Overheat Alarm (&deg;C)</span><b id="vTc">42.0</b></div>
+      <input type="range" id="rTc" min="26" max="70" step="1" value="42" oninput="pushThr(this.value)">
+    </div>
+    <div class="sub">To change the password: open the safe, then hold the encoder knob for 2 seconds.</div>
+  </div>
+</div>
+
+<script>
+let ws, activeTab = 0, lastEventSeq = -1;
+let lastNavMs = 0, lastClickState = false;
+
+function setTab(i){
+  activeTab = (i + 3) % 3;
+  document.querySelectorAll('.tab').forEach((el,idx)=>el.classList.toggle('active', idx===activeTab));
+  document.querySelectorAll('.panel').forEach((el,idx)=>el.classList.toggle('active', idx===activeTab));
+}
+
+function sendCmd(msg){ if(ws && ws.readyState===1) ws.send(msg); }
+
+function pushThr(val){
+  document.getElementById('vTc').innerText = parseFloat(val).toFixed(1);
+  sendCmd('SET:TC:'+val);
+}
+
+function addLog(text){
+  const box = document.getElementById('logBox');
+  const ts = new Date().toLocaleTimeString();
+  box.innerHTML = `<div>[${ts}] ${text}</div>` + box.innerHTML;
+}
+function clearLog(){ document.getElementById('logBox').innerHTML = ''; }
+
+function drawJoyPad(jx, jy, mode){
+  const c = document.getElementById('joyPad'), ctx = c.getContext('2d');
+  ctx.clearRect(0,0,150,150);
+  ctx.strokeStyle = '#24314a'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(75,0); ctx.lineTo(75,150); ctx.moveTo(0,75); ctx.lineTo(150,75); ctx.stroke();
+  ctx.beginPath(); ctx.arc(75,75,58,0,Math.PI*2); ctx.stroke();
+  const px = 75 + (jx/100)*58, py = 75 + (jy/100)*58;
+  ctx.fillStyle = mode===1 ? '#f59e0b' : '#06b6d4';
+  ctx.beginPath(); ctx.arc(px,py,10,0,Math.PI*2); ctx.fill();
+}
+
+function handleJoystickUI(d){
+  const now = Date.now();
+  const clickRising = d.jbtn && !lastClickState;
+  lastClickState = d.jbtn;
+
+  if(d.lck || d.jmode !== 0) return;
+
+  if(now - lastNavMs > 320){
+    if(d.jx > 65){ setTab(activeTab + 1); lastNavMs = now; }
+    else if(d.jx < -65){ setTab(activeTab - 1); lastNavMs = now; }
+    else if(activeTab === 2 && Math.abs(d.jy) > 55){
+      const inp = document.getElementById('rTc');
+      inp.value = parseFloat(inp.value) + (d.jy < 0 ? 1 : -1);
+      pushThr(inp.value);
+      lastNavMs = now - 140;
+    } else if(activeTab === 1 && Math.abs(d.jy) > 55){
+      document.getElementById('logBox').scrollTop += (d.jy > 0 ? 35 : -35);
+      lastNavMs = now - 180;
+    }
+  }
+
+  if(clickRising){
+    if(activeTab === 0) sendCmd('CMD:START');
+    else if(activeTab === 1) clearLog();
+  }
+}
+
+function setPill(id, tripped, okTxt, tripTxt){
+  const el = document.getElementById(id);
+  el.className = 'pill ' + (tripped ? 'trip' : 'ok');
+  el.innerText = tripped ? tripTxt : okTxt;
+}
+
+function connectWS(){
+  ws = new WebSocket('ws://' + location.hostname + ':81/');
+  ws.onopen  = () => document.getElementById('wsStat').innerText = 'LIVE CONNECTED';
+  ws.onclose = () => { document.getElementById('wsStat').innerText = 'Reconnecting...'; setTimeout(connectWS, 1500); };
+  ws.onmessage = (e) => {
+    const d = JSON.parse(e.data);
+    const sb = document.getElementById('stateBadge');
+    sb.innerText = d.st; sb.className = 'badge st-' + d.st;
+
+    const jb = document.getElementById('joyModeBadge');
+    jb.innerText = d.jmode === 1 ? 'JOY: SERVO JOG' : 'JOY: SCADA NAV';
+    jb.className = 'badge ' + (d.jmode === 1 ? 'st-WARN' : 'st-LOCKED');
+
+    document.getElementById('kAccel').innerText   = d.acc.toFixed(2) + ' g';
+    document.getElementById('kMpuStat').innerText = d.mpu ? 'I2C Bus: OK' : 'I2C FAULT / WIRE CUT!';
+    document.getElementById('kTemp').innerHTML    = d.temp.toFixed(1) + ' &deg;C';
+    document.getElementById('kRelay').innerText   = d.rel ? 'ON' : 'OFF';
+    document.getElementById('kRelay').style.color = d.rel ? '#10b981' : '#94a3b8';
+    document.getElementById('kServo').innerHTML   = d.srv + '&deg;';
+    document.getElementById('kFault').innerText   = d.flt;
+    document.getElementById('kPen').innerText     = d.pen + 's';
+    document.getElementById('kSound').innerText   = d.snd;
+
+    setPill('iMpu',    !d.mpu || d.acc > 1.85, 'MPU6050: OK', 'MPU6050: TAMPER!');
+    setPill('iBeam',   d.beam,  'LASER BEAM: OK', 'LASER BEAM: BROKEN');
+    setPill('iFire',   d.fire,  'FIRE / ARC: OK', 'FIRE / ARC: DETECTED');
+    setPill('iTamper', d.tmpr,  'TAMPER: OFF',    'TAMPER_ALARM: ACTIVE');
+
+    document.getElementById('jX').innerText  = d.jx;
+    document.getElementById('jY').innerText  = d.jy;
+    document.getElementById('jSw').innerText = d.jbtn ? 'PRESSED' : '0';
+
+    if(document.activeElement.tagName !== 'INPUT'){
+      document.getElementById('rTc').value = d.tc; document.getElementById('vTc').innerText = d.tc.toFixed(1);
+    }
+
+    if(d.seq !== lastEventSeq){
+      lastEventSeq = d.seq;
+      addLog(`[${d.st}] ${d.msg}`);
+    }
+
+    drawJoyPad(d.jx, d.jy, d.jmode);
+    handleJoystickUI(d);
+  };
+}
+connectWS();
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ============================================================================
+// 9. WEBSOCKET COMMAND HANDLER (Core 0)
+// ============================================================================
+void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
+  if (type != WStype_TEXT) return;
+  // Block all remote commands if locked OR in TAMPER_ALARM
+  if (sysData.locked || sysData.state == ST_TAMPER_ALARM) return;
+
+  char cmd[64];
+  size_t len = min(length, sizeof(cmd) - 1);
+  memcpy(cmd, payload, len);
+  cmd[len] = '\0';
+
+  if (strcmp(cmd, "CMD:START") == 0)      cmdStartReset = true;
+  else if (strcmp(cmd, "CMD:ESTOP") == 0) cmdRemoteEstop = true;
+  else if (strcmp(cmd, "CMD:RECAL") == 0) cmdRecalibrate = true;
+  else if (strcmp(cmd, "CMD:JMODE") == 0) cmdToggleJoyMode = true;
+  else if (strncmp(cmd, "SET:TC:", 7) == 0) {
+    if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      sysData.tempCritThr = constrain((float)atof(cmd + 7), 25.0f, 80.0f);
+      sysData.tempWarnThr = sysData.tempCritThr - 6.0f;
+      xSemaphoreGive(dataMutex);
+    }
+  }
+}
+
+// ============================================================================
+// 10. OLED RENDERING (Includes TAMPER_ALARM Countdown Screen)
+// ============================================================================
+void renderOLED(const SystemData &d) {
+  if (!oledReady) return;
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  // Priority screen: 30s TAMPER_ALARM (buttons disabled, servo at 0 deg)
+  if (d.state == ST_TAMPER_ALARM) {
+    display.fillRect(0, 0, 128, 14, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+    display.setTextSize(1);
+    display.setCursor(16, 3);
+    display.print("!! TAMPER_ALARM !!");
+
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(0, 18);
+    display.print(d.faultReason);
+
+    display.setTextSize(2);
+    display.setCursor(12, 32);
+    display.printf("LOCK %2ds", d.penaltySec);
+
+    display.setTextSize(1);
+    display.setCursor(0, 54);
+    display.print("Servo:0d | Input OFF");
+    display.display();
+    return;
+  }
+
+  if (d.locked) {
+    display.setTextSize(1);
+    display.setCursor(31, 0);
+    display.print(d.state == ST_ALARM ? "!! ALARM !!" : "SAFE LOCKED");
+    display.setCursor(86, 24); display.printf("G:%.1f", d.accelG);
+    display.setCursor(86, 34); display.print(d.mpuOk ? "I2C:OK" : "NO-I2C");
+    display.setCursor(18, 12);
+    display.print(d.state == ST_ALARM ? d.faultReason : "Enter password");
+    if (d.penaltySec > 0) {
+      display.setCursor(0, 50);
+      display.printf("Wrong! Wait %2ds", d.penaltySec);
+    } else {
+      display.setTextSize(3);
+      display.setCursor(55, 24);
+      display.print(d.curDigit);
+      display.setTextSize(2);
+      display.setCursor(40, 49);
+      for (int i = 0; i < 4; i++) display.print(i < d.digitCount ? '*' : '-');
+    }
+    display.display();
+    return;
+  }
+
+  if (d.pwStep > 0) {
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.print(d.pwStep == 1 ? "NEW PASSWORD" : "REPEAT NEW PASSWORD");
+    display.setCursor(0, 11);
+    display.print("Hold knob = cancel");
+    display.setTextSize(3);
+    display.setCursor(55, 24);
+    display.print(d.curDigit);
+    display.setTextSize(2);
+    display.setCursor(40, 49);
+    for (int i = 0; i < 4; i++) display.print(i < d.digitCount ? '*' : '-');
+    display.display();
+    return;
+  }
+
+  // Top Status Header Bar
+  display.fillRect(0, 0, 128, 13, SSD1306_WHITE);
+  display.setTextColor(SSD1306_BLACK);
+  display.setTextSize(1);
+  display.setCursor(3, 3);
+  display.printf("%-7s %4.1fC P%d", STATE_NAMES[d.state], d.tempC, oledPage + 1);
+  display.setTextColor(SSD1306_WHITE);
+
+  if (oledPage == 0) {
+    display.setCursor(0, 17); display.print("MPU6050 ACCEL / I2C");
+    display.setTextSize(2);
+    display.setCursor(0, 30); display.printf("%.2fg %s", d.accelG, d.mpuOk ? "OK" : "ERR");
+    display.setTextSize(1);
+    display.setCursor(0, 54); display.print("Hold knob: new PW");
+  } else if (oledPage == 1) {
+    display.setCursor(0, 16); display.printf("BEAM:%-6s MPU:%s", d.beamBroken ? "BROKEN" : "OK", d.mpuOk ? "OK" : "CUT");
+    display.setCursor(0, 27); display.printf("FIRE: %s", d.fireHazard ? "ALERT" : "OK");
+    display.setCursor(0, 38); display.printf("RLY : %-4s SRV : %3d", d.relayActive ? "ON" : "OFF", d.servoAngle);
+    display.setCursor(0, 50); display.printf("FLT : %.14s", d.faultReason);
+  } else {
+    display.setCursor(0, 16); display.printf("JOY MODE: %s", d.joyMode ? "SERVO JOG" : "SCADA NAV");
+    display.setCursor(0, 27); display.printf("JOY X:%4d Y:%4d", d.joyX, d.joyY);
+    display.setCursor(0, 38); display.printf("SERVO: %d", d.servoAngle);
+    display.setCursor(0, 50); display.printf("TMP:%.0fC SND:%d", d.tempCritThr, d.soundDelta);
+  }
+  display.display();
+}
+
+// ============================================================================
+// 11. CORE 1: REAL-TIME 100Hz DSP, MPU6050 GUARD, FSM & NVS RECOVERY TASK
+// ============================================================================
+void TaskSafetyControl(void *pvParameters) {
+  TickType_t xLastWakeTime = xTaskGetTickCount();
+  const TickType_t period = pdMS_TO_TICKS(10); // 100 Hz (10 ms per tick)
+
+  uint32_t tickCount = 0;
+  uint32_t joyHoldStart = 0;
+  bool prevEncSw = false;
+  uint32_t encPressStart = 0;
+  uint8_t entry[4] = {0};
+  uint8_t entryLen = 0;
+  uint8_t curDigit = 0;
+  uint8_t wrongCount = prefs.getUChar("w_cnt", 0);
+  uint32_t tamperUntil = 0;
+  uint8_t lastSavedTamperSec = 0;
+  uint32_t beepUntil = 0;
+  uint32_t wrongUntil = 0;
+  bool prevJoySw = false;
+  bool joyHoldConsumed = false;
+
+  int soundShown = 0;
+  uint32_t soundShownMs = 0;
+  uint32_t lastSoundLogMs = 0;
+  uint8_t tiltCount = 0;
+  bool tilted = false;
+  uint8_t pwStep = 0;
+  uint8_t newPw[4] = {0};
+  bool longDone = false;
+
+  // MPU6050 real-time monitoring state (50 Hz -> 5 misses = 100 ms < 500 ms)
+  float currentG = 1.0f;
+  uint8_t mpuFailStreak = 0;
+  bool mpuHealthy = initMPU6050();
+  if (!mpuHealthy) mpuFailStreak = 5;
+
+  // Restore TAMPER_ALARM countdown immediately if recovered from NVS after power cut
+  if (sysData.state == ST_TAMPER_ALARM) {
+    uint8_t rem = sysData.penaltySec > 0 ? sysData.penaltySec : TAMPER_DURATION_S;
+    tamperUntil = millis() + (rem * 1000UL);
+    lastSavedTamperSec = rem;
+  }
+
+  float lastValidTemp = 25.0f;
+  tempSensor.requestTemperatures();
+
+  for (;;) {
+    vTaskDelayUntil(&xLastWakeTime, period);
+    tickCount++;
+    uint32_t nowMs = millis();
+
+    sampleSound();
+
+    // --- A. High-Speed MPU6050 Shock & I2C Wire-Cut Check (50 Hz = every 20 ms) ---
+    if (tickCount % 2 == 0) {
+      float gRead = 1.0f;
+      if (readMPU6050(gRead)) {
+        mpuFailStreak = 0;
+        mpuHealthy = true;
+        currentG = gRead;
+      } else {
+        if (mpuFailStreak < 10) mpuFailStreak++;
+        // Attempt re-init in case sensor was reconnected after a wire cut
+        initMPU6050();
+        // 5 consecutive failures * 20 ms = 100 ms (< 500 ms limit)
+        if (mpuFailStreak >= 5) {
+          mpuHealthy = false;
+        }
+      }
+    }
+
+    if (cmdRecalibrate && !sysData.locked && sysData.state != ST_TAMPER_ALARM) {
+      cmdRecalibrate = false;
+      calibrateSensors();
+      if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        logEventLocked("Sensors Auto-Calibrated");
+        xSemaphoreGive(dataMutex);
+      }
+    }
+
+    // --- B. Non-Blocking Temperature (Every 1 second) ---
+    if (tickCount % 100 == 0) {
+      float t = tempSensor.getTempCByIndex(0);
+      if (t > -30.0f && t < 120.0f) lastValidTemp = t;
+      tempSensor.requestTemperatures();
+    }
+
+    // --- C. Analog & Digital Safety Sensors (20 Hz) ---
+    if (tickCount % 5 == 0) {
+      if (digitalRead(PIN_TILT) != baseTilt) { if (tiltCount < 6) tiltCount++; }
+      else tiltCount = 0;
+      tilted = (tiltCount >= 6);
+
+      int ldrRaw   = analogRead(PIN_LDR);
+      int flameRaw = analogRead(PIN_FLAME);
+
+      int ldrDelta   = abs(ldrRaw - baseLdr);
+      int flameDelta = max(0, baseFlame - flameRaw);
+      int soundLevel = max(0, soundMax - soundMin);
+      soundMin = 4095;
+      soundMax = 0;
+
+      if (soundLevel > soundShown || nowMs - soundShownMs > 1000) {
+        soundShown = soundLevel;
+        soundShownMs = nowMs;
+      }
+
+      auto mapJoy = [](int raw, int center) -> int {
+        int diff = raw - center;
+        if (abs(diff) < 280) return 0;
+        return constrain((int)((diff * 100L) / 1700L), -100, 100);
+      };
+      int jx = mapJoy(analogRead(PIN_JOY_X), baseJoyX);
+      int jy = mapJoy(analogRead(PIN_JOY_Y), baseJoyY);
+      bool jSw = (digitalRead(PIN_JOY_SW) == LOW);
+      prevJoySw = jSw;
+
+      // Read & clear encoder steps atomically
+      portENTER_CRITICAL(&encMux);
+      int steps = encSteps;
+      encSteps = 0;
+      portEXIT_CRITICAL(&encMux);
+      if (ENC_REVERSE) steps = -steps;
+
+      bool encSw = (digitalRead(PIN_ENC_SW) == LOW);
+
+      // --- D. Deterministic Safety & Tamper FSM ---
+      if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        sysData.tempC = lastValidTemp;
+        sysData.accelG = currentG;
+        sysData.mpuOk = mpuHealthy;
+        sysData.ldrDelta = ldrDelta;
+        sysData.flameDelta = flameDelta;
+        sysData.soundDelta = soundShown;
+        sysData.beamBroken = (ldrDelta > sysData.ldrTripDelta);
+        sysData.fireHazard = (flameDelta > sysData.flameCritDelta) ||
+                             (flameDelta > sysData.flameModDelta && soundLevel > sysData.soundSpikeDelta);
+        sysData.tilted = tilted;
+
+        if (soundLevel > sysData.soundSpikeDelta && nowMs - lastSoundLogMs > 2000) {
+          lastSoundLogMs = nowMs;
+          logEventLocked("Loud Sound Detected");
+        }
+
+        bool critTemp = (sysData.tempC > sysData.tempCritThr);
+        bool warnTemp = (sysData.tempC > sysData.tempWarnThr);
+
+        // 1. Check Hardware Tamper Triggers (MPU6050 Shock > 1.85g OR I2C Wire Cut < 500ms)
+        if (!mpuHealthy) {
+          if (sysData.state != ST_TAMPER_ALARM) {
+            triggerTamperAlarmLocked("I2C / SENSOR WIRE CUT", nowMs, tamperUntil, lastSavedTamperSec);
+          }
+        } else if (currentG > SHOCK_THRESHOLD_G) {
+          if (sysData.state != ST_TAMPER_ALARM) {
+            triggerTamperAlarmLocked("MPU6050 SHOCK >1.85g", nowMs, tamperUntil, lastSavedTamperSec);
+          }
+        }
+
+        // 2. Handle Active 30s TAMPER_ALARM (All buttons disabled, Servo = 0 deg, Pulsing Buzzer)
+        if (sysData.state == ST_TAMPER_ALARM) {
+          // Discard all button/encoder/remote actions while in TAMPER_ALARM
+          steps = 0;
+          encPressStart = 0;
+          longDone = false;
+          joyHoldStart = 0;
+          joyHoldConsumed = false;
+          cmdStartReset = false;
+          cmdRemoteEstop = false;
+          cmdToggleJoyMode = false;
+          cmdRecalibrate = false;
+          entryLen = 0;
+          curDigit = 0;
+          pwStep = 0;
+
+          int32_t remMs = (int32_t)(tamperUntil - nowMs);
+          if (remMs > 0) {
+            uint8_t remSec = (uint8_t)((remMs + 999) / 1000);
+            if (remSec > TAMPER_DURATION_S) remSec = TAMPER_DURATION_S;
+            sysData.penaltySec = remSec;
+
+            // Update NVS countdown every second so power cut resumes accurately
+            if (remSec != lastSavedTamperSec) {
+              lastSavedTamperSec = remSec;
+              saveTamperToNVS(true, remSec, nullptr);
+            }
+          } else {
+            // 30 seconds elapsed -> Clear NVS tamper flag & transition to LOCKED (never auto-open!)
+            saveTamperToNVS(false, 0, "NONE");
+            sysData.tamperAlert = false;
+            sysData.estopLatched = false;
+            sysData.penaltySec = 0;
+            sysData.state = ST_LOCKED;
+            strcpy(sysData.faultReason, "ENTER PASSWORD");
+            logEventLocked("Tamper Timer Done -> LOCKED");
+
+            mqttTamperFlag = false;
+            mqttPublishNeeded = true;
+          }
+        } else {
+          // Normal button edge processing (only when NOT in TAMPER_ALARM)
+          if (jSw) {
+            if (joyHoldStart == 0) { joyHoldStart = nowMs; joyHoldConsumed = false; }
+            else if (!joyHoldConsumed && (nowMs - joyHoldStart > 800)) {
+              cmdToggleJoyMode = true;
+              joyHoldConsumed = true;
+            }
+          } else {
+            joyHoldStart = 0;
+            joyHoldConsumed = false;
+          }
+
+          if (encSw && !prevEncSw) { encPressStart = nowMs; longDone = false; }
+          bool longPress = encSw && !longDone && (nowMs - encPressStart > 2000);
+          if (longPress) longDone = true;
+          bool shortPress = !encSw && prevEncSw && !longDone && (nowMs - encPressStart > 30);
+
+          MachineState before = sysData.state;
+          bool doorIsOpen = (before == ST_OPEN || before == ST_WARN);
+          bool closeRequest = false;
+
+          // --- Password gate (door closed) ---
+          if (!doorIsOpen) {
+            cmdToggleJoyMode = false;
+            cmdStartReset = false;
+            cmdRemoteEstop = false;
+
+            curDigit = ((curDigit + steps) % 10 + 10) % 10;
+            if (shortPress) {
+              entry[entryLen++] = curDigit;
+              curDigit = 0;
+              beepUntil = nowMs + 60;
+              if (entryLen == 4) {
+                entryLen = 0;
+                if (memcmp(entry, password, 4) != 0) {
+                  wrongUntil = nowMs + 2000;
+                  wrongCount++;
+                  prefs.putUChar("w_cnt", wrongCount);
+                  logEventLocked("Wrong Password Attempt");
+
+                  // Trigger 30s TAMPER_ALARM on 3 consecutive wrong attempts
+                  if (wrongCount >= 3) {
+                    wrongCount = 0;
+                    prefs.putUChar("w_cnt", 0);
+                    wrongUntil = 0;
+                    triggerTamperAlarmLocked("3 WRONG PASSWORDS", nowMs, tamperUntil, lastSavedTamperSec);
+                  }
+                } else if (sysData.fireHazard || critTemp || tilted) {
+                  wrongUntil = nowMs + 1000;
+                  logEventLocked(tilted ? "Put the Safe Back First" : "Open Blocked: Fire or Overheat");
+                } else {
+                  wrongCount = 0;
+                  prefs.putUChar("w_cnt", 0);
+                  wrongUntil = 0;
+                  oledPage = 0;
+                  beepUntil = nowMs + 250;
+                  sysData.state = ST_OPEN;
+                  strcpy(sysData.faultReason, "NONE");
+                  logEventLocked("Password OK -> DOOR OPEN");
+                }
+              }
+            }
+          } else {
+            closeRequest = cmdStartReset;
+            cmdStartReset = false;
+            if (pwStep == 0) {
+              if (steps != 0) oledPage = ((oledPage + steps) % 3 + 3) % 3;
+              if (shortPress) closeRequest = true;
+              if (longPress) {
+                pwStep = 1;
+                entryLen = 0;
+                curDigit = 0;
+                beepUntil = nowMs + 400;
+              }
+            } else if (longPress) {
+              pwStep = 0;
+              beepUntil = nowMs + 150;
+              logEventLocked("Password Change Cancelled");
+            } else {
+              curDigit = ((curDigit + steps) % 10 + 10) % 10;
+              if (shortPress) {
+                entry[entryLen++] = curDigit;
+                curDigit = 0;
+                beepUntil = nowMs + 60;
+                if (entryLen == 4) {
+                  entryLen = 0;
+                  if (pwStep == 1) {
+                    memcpy(newPw, entry, 4);
+                    pwStep = 2;
+                  } else if (memcmp(entry, newPw, 4) == 0) {
+                    memcpy(password, newPw, 4);
+                    prefs.putBytes("pw", password, 4);
+                    pwStep = 0;
+                    beepUntil = nowMs + 600;
+                    logEventLocked("Password Changed");
+                  } else {
+                    pwStep = 0;
+                    wrongUntil = nowMs + 1500;
+                    logEventLocked("No Match: Password NOT Changed");
+                  }
+                }
+              }
+            }
+            if (cmdToggleJoyMode) {
+              cmdToggleJoyMode = false;
+              sysData.joyMode = (sysData.joyMode == 0) ? 1 : 0;
+              logEventLocked(sysData.joyMode ? "Joystick -> SERVO JOG" : "Joystick -> SCADA NAV");
+            }
+          }
+
+          // --- Environmental / Remote Alarms (when not already in TAMPER_ALARM) ---
+          if (sysData.state != ST_TAMPER_ALARM && sysData.state != ST_ALARM) {
+            const char* why = NULL;
+            if (cmdRemoteEstop)          why = "REMOTE ALARM";
+            else if (sysData.fireHazard) why = "FIRE DETECTED";
+            else if (critTemp)           why = "OVERHEAT";
+            else if (tilted)             why = "SAFE MOVED";
+            if (why) {
+              sysData.state = ST_ALARM;
+              strcpy(sysData.faultReason, why);
+              logEventLocked(why);
+            }
+          }
+          cmdRemoteEstop = false;
+
+          // --- Door open state transitions ---
+          if (sysData.state == ST_OPEN || sysData.state == ST_WARN) {
+            if (closeRequest && sysData.beamBroken) {
+              beepUntil = nowMs + 600;
+              logEventLocked("Cannot Close: Laser Beam Blocked");
+            } else if (closeRequest) {
+              sysData.state = ST_LOCKED;
+              beepUntil = nowMs + 150;
+              logEventLocked("Door CLOSED and LOCKED");
+            } else if (warnTemp) {
+              sysData.state = ST_WARN;
+              strcpy(sysData.faultReason, "TEMP WARNING");
+            } else {
+              sysData.state = ST_OPEN;
+              strcpy(sysData.faultReason, "NONE");
+            }
+          }
+        }
+        prevEncSw = encSw;
+
+        // --- E. Actuators ---
+        bool openNow = (sysData.state == ST_OPEN || sysData.state == ST_WARN);
+        if (!openNow) pwStep = 0;
+        if (sysData.state == ST_LOCKED) strcpy(sysData.faultReason, "ENTER PASSWORD");
+
+        sysData.locked = !openNow;
+        sysData.estopLatched = (sysData.state == ST_ALARM || sysData.state == ST_TAMPER_ALARM);
+        sysData.relayActive = openNow;
+        digitalWrite(PIN_RELAY, openNow ? RELAY_ON : RELAY_OFF);
+
+        // Servo Angle: 0 deg immediately in TAMPER_ALARM, otherwise open/closed/jog
+        int angle = DOOR_CLOSED_DEG;
+        if (sysData.state == ST_TAMPER_ALARM) {
+          angle = TAMPER_SERVO_DEG; // 0 degrees
+        } else if (openNow) {
+          angle = (sysData.joyMode == 1) ? map(jx, -100, 100, 10, 170) : DOOR_OPEN_DEG;
+        }
+        sysData.servoAngle = angle;
+        safetyServo.write(angle);
+
+        sysData.pwStep = pwStep;
+        sysData.curDigit = curDigit;
+        sysData.digitCount = entryLen;
+        if (sysData.state != ST_TAMPER_ALARM) sysData.penaltySec = 0;
+        sysData.joyX = openNow ? jx : 0;
+        sysData.joyY = openNow ? jy : 0;
+        sysData.joyBtn = openNow && jSw && !joyHoldConsumed;
+
+        // LED & Intermittent Buzzer Control
+        bool blinkFast = ((nowMs / 200) % 2 == 0);
+        bool wrongRing = (int32_t)(wrongUntil - nowMs) > 0;
+        bool red = false, green = false, buzz = false;
+
+        switch (sysData.state) {
+          case ST_LOCKED:       red = true; break;
+          case ST_OPEN:         green = true; break;
+          case ST_WARN:         red = true; green = true; buzz = (nowMs % 1500 < 90); break;
+          case ST_ALARM:        red = blinkFast; buzz = blinkFast; break;
+          case ST_TAMPER_ALARM: red = blinkFast; buzz = blinkFast; break; // Pulsing alarm buzzer
+        }
+        if (wrongRing && sysData.state != ST_TAMPER_ALARM) { red = blinkFast; buzz = blinkFast; }
+        if ((int32_t)(beepUntil - nowMs) > 0) buzz = true;
+
+        digitalWrite(PIN_LED_R, red ? HIGH : LOW);
+        digitalWrite(PIN_LED_G, green ? HIGH : LOW);
+        setBuzzer(buzz);
+
+        xSemaphoreGive(dataMutex);
+      }
+    }
+
+    // --- F. Update OLED at ~10 Hz ---
+    if (tickCount % 10 == 0) {
+      SystemData snap;
+      if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+        snap = sysData;
+        xSemaphoreGive(dataMutex);
+      }
+      renderOLED(snap);
+    }
+  }
+}
+
+// ============================================================================
+// 12. CORE 0: WI-FI + MQTT TAMPER ALERT + WEB SERVER + WEBSOCKET SCADA TASK
+// ============================================================================
+void maintainMQTT(uint32_t now) {
+  static uint32_t lastMqttRetry = 0;
+  if (!mqttClient.connected()) {
+    if (now - lastMqttRetry >= 3000) {
+      lastMqttRetry = now;
+      if (mqttClient.connect(MQTT_CLIENT_ID)) {
+        Serial.println("[MQTT] Connected to Broker!");
+        mqttPublishNeeded = true; // Sync current state on connect
+      }
+    }
+  } else {
+    mqttClient.loop();
+    if (mqttPublishNeeded) {
+      mqttPublishNeeded = false;
+      char mqttPayload[160];
+      snprintf(mqttPayload, sizeof(mqttPayload),
+               "{\"tamper_alert\":%s,\"state\":\"%s\",\"reason\":\"%s\"}",
+               mqttTamperFlag ? "true" : "false",
+               mqttTamperFlag ? "TAMPER_ALARM" : "LOCKED",
+               mqttReasonBuf);
+      if (mqttClient.publish(MQTT_TOPIC, mqttPayload, true)) {
+        Serial.printf("[MQTT] Published to %s: %s\n", MQTT_TOPIC, mqttPayload);
+      }
+    }
+  }
+}
+
+void TaskNetworkSCADA(void *pvParameters) {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  if (strlen(STA_SSID) > 0) {
+    WiFi.begin(STA_SSID, STA_PASS);
+  }
+
+  Serial.print("[WIFI] SoftAP Ready! SSID: ");
+  Serial.print(AP_SSID);
+  Serial.print(" | URL: http://");
+  Serial.println(WiFi.softAPIP());
+
+  mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
+  mqttClient.setSocketTimeout(1); // Non-blocking 1s socket timeout
+
+  server.on("/", HTTP_GET, []() {
+    server.send_P(200, "text/html", INDEX_HTML);
+  });
+  server.begin();
+
+  webSocket.begin();
+  webSocket.onEvent(onWsEvent);
+
+  uint32_t lastPushMs = 0;
+  char jsonBuf[560];
+
+  for (;;) {
+    server.handleClient();
+    webSocket.loop();
+
+    uint32_t now = millis();
+    maintainMQTT(now);
+
+    if (now - lastPushMs >= 100) {
+      lastPushMs = now;
+      SystemData snap;
+      if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        snap = sysData;
+        xSemaphoreGive(dataMutex);
+      }
+
+      snprintf(jsonBuf, sizeof(jsonBuf),
+        "{\"st\":\"%s\",\"flt\":\"%s\","
+        "\"temp\":%.1f,\"acc\":%.2f,\"mpu\":%d,\"snd\":%d,\"beam\":%d,"
+        "\"fire\":%d,\"tmpr\":%d,\"pen\":%u,\"rel\":%d,\"srv\":%d,\"jx\":%d,\"jy\":%d,"
+        "\"jbtn\":%d,\"jmode\":%d,\"tc\":%.1f,"
+        "\"seq\":%lu,\"msg\":\"%s\",\"lck\":%d}",
+        STATE_NAMES[snap.state], snap.faultReason,
+        snap.tempC, snap.accelG, snap.mpuOk ? 1 : 0, snap.soundDelta, snap.beamBroken ? 1 : 0,
+        snap.fireHazard ? 1 : 0, snap.tamperAlert ? 1 : 0, (unsigned)snap.penaltySec,
+        snap.relayActive ? 1 : 0, snap.servoAngle,
+        snap.joyX, snap.joyY, snap.joyBtn ? 1 : 0, snap.joyMode,
+        snap.tempCritThr,
+        (unsigned long)snap.eventSeq, snap.lastEventMsg, snap.locked ? 1 : 0
+      );
+      webSocket.broadcastTXT(jsonBuf);
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+// ============================================================================
+// 13. SETUP & LOOP (Immediate NVS Tamper Recovery on Boot)
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(150);
+
+  pinMode(PIN_RELAY, OUTPUT);
+  digitalWrite(PIN_RELAY, RELAY_OFF);
+  pinMode(PIN_BUZZER, OUTPUT);
+  setBuzzer(false);
+  pinMode(PIN_LED_R, OUTPUT);
+  pinMode(PIN_LED_G, OUTPUT);
+
+  pinMode(PIN_JOY_SW,  INPUT_PULLUP);
+  pinMode(PIN_TILT,    INPUT_PULLDOWN);
+  pinMode(PIN_ENC_CLK, INPUT_PULLUP);
+  pinMode(PIN_ENC_DT,  INPUT_PULLUP);
+  pinMode(PIN_ENC_SW,  INPUT_PULLUP);
+
+  // Open NVS namespace & load saved password + tamper state
+  prefs.begin("safe", false);
+  if (prefs.getBytesLength("pw") == 4) prefs.getBytes("pw", password, 4);
+
+  bool savedTamper = prefs.getBool("t_act", false);
+  uint8_t savedRem = prefs.getUChar("t_rem", 0);
+  String savedRsn  = prefs.getString("t_rsn", "TAMPER RESTORED");
+
+  safetyServo.setPeriodHertz(50);
+  safetyServo.attach(PIN_SERVO, 500, 2400);
+
+  // Anti-Tamper Power-Loss Recovery: Restore TAMPER_ALARM immediately before anything else
+  if (savedTamper) {
+    sysData.state = ST_TAMPER_ALARM;
+    sysData.locked = true;
+    sysData.tamperAlert = true;
+    sysData.estopLatched = true;
+    sysData.penaltySec = (savedRem > 0 && savedRem <= TAMPER_DURATION_S) ? savedRem : TAMPER_DURATION_S;
+    strncpy(sysData.faultReason, savedRsn.c_str(), sizeof(sysData.faultReason) - 1);
+    sysData.faultReason[sizeof(sysData.faultReason) - 1] = '\0';
+
+    sysData.servoAngle = TAMPER_SERVO_DEG;
+    safetyServo.write(TAMPER_SERVO_DEG); // Lock immediately at 0 deg
+    digitalWrite(PIN_LED_R, HIGH);
+    setBuzzer(true);
+
+    strncpy(mqttReasonBuf, sysData.faultReason, sizeof(mqttReasonBuf) - 1);
+    mqttTamper... (2 KB left)
